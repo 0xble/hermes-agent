@@ -145,14 +145,21 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         # write (file and directory) waits in a worker, and still completes before the next step.
         await asyncio.to_thread(write_journal)
 
+    def cancelled():
+        return cancel_event is not None and cancel_event.is_set()
+
     async def submit(call):
         for delay in (*STORAGE_RETRY_DELAYS, None):
             try:
                 return await call('submit', params)
             except Exception as exc:
-                if delay is None or not _storage_refusal(exc):
+                # A cancel that lands during the backoff ends the resubmits: no admission may
+                # follow it. The refusal then settles like any other (recover decides).
+                if delay is None or not _storage_refusal(exc) or cancelled():
                     raise
                 await asyncio.sleep(delay)
+                if cancelled():
+                    raise
 
     async def observe(call):
         nonlocal attempted
@@ -171,10 +178,13 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                     result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
                     record['refusal'] = result
                     record['job'] = dict(job)
+                    # Refused for a busy store and never admitted: no body ran, so the scheduler
+                    # restores this occurrence instead of booking a failed run. Recorded in the
+                    # same write as the refusal, so receipt recovery defers it too when this
+                    # firer dies before its own tail.
+                    record['not_started'] = _storage_refusal(exc)
                     await save()
-                    if _storage_refusal(exc):
-                        # Refused for a busy store and never admitted: no body ran, so the
-                        # scheduler restores this occurrence instead of booking a failed run.
+                    if record['not_started']:
                         job[NOT_STARTED_FLAG] = True
                     return tuple(result)
                 if state['status'] not in {'queued', 'started', 'terminal'}:
@@ -414,6 +424,37 @@ def _recovery_state(journal, record, params, allow_connect):
         raise
 
 
+def _defer_refused_fire(record, row):
+    """Restore the occurrence of a fire the owner refused before admission (busy store) whose
+    firer died before its own deferral. False leaves it on the base refusal path: a manual fire,
+    an operator cancel, a lost claim or busy fire fence, or a row past the body gate fails visibly."""
+    from cron.cancellation import cancel_requested
+    from cron.executions import recover_receipted_execution
+    from cron.scheduler_control import defer_unstarted_fire, occurrence_deferred_by
+
+    params, job = record['params'], record.get('job') or {}
+    if cancel_requested(params['request_id']):
+        return False  # an operator stopped this fire: restoring the occurrence would undo that
+    if (row is None or row.get('job_id') != params['job_id'] or row.get('body_phase') is not None
+            or row.get('status') not in {'claimed', 'running', 'unknown'}):
+        return False
+    error = record['refusal'][3]
+    outcome = defer_unstarted_fire(job, error, pause=record.get('pause_recorded'),
+                                   execution_id=params['request_id'])
+    if outcome is None and occurrence_deferred_by(params['job_id'], params['request_id']):
+        # This attempt's restore already committed (by its firer or an earlier pass) before
+        # the process died: settle the row and journal only, never book the refusal too.
+        outcome = 'deferred'
+    if outcome is None:
+        return False
+    detail = ('Not started; occurrence superseded by an operator edit: ' if outcome == 'superseded'
+              else 'Not started; occurrence deferred: ') + error
+    recover_receipted_execution(params['request_id'], params['job_id'], success=False, error=detail,
+                                delivery_outcome='deferred')
+    retire_completed_journal(params['job_id'], params['request_id'])
+    return True
+
+
 def reconcile_pending(*, allow_connect=True):
     """Observe prepared fires; never submit missing or interrupted work.
 
@@ -458,6 +499,8 @@ def reconcile_pending(*, allow_connect=True):
             pending_canonical = 'worker_result' in record and not record.get('canonical_settled')
             if (terminal_execution or booked_completion) and not pending_canonical:
                 retire_completed_journal(params['job_id'], params['request_id'])
+                continue
+            if record.get('not_started') and 'refusal' in record and _defer_refused_fire(record, row):
                 continue
             state = _recovery_state(journal, record, params, allow_connect)
             if state is None:

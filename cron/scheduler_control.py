@@ -70,7 +70,8 @@ def _occurrence_superseded(claimed: dict, current: dict, *, paused_by_recovery: 
     return any(current.get(key) != claimed.get(key) for key in ("schedule", "timezone"))
 
 
-def defer_unstarted_fire(job: dict, reason: str, *, pause: dict | None = None) -> str | None:
+def defer_unstarted_fire(job: dict, reason: str, *, pause: dict | None = None,
+                         execution_id: str | None = None) -> str | None:
     """Restore a proven unstarted occurrence under its exact fire-owner fence.
 
     Shared by pre-submit deferral and detached pre-body recovery: no run outcome, pause, or
@@ -87,7 +88,11 @@ def defer_unstarted_fire(job: dict, reason: str, *, pause: dict | None = None) -
 
     None when the fire has no occurrence to restore (a manual run), the claim is no longer
     this attempt's, or the fire fence refused: nothing was restored or released, so the
-    caller must keep or fail the run visibly rather than drop it."""
+    caller must keep or fail the run visibly rather than drop it.
+
+    ``execution_id`` is stamped on ``last_fire_error`` in the same jobs write, so a recovery that
+    finds the claim already released can tell this attempt's own completed restore
+    (``occurrence_deferred_by``) from a claim lost to another owner."""
     from cron import jobs
     from cron.job_run_retry import preserve_unstarted_run
     from cron.occurrences import pending_slot_stamp
@@ -128,11 +133,25 @@ def defer_unstarted_fire(job: dict, reason: str, *, pause: dict | None = None) -
             current["run_claim"] = None
         current["fire_claim"] = None
         current["last_fire_error"] = {"at": now.isoformat(), "detail": detail[:500]}
+        if execution_id:
+            current["last_fire_error"]["execution_id"] = str(execution_id)
         jobs.save_jobs(records)
         return outcome
 
     # ``_under_fire_fence`` answers False when the fence is busy: nothing was written.
     return jobs._under_fire_fence(job["id"], lambda: jobs._with_job(job["id"], apply, None)) or None
+
+
+def occurrence_deferred_by(job_id: str, execution_id: str) -> bool:
+    """Whether ``defer_unstarted_fire`` already restored *execution_id*'s occurrence: its stamp is
+    still the job's latest fire error and no claim is held."""
+    from cron import jobs
+
+    current = jobs.get_job(job_id) or {}
+    stamp = current.get("last_fire_error") or {}
+    return (bool(execution_id) and stamp.get("execution_id") == str(execution_id)
+            and str(stamp.get("detail", "")).startswith(("Deferred, not started:", "Not started; superseded"))
+            and not (current.get("fire_claim") or {}).get("by"))
 
 
 def _refund_oneshot_preclaim(current: dict) -> None:

@@ -93,3 +93,156 @@ def test_persistent_storage_refusal_defers_the_occurrence(tmp_path, monkeypatch)
         scheduler_authority.reconcile_pending(allow_connect=False)
         assert not scheduler_authority.journal_path(job['id'], fire).exists()
         assert jobs.get_job(job['id']).get('last_status') != 'error'
+
+
+def _firer_died(fire):
+    """The firing process exits after the durable refusal, before the scheduler's own tail."""
+    with executions._transaction() as conn:
+        conn.execute('UPDATE executions SET process_id=?, pid=?, process_started_at=? WHERE id=?',
+                     ('dead-owner', 999999, '0', fire))
+
+
+def test_firer_death_after_storage_refusal_defers_instead_of_failing(tmp_path, monkeypatch):
+    _owner(monkeypatch, refusals=99)
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        claimed, fire = _claimed_due_fire(job['id'])
+        result = scheduler_authority.run_canonical_job(claimed, execution_id=fire)
+        assert result[0] is False and claimed[scheduler_authority.NOT_STARTED_FLAG]
+        _firer_died(fire)
+
+        scheduler_authority.reconcile_pending(allow_connect=False)
+
+        current = jobs.get_job(job['id'])
+        assert current.get('last_status') != 'error' and not current.get('failure_streak')
+        assert current['fire_claim'] is None
+        assert current['pending_slot']['scheduled_at'] == claimed['_scheduled_instant']
+        row = executions.get_execution(fire)
+        assert row['delivery_outcome'] == 'deferred'
+        assert not scheduler_authority.journal_path(job['id'], fire).exists()
+        # A second pass finds nothing left to book.
+        scheduler_authority.reconcile_pending(allow_connect=False)
+        assert jobs.get_job(job['id']).get('last_status') != 'error'
+
+
+def test_firer_death_after_storage_refusal_with_lost_claim_fails_visibly(tmp_path, monkeypatch):
+    """No occurrence can be restored once another owner took the claim: keep the visible failure."""
+    _owner(monkeypatch, refusals=99)
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        claimed, fire = _claimed_due_fire(job['id'])
+        scheduler_authority.run_canonical_job(claimed, execution_id=fire)
+        _firer_died(fire)
+        jobs.update_job(job['id'], {'fire_claim': {'by': 'someone-else', 'at': claimed['fire_claim']['at']}})
+
+        scheduler_authority.reconcile_pending(allow_connect=False)
+
+        assert executions.get_execution(fire)['status'] == 'failed'
+        assert executions.get_execution(fire)['delivery_outcome'] != 'deferred'
+        assert not scheduler_authority.journal_path(job['id'], fire).exists()
+
+
+def test_firer_death_after_other_refusal_still_books_failure(tmp_path, monkeypatch):
+    _owner(monkeypatch, refusals=99, reason='invalid_workdir')
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        claimed, fire = _claimed_due_fire(job['id'])
+        scheduler_authority.run_canonical_job(claimed, execution_id=fire)
+        _firer_died(fire)
+        scheduler_authority.reconcile_pending(allow_connect=False)
+        assert executions.get_execution(fire)['status'] == 'failed'
+        assert not jobs.get_job(job['id']).get('pending_slot')
+
+
+def test_cancel_during_backoff_stops_resubmitting(tmp_path, monkeypatch):
+    calls, sleeps = _owner(monkeypatch, refusals=99)
+
+    class Cancel:
+        def __init__(self):
+            self.flag = False
+
+        def is_set(self):
+            return self.flag
+
+    cancel = Cancel()
+    real_sleep = scheduler_authority.asyncio.sleep
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        cancel.flag = True  # the operator cancels while the firer waits out the busy store
+        await real_sleep(0)
+
+    monkeypatch.setattr(scheduler_authority.asyncio, 'sleep', sleep)
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        result = scheduler_authority.run_canonical_job(job, execution_id='fire', cancel_event=cancel)
+    assert calls.count('cron.submit') == 1, calls
+    assert 'cron.status' not in calls and 'cron.cancel' not in calls
+    assert result[0] is False and 'storage_unavailable' in result[3]
+
+
+def test_firer_death_after_refusal_and_cancel_is_not_restored(tmp_path, monkeypatch):
+    from cron import cancellation
+    _owner(monkeypatch, refusals=99)
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        claimed, fire = _claimed_due_fire(job['id'])
+        scheduler_authority.run_canonical_job(claimed, execution_id=fire)
+        cancellation.request_cancel(fire, reason='operator stop')
+        _firer_died(fire)
+        scheduler_authority.reconcile_pending(allow_connect=False)
+        assert executions.get_execution(fire)['delivery_outcome'] != 'deferred'
+        assert not jobs.get_job(job['id']).get('pending_slot')
+
+
+def test_storage_refusal_after_commit_follows_the_admission(tmp_path, monkeypatch):
+    """storage_unavailable is ambiguous when the row committed: recover, not the refusal, decides."""
+    calls = []
+
+    class Peer:
+        async def rpc(self, method, **_params):
+            calls.append(method)
+            if method == 'cron.submit':
+                raise gateway_client.GatewayRPCError('storage_unavailable', code=5001)
+            if method == 'cron.recover':
+                return {'status': 'queued', 'session_id': 'cron-session', 'admission_id': 'adm-1'}
+            if method == 'cron.status':
+                return {'status': 'terminal', 'result': [True, 'out', 'answer', None], 'job_flags': {}}
+            raise AssertionError(method)
+
+    @asynccontextmanager
+    async def connected():
+        yield Peer()
+
+    async def sleep(_delay):
+        return None
+
+    monkeypatch.setattr(gateway_client, 'connect_gateway', connected)
+    monkeypatch.setattr(scheduler_authority.asyncio, 'sleep', sleep)
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        result = scheduler_authority.run_canonical_job(job, execution_id='fire')
+    assert result == (True, 'out', 'answer', None)
+    assert scheduler_authority.NOT_STARTED_FLAG not in job
+
+
+def test_firer_death_between_restore_and_ledger_settles_once(tmp_path, monkeypatch):
+    """The firer restored the occurrence (jobs.json) and died before marking its row deferred."""
+    from cron import scheduler_control
+    _owner(monkeypatch, refusals=99)
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        claimed, fire = _claimed_due_fire(job['id'])
+        result = scheduler_authority.run_canonical_job(claimed, execution_id=fire)
+        assert scheduler_control.defer_unstarted_fire(claimed, result[3], execution_id=fire) == 'deferred'
+        slot = jobs.get_job(job['id'])['pending_slot']
+        _firer_died(fire)
+
+        scheduler_authority.reconcile_pending(allow_connect=False)
+
+        current = jobs.get_job(job['id'])
+        assert current.get('last_status') != 'error' and not current.get('failure_streak')
+        assert current['pending_slot'] == slot
+        row = executions.get_execution(fire)
+        assert row['status'] == 'failed' and row['delivery_outcome'] == 'deferred'
+        assert not scheduler_authority.journal_path(job['id'], fire).exists()

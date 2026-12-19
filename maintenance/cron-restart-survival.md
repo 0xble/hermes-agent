@@ -142,8 +142,12 @@ write patience, such as an hourly settled-result compaction holding the writer f
 refused the request before admitting it. The firer resubmits the same job/request id after
 `STORAGE_RETRY_DELAYS` (2, 5, 10 and 20 seconds). If every attempt is refused and the owner's
 `recover` read still reports `missing`, the fire carries the not-started flag, so the scheduler
-restores the occurrence as a pending slot instead of booking a failed run. Manual fires have no
-occurrence to restore and still fail visibly. Contract tests:
+restores the occurrence as a pending slot instead of booking a failed run. The journal records
+that verdict (`not_started`) in the same write as the refusal, so if the firer dies before its own
+tail, receipt recovery restores the occurrence the same way. A cancel during the backoff stops
+further resubmits, and a cancelled fire is never restored. Manual fires, a lost claim and a fire
+that reached the body gate have no occurrence to restore and still fail visibly. A
+`storage_unavailable` answer whose admission did commit follows that admission, never the refusal. Contract tests:
 `tests/cron/test_cron_submit_storage_refusal.py`.
 
 This is the bounded-age fallback, not a hard epoch fence: existing journals do not bind a
