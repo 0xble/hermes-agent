@@ -39,6 +39,26 @@ def runtime(tmp_path, monkeypatch):
     db.close()
 
 
+@pytest.fixture
+def mailbox(monkeypatch):
+    """The session-relay mailbox as the gateway's drainer answers it: one receipt per note id."""
+    box = SimpleNamespace(published=[], reads=[], status="delivered", override={})
+
+    async def publish(_runner, _source, request):
+        box.published.append(dict(request))
+
+    async def read(_runner, _source, rid, wait):
+        box.reads.append((rid, wait))
+        if box.status is None:
+            return None
+        request = next(p for p in box.published if p["id"] == rid)
+        return {"id": rid, "target": request["target"], "status": box.status, **box.override}
+
+    monkeypatch.setattr(work, "publish_note", publish)
+    monkeypatch.setattr(work, "read_receipt", read)
+    return box
+
+
 @pytest.mark.asyncio
 async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     r = runtime
@@ -231,9 +251,9 @@ async def test_merge_hands_context_over_even_without_open_items_and_reuses_its_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pending", ["posted", "pending", "sent_unconfirmed"])
-@pytest.mark.parametrize("outcome", ["delivered", "replied", "misrouted", "wrong_target", "wrong_id", "error"])
-async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monkeypatch, pending, outcome):
+@pytest.mark.parametrize("pending", ["pending", "unconfirmed", None])
+@pytest.mark.parametrize("outcome", ["delivered", "refused", "wrong_target", "wrong_id"])
+async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monkeypatch, mailbox, pending, outcome):
     r = runtime
     r.runner._is_session_running = lambda _: False
     r.runner.session_store.unbind_session = MagicMock(return_value=True)
@@ -251,20 +271,11 @@ async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monke
     monkeypatch.setattr(work, "inventory", AsyncMock(return_value=[]))
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18", "title": "Service Operations"}
     monkeypatch.setattr(work, "destination", AsyncMock(return_value=dest))
-    reads, sends = [], []
-    reply = {"id": "r1", "target": "hermes:default/next", "status": pending}
+    mailbox.status = pending
 
     async def command(_runner, _source, *args, **kwargs):
-        if args[0] == "telegram":
-            assert args == ("telegram", "--agent", "topic", "list", "@HermesBot", "--id", "17")
-            return [] if r.adapter._bot.delete_forum_topic.await_count else [{"id": 17}]
-        if "send" in args:
-            sends.append(args)
-            return {"id": "r1"}
-        assert args == ("relay", "--json", "status", "--wait", f"{work.RELAY_CONFIRM_WAIT}s", "r1")
-        assert kwargs["timeout"] == work.RELAY_CONFIRM_WAIT + 30
-        reads.append(args)
-        return dict(reply)
+        assert args == ("telegram", "--agent", "topic", "list", "@HermesBot", "--id", "17")
+        return [] if r.adapter._bot.delete_forum_topic.await_count else [{"id": 17}]
 
     monkeypatch.setattr(work, "cli", command)
     await retire.request(r.runner, r.source, target=dest["title"], reason="Merge service ownership.",
@@ -276,7 +287,7 @@ async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monke
     # A pre-sync retirement may include non-init dataclass fields.
     state["source"]["_transport_adapter_ref"] = None
     await retire.save(r.runner, r.source, state)
-    assert state["handoffs"]["context:next"]["receipt_id"] == "r1"
+    assert state["handoffs"]["context:next"]["receipt_id"] == mailbox.published[0]["id"]
     assert not state["handoffs"]["context:next"]["moved"]
     r.adapter.send.assert_not_awaited()
     r.adapter._bot.delete_forum_topic.assert_not_awaited()
@@ -288,17 +299,16 @@ async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monke
     assert retry["generation"] == state["generation"]
     assert (await retire.load(r.runner, r.source))["phase"] == "pending"
     r.adapter.send.assert_not_awaited()
-    reply["status"] = outcome
+    mailbox.status = outcome
     if outcome == "wrong_target":
-        reply.update(status="delivered", target="hermes:default/other")
+        mailbox.status, mailbox.override = "delivered", {"target": "hermes:default/other"}
     elif outcome == "wrong_id":
-        reply.update(status="delivered", id="other")
-    elif outcome == "error":
-        reply.update(status="delivered", error="readback failed")
+        mailbox.status, mailbox.override = "delivered", {"id": "other"}
     await retire.resume_all(r.runner)
     state = await retire.load(r.runner, r.source)
-    assert len(sends) == 1 and len(reads) == 3
-    if outcome in {"delivered", "replied"}:
+    assert len(mailbox.published) == 1 and len(mailbox.reads) == 3
+    assert {wait for _, wait in mailbox.reads} == {work.RELAY_CONFIRM_WAIT}
+    if outcome == "delivered":
         assert state["phase"] == "done"
         assert state["handoffs"]["context:next"]["moved"]
         r.adapter._bot.delete_forum_topic.assert_awaited_once()
@@ -309,26 +319,20 @@ async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monke
 
 
 @pytest.mark.asyncio
-async def test_context_settlement_carries_the_summary_without_inventing_a_ledger_obligation(runtime, monkeypatch):
-    from pathlib import Path
+async def test_context_settlement_carries_the_summary_without_inventing_a_ledger_obligation(runtime, monkeypatch, mailbox):
     r = runtime
     summary = "Service is live. The uptime limit and maintenance owner remain unchanged."
     item = {"id": "context:next", "kind": "context", "record": {"source_session": "old", "summary": summary}}
     dest = {"session_id": "next", "thread_id": "19"}
-    async def cli(*args, **kwargs):
-        command = args[2:]
-        assert command[0] == "relay"
-        if "send" in command:
-            assert "--fyi" in command and "--task" not in command
-            body = Path(command[command.index("--body-file") + 1]).read_text()
-            assert summary in body and '"source_session": "old"' in body
-            return {"id": "context-proof"}
-        assert "status" in command
-        return {"id": "context-proof", "target": "hermes:default/next", "status": "delivered"}
-    mocked = AsyncMock(side_effect=cli)
+    mocked = AsyncMock(side_effect=AssertionError("no CLI call"))
     monkeypatch.setattr(work, "cli", mocked)
     result = await work.receipt(r.runner, r.source, r.state, item, dest)
-    assert result["receipt_id"] == "context-proof" and mocked.await_count == 2
+    [note] = mailbox.published
+    assert note["fyi"] is True and "task_id" not in note
+    assert summary in note["text"] and '"source_session": "old"' in note["text"]
+    assert note["target"] == "hermes:default/next" and note["sender"] == "hermes:default/old"
+    assert note["id"] == work.note_id(work.handoff_key(r.state, item), note["text"])
+    assert result["receipt_id"] == note["id"] and len(mailbox.reads) == 1 and not mocked.await_count
 
 
 @pytest.mark.asyncio
@@ -369,18 +373,21 @@ async def test_cron_moves_origin_delivery_failure_and_attach_with_exact_readback
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,target,receipt_id", [
-    ("pending", "hermes:default/next", "r1"),
-    ("delivered", "hermes:default/wrong", "r1"),
-    ("delivered", "hermes:default/next", "wrong"),
+@pytest.mark.parametrize("status,override", [
+    ("pending", {}),
+    ("unconfirmed", {}),
+    (None, {}),
+    ("refused", {"reason": "target_unknown"}),
+    ("delivered", {"target": "hermes:default/wrong"}),
+    ("delivered", {"id": "wrong"}),
 ])
-async def test_receipt_requires_transcript_readback_before_moving(runtime, monkeypatch, status, target, receipt_id):
+async def test_receipt_requires_transcript_readback_before_moving(runtime, monkeypatch, mailbox, status, override):
     r = runtime
     assignment = {"id": "a2", "assigned_to": "hermes:default/next",
                   "assigned_by": "hermes:default/parent", "report_to": "hermes:default/parent"}
-    # relay status must reconcile that same receipt against its exact transcript.
-    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=[
-        [assignment], {"id": "r1"}, {"id": receipt_id, "target": target, "status": status}]))
+    # The mailbox receipt must reconcile that same note against its exact transcript.
+    mailbox.status, mailbox.override = status, override
+    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=[[assignment]]))
     with pytest.raises(RuntimeError, match="not confirmed"):
         await work.receipt(r.runner, r.source, r.state,
                            {"id": "task:t1", "kind": "task", "record": {
@@ -390,24 +397,23 @@ async def test_receipt_requires_transcript_readback_before_moving(runtime, monke
 
 
 @pytest.mark.asyncio
-async def test_receipt_accepts_actual_direct_relay_shape(runtime, monkeypatch):
+async def test_receipt_accepts_a_delivered_mailbox_receipt(runtime, monkeypatch, mailbox):
     r = runtime
     target = "hermes:default/next"
-    delivered = {"id": "r1", "target": target, "status": "delivered"}
     assignment = {"id": "a2", "assigned_to": target,
                   "assigned_by": "hermes:default/parent", "report_to": "hermes:default/parent"}
-    command = AsyncMock(side_effect=[[assignment], delivered, delivered])
+    command = AsyncMock(side_effect=[[assignment]])
     monkeypatch.setattr(work, "cli", command)
     result = await work.receipt(r.runner, r.source, r.state,
                                 {"id": "task:t1", "kind": "task", "record": {
                                     "id": "t1", "assignment_id": "a1", "assigned_by": "hermes:default/parent",
                                     "report_to": "hermes:default/parent"}},
                                 {"session_id": "next", "session_key": "next-key", "thread_id": "18"})
-    assert result["receipt_id"] == "r1" and result["address"] == target
-    # A Hermes receipt is `posted` until the target stores it. Relay reconciles
-    # for a bounded time and the subprocess deadline outlasts that wait.
-    assert command.await_args.args[-4:] == ("status", "--wait", f"{work.RELAY_CONFIRM_WAIT}s", "r1")
-    assert command.await_args.kwargs["timeout"] > work.RELAY_CONFIRM_WAIT
+    [note] = mailbox.published
+    assert note["task_id"] == "t1" and "fyi" not in note and note["target"] == target
+    assert result["receipt_id"] == note["id"] and result["address"] == target
+    # A note is often pending until the target's next turn, so the read waits a bounded time.
+    assert mailbox.reads == [(note["id"], work.RELAY_CONFIRM_WAIT)]
 
 
 @pytest.mark.asyncio
@@ -416,7 +422,7 @@ async def test_cli_honors_a_longer_deadline_for_waiting_reads(runtime, monkeypat
     r = runtime
     r.runner._resolve_profile_home_for_source = lambda _: tmp_path
     monkeypatch.setattr(local, "served_profile_child_env", lambda **_: {})
-    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("/fake/relay",)))
+    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("/fake/tasks",)))
     process = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b'{"id":"r1"}', b"")))
     monkeypatch.setattr(work.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
     deadlines = []
@@ -427,15 +433,15 @@ async def test_cli_honors_a_longer_deadline_for_waiting_reads(runtime, monkeypat
         return await real_wait_for(awaitable, timeout)
 
     monkeypatch.setattr(work.asyncio, "wait_for", wait_for)
-    await work.cli(r.runner, r.source, "relay", "--json", "status", "r1")
-    await work.cli(r.runner, r.source, "relay", "--json", "status", "r1", timeout=90)
+    await work.cli(r.runner, r.source, "tasks", "--json", "show", "t1")
+    await work.cli(r.runner, r.source, "tasks", "--json", "show", "t1", timeout=90)
     assert deadlines == [30, 90]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("original", ["hermes:default/parent", "codex:parent", "claude:parent", "brian:interactive", "hermes:default/old"])
 @pytest.mark.parametrize("reports_to_retiring_topic", [False, True])
-async def test_task_handoff_preserves_reportback_and_reconciles_assignment(runtime, monkeypatch, original,
+async def test_task_handoff_preserves_reportback_and_reconciles_assignment(runtime, monkeypatch, mailbox, original,
                                                                           reports_to_retiring_topic):
     import re
 
@@ -446,8 +452,7 @@ async def test_task_handoff_preserves_reportback_and_reconciles_assignment(runti
     item = {"id": "task:t1", "kind": "task", "record": record}
     assignments = [{"id": "a1", "assigned_to": origin, "assigned_by": original,
                     "report_to": recipient, "accepted_at": None}]
-    delivered = {"id": "r1", "target": target, "status": "delivered"}
-    writes, keys = [], []
+    writes = []
 
     async def command(_runner, source, *args, **_):
         if "assignments" in args:
@@ -466,30 +471,24 @@ async def test_task_handoff_preserves_reportback_and_reconciles_assignment(runti
                                 "report_to": report, "accepted_at": None})
             writes.append(tuple(args))
             return dict(assignments[-1])
-        if "send" in args:
-            key = args[args.index("--key") + 1]
-            assert len(key) <= 200 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", key)
-            keys.append(key)
-            return delivered
-        if "status" in args:
-            return delivered
         raise AssertionError(args)
 
     monkeypatch.setattr(work, "cli", command)
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
-    assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == "r1"
-    assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == "r1"
-    assert len(writes) == 1 and len(keys) == 1
+    first = (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"]
+    assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == first
+    # The retry reads the same note back and never queues a second one.
+    assert len(writes) == 1 and len(mailbox.published) == 1 and mailbox.published[0]["id"] == first
+    assert re.fullmatch(r"[0-9a-f]{32}", first)
     # This is the tasks ledger's reporting predicate, not just a target inbox lookup.
     assert assignments[-1]["assigned_by"] == assignments[-1]["report_to"]
 
 
 @pytest.mark.asyncio
-async def test_native_handoff_is_created_under_destination_not_reassigned_on_retry(runtime, monkeypatch):
+async def test_native_handoff_is_created_under_destination_not_reassigned_on_retry(runtime, monkeypatch, mailbox):
     r = runtime
-    delivered = {"id": "r1", "target": "hermes:default/next", "status": "delivered"}
     keys = []
-    saved, assignments, sends = {}, [], []
+    saved, assignments = {}, []
 
     async def command(runner, source, *args, **_):
         if "query" in args:
@@ -513,20 +512,18 @@ async def test_native_handoff_is_created_under_destination_not_reassigned_on_ret
             assert by == args[args.index("--report-to") + 1] == "hermes:default/next"
             assignments.append({"id": "a1", "assigned_to": "hermes:default/next", "assigned_by": by, "report_to": by})
             return assignments[-1]
-        if "send" in args:
-            assert work.address(source, runner.session_store.peek_session_id(runner._session_key_for_source(source))) != args[3]
-            sends.append(tuple(args))
-            return delivered
-        assert args[:3] == ("relay", "--json", "status")
-        return delivered
+        raise AssertionError(args)
 
     monkeypatch.setattr(work, "cli", command)
     item = {"id": "cron:x", "kind": "cron", "record": {}}
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
-    for _ in range(2):
-        assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == "r1"
+    receipts = [(await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] for _ in range(2)]
     assert len(keys) == 1
-    assert len(assignments) == 1 and len(sends) == 1
+    assert len(assignments) == 1 and len(mailbox.published) == 1
+    [note] = mailbox.published
+    # Sent from the retiring topic, never a self-send from the destination.
+    assert note["sender"] == "hermes:default/old" != note["target"] == "hermes:default/next"
+    assert receipts == [note["id"], note["id"]]
 
 
 @pytest.fixture
@@ -831,27 +828,19 @@ async def test_cron_deleted_after_its_handoff_settles(runtime, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resolution", ["accepted", "completed", "cancelled"])
-async def test_delivered_fyi_does_not_clear_the_unreportable_task_from_inventory(runtime, monkeypatch, resolution):
+async def test_delivered_fyi_does_not_clear_the_unreportable_task_from_inventory(runtime, monkeypatch, mailbox, resolution):
     r = runtime
     record = {"id": "t1", "assignment_id": "a1", "assigned_by": "hermes:default/parent", "report_to": "hermes:default/other"}
     item = {"id": "task:t1", "kind": "task", "title": "Pay", "record": record}
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
     r.state["handoffs"][item["id"]] = {"item": item, "destination": dest, "moved": False}
-    sends = []
-
-    async def command(_runner, _source, *args, **_):
-        if "send" in args:
-            sends.append(args)
-            return {"id": "r1"}
-        assert args[:3] == ("relay", "--json", "status")
-        return {"id": "r1", "target": "hermes:default/next", "status": "delivered"}
-
-    monkeypatch.setattr(work, "cli", command)
+    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=AssertionError("no CLI call")))
     await work.settle_handoffs(r.runner, r.source, r.state)
     handoff = r.state["handoffs"][item["id"]]
-    assert handoff["receipt_id"] == "r1" and "--fyi" in sends[0]
+    [note] = mailbox.published
+    assert handoff["receipt_id"] == note["id"] and note["fyi"] is True
     assert handoff["unassigned_task"] == "t1" and not handoff["moved"]
-    # The relay receipt proves delivery, not that the destination accepted ownership.
+    # The mailbox receipt proves delivery, not that the destination accepted ownership.
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
 
     source_inbox = [record | {"title": "Pay"}]
@@ -909,4 +898,72 @@ async def test_delivered_fyi_does_not_clear_the_unreportable_task_from_inventory
     assert await work.prepare(r.runner, r.source, r.state)
     assert await retire._finalize_absent(r.runner, r.source, r.state, object())
     unbind.assert_awaited_once()
-    assert len(sends) == 1
+    assert len(mailbox.published) == 1
+
+
+@pytest.mark.asyncio
+async def test_mailbox_note_is_queued_once_and_read_from_the_gateway_receipt(runtime, tmp_path):
+    r = runtime
+    r.runner._resolve_profile_home_for_source = lambda _: tmp_path
+    root = tmp_path / "session-relay"
+    request = {"id": work.note_id("retire-k", "Body"), "target": "hermes:default/next",
+               "sender": "hermes:default/old", "text": "Body", "fyi": True}
+    await work.publish_note(r.runner, r.source, request)
+    await work.publish_note(r.runner, r.source, dict(request, text="Changed"))
+    [queued] = list((root / "inbox").glob("*.json"))
+    saved = json.loads(queued.read_text())
+    assert queued.name == f"{request['id']}.json" and saved["text"] == "Body" and saved["created_at"]
+    assert not list((root / "inbox").glob(".*.tmp"))
+    assert await work.read_receipt(r.runner, r.source, request["id"], 0) is None
+    # The drainer claims the note and settles it: a settled note is never queued again.
+    queued.rename(root / "claimed" if (root / "claimed").mkdir() else root / "claimed" / queued.name)
+    (root / "receipts").mkdir()
+    receipt = {"id": request["id"], "target": "hermes:default/next", "status": "delivered"}
+    (root / "receipts" / f"{request['id']}.json").write_text(json.dumps(receipt))
+    (root / "claimed" / queued.name).unlink()
+    await work.publish_note(r.runner, r.source, request)
+    assert not list((root / "inbox").glob("*.json"))
+    assert await work.read_receipt(r.runner, r.source, request["id"], 0) == receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["expired", "target_unknown"])
+async def test_an_expired_note_is_queued_again_as_the_same_note(runtime, monkeypatch, tmp_path, reason):
+    """The plugin refuses a note that waited over 600 s as `expired`, never delivering it late."""
+    r = runtime
+    r.runner._resolve_profile_home_for_source = lambda _: tmp_path
+    root = tmp_path / "session-relay"
+    monkeypatch.setattr(work, "RELAY_CONFIRM_WAIT", 0)
+    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=AssertionError("no CLI call")))
+    await retire.save(r.runner, r.source, r.state)
+    item = {"id": "context:next", "kind": "context", "record": {"summary": "Keep the limits."}}
+    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
+    with pytest.raises(work.HandoffPending, match="no receipt yet"):
+        await work.receipt(r.runner, r.source, r.state, item, dest)
+    [queued] = list((root / "inbox").glob("*.json"))
+    rid = queued.stem
+    # The gateway was down past the age limit: the drainer refuses the stale note.
+    queued.unlink()
+    (root / "receipts").mkdir()
+    (root / "receipts" / f"{rid}.json").write_text(json.dumps(
+        {"id": rid, "target": "hermes:default/next", "status": "refused", "reason": reason}))
+    if reason != "expired":
+        with pytest.raises(RuntimeError, match="refused target_unknown") as raised:
+            await work.receipt(r.runner, r.source, r.state, item, dest)
+        assert not isinstance(raised.value, work.HandoffPending)
+        assert r.state["handoffs"][item["id"]]["receipt_id"] == rid
+        assert not list((root / "inbox").glob("*.json"))
+        return
+    with pytest.raises(work.HandoffPending, match="expired before delivery"):
+        await work.receipt(r.runner, r.source, r.state, item, dest)
+    saved = (await retire.load(r.runner, r.source))["handoffs"][item["id"]]
+    assert "receipt_id" not in saved and not (root / "receipts" / f"{rid}.json").exists()
+    # The next pass queues the same note, with a fresh age, and confirms it once delivered.
+    with pytest.raises(work.HandoffPending, match="no receipt yet"):
+        await work.receipt(r.runner, r.source, r.state, item, dest)
+    [again] = list((root / "inbox").glob("*.json"))
+    assert again.stem == rid
+    again.unlink()
+    (root / "receipts" / f"{rid}.json").write_text(json.dumps(
+        {"id": rid, "target": "hermes:default/next", "status": "delivered"}))
+    assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == rid

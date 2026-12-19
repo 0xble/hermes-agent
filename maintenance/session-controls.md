@@ -129,8 +129,12 @@ override that hold, even when cancelling without an explicit generation.
 Existing tasks retain their original assigner and report recipient. Self-owned
 work reports in the destination topic. Task creation and assignment use the
 ledger APIs, with exact task/context and typed-assignment readbacks before a
-source-origin relay. This avoids both an unreportable `assigned_by != report_to`
-row and relay's self-send refusal. Stable, bounded plain-token relay keys and
+source-origin note through the session-relay plugin's mailbox
+(`$HERMES_HOME/session-relay`), which the gateway drains. This avoids both an
+unreportable `assigned_by != report_to` row and the mailbox's self-send refusal.
+A note's id is the hash of its stable plain-token key and text, so a retry is the
+same note, and only a `delivered` receipt moves the item. `pending` and
+`unconfirmed` keep it for a later pass, and a refusal fails closed. Note ids and
 assignment reconciliation prevent duplicate offers during recovery.
 A changed session binding holds retirement for an explicit cancel/retry instead
 of guessing which session owns a compacted turn's work. The existing live
@@ -157,10 +161,13 @@ existing automation owner keys as shared redirects. Source histories are not
 combined. The closing note states the choice, its reason, and continuing owners.
 Receipt IDs, transfer intentions and verified moves persist independently of
 discovery, so a restart cannot forget an item already moved. Receipt IDs are
-saved before polling. `pending`, `posted` and `sent_unconfirmed` keep retirement
+saved before polling. `pending`, `unconfirmed` and a missing receipt keep retirement
 pending after each bounded 60-second check. Existing housekeeping and an explicit
-retire request resume status reads of that exact receipt, never another handoff send. Only
-`delivered` or `replied` permits an unaccepted handoff's transfer and closing.
+retire request resume reads of that exact receipt, never another handoff send. The
+one exception is the plugin's `expired` refusal (the note waited over 600 seconds
+for the gateway and was never delivered): it is cleared with the saved id, and the
+next pass queues the same note again. Other refusals fail closed. Only `delivered`
+permits an unaccepted handoff's transfer and closing.
 Destination acceptance is independent delivery proof when the exact keyed task,
 creator, title, kind and destination assignment are verified and its original
 brief survives as a context prefix or in task history. Acceptance reads the
@@ -186,10 +193,9 @@ key, item ID and handoff generation, with a SHA-256 of its canonical authored
 item. The full original snapshot remains in the retirement record and cron jobs
 are transferred in place, not removed. The manifest includes retrieval and hash
 verification instructions. No new attachment service or ledger schema is needed.
-Legacy context receipts found only in an exact historical error are attached to
-the unique matching saved context destination before retry replaces that error.
-Recovery reads that exact receipt and validates its identity, target and delivery
-status. Missing or ambiguous saved destinations hold retirement without resending.
+Every handoff note's id is saved in its handoff record before the bounded receipt
+wait, so recovery reads that exact receipt and validates its identity, target and
+delivery status, and never resends.
 
 Deletion requires the same generation's complete successful closing SendResult,
 including a message ID and the original thread. Partial, deferred, held,

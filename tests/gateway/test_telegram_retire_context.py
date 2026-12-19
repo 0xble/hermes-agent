@@ -111,67 +111,6 @@ async def test_cron_inventory_ignores_execution_only_source_mentions(runtime, mo
     assert await work.inventory(runtime.runner, runtime.source, runtime.state) == []
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["posted", "delivered", "wrong_target", "wrong_id", "failed"])
-async def test_error_only_context_receipt_is_read_not_resent(runtime, monkeypatch, status):
-    r = runtime
-    receipt_id = "8a03d0f8-09bd-480c-8be2-6fcaeb62df0c"
-    item = {"id": "context:next", "kind": "context", "record": {"summary": "Original constraints"}}
-    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
-    r.state.update(error=f"Handoff receipt {receipt_id} is not confirmed at hermes:default/next: posted",
-                   handoffs={item["id"]: {"item": item, "destination": dest, "moved": False}})
-    response = {"id": receipt_id, "target": "hermes:default/next", "status": status}
-    if status == "wrong_target":
-        response.update(target="hermes:default/other", status="delivered")
-    elif status == "wrong_id":
-        response.update(id="other-receipt", status="delivered")
-    command = AsyncMock(return_value=response)
-    monkeypatch.setattr(work, "cli", command)
-    if status == "delivered":
-        await work.settle_handoffs(r.runner, r.source, r.state)
-    else:
-        with pytest.raises(RuntimeError, match="not confirmed"):
-            await work.settle_handoffs(r.runner, r.source, r.state)
-    assert command.await_args_list
-    assert all(call.args[2:5] == ("relay", "--json", "status") for call in command.await_args_list)
-    assert all(call.args[-1] == receipt_id for call in command.await_args_list)
-    saved = await retire.load(r.runner, r.source)
-    assert saved["handoffs"][item["id"]]["receipt_id"] == receipt_id
-    assert bool(saved["handoffs"][item["id"]].get("moved")) == (status == "delivered")
-
-
-@pytest.mark.asyncio
-async def test_retry_keeps_error_only_receipt_before_replacing_generation(runtime, monkeypatch):
-    r = runtime
-    receipt_id = "8a03d0f8-09bd-480c-8be2-6fcaeb62df0c"
-    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
-    item = {"id": "context:next", "kind": "context", "record": {"summary": "Original limits"}}
-    r.state.update(phase="failed", error=f"Handoff receipt {receipt_id} is not confirmed at hermes:default/next",
-                   handoffs={item["id"]: {"item": item, "destination": dest, "moved": False}})
-    await retire.save(r.runner, r.source, r.state)
-    command = AsyncMock(return_value={"id": receipt_id, "target": "hermes:default/next", "status": "delivered"})
-    monkeypatch.setattr(work, "cli", command)
-    await retire.request(r.runner, r.source, target="Successor", reason="Keep all prior limits.", context="Subject")
-    retried = await retire.load(r.runner, r.source)
-    assert retried["generation"] != r.state["generation"]
-    assert retried["handoffs"][item["id"]]["receipt_id"] == receipt_id
-    await work.settle_handoffs(r.runner, r.source, retried)
-    command.assert_awaited_once()
-    assert command.await_args.args[2:5] == ("relay", "--json", "status")
-
-
-@pytest.mark.asyncio
-async def test_ambiguous_error_receipt_refuses_any_send(runtime, monkeypatch):
-    r = runtime
-    receipt_id = "8a03d0f8-09bd-480c-8be2-6fcaeb62df0c"
-    r.state["error"] = f"Handoff receipt {receipt_id} is not confirmed at hermes:default/next: posted"
-    command = AsyncMock()
-    monkeypatch.setattr(work, "cli", command)
-    with pytest.raises(RuntimeError, match="no unambiguous saved context destination"):
-        await work.settle_handoffs(r.runner, r.source, r.state)
-    command.assert_not_awaited()
-
-
 @pytest.mark.parametrize("prompt", ["A normal definition", "\\\"\\n" * 6000, "متن" * 6000])
 def test_legacy_and_compact_cron_context_share_authored_identity(runtime, prompt):
     from gateway.telegram_retire_context import task_context
