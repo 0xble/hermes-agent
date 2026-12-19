@@ -184,11 +184,10 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         except _CancelledBeforeSubmit:
             if prior_journal:
                 raise  # an earlier process may have sent this request: recovery decides
-            error = 'cancelled before submit'
-            result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
-            record['refusal'], record['job'] = result, dict(job)
-            await save()
-            return tuple(result)
+            # Nothing of this request was ever sent, so its journal proves nothing; removing it
+            # leaves recovery nothing to book. The caller books the cancel or the lost claim.
+            await asyncio.to_thread(journal.unlink, missing_ok=True)
+            return False, '', '', 'cancelled before submit'
         except Exception as exc:
             from hermes_cli.gateway_client import GatewayRPCError
             # A returned owner exception is definite; a transport disconnect is not. Even an

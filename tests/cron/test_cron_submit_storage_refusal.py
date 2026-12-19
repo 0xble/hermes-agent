@@ -292,6 +292,8 @@ def test_cancel_during_journal_save_sends_nothing(tmp_path, monkeypatch):
     with jobs.use_cron_store(tmp_path / 'cron'):
         job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
         result = scheduler_authority.run_canonical_job(job, execution_id='fire', cancel_event=cancel)
+        # Nothing was sent: no journal is left for recovery to book as a failed run.
+        assert not scheduler_authority.journal_path(job['id'], 'fire').exists()
     assert calls == [] and result[0] is False and 'cancelled before submit' in result[3]
     assert scheduler_authority.NOT_STARTED_FLAG not in job
 
