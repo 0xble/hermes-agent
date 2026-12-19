@@ -81,6 +81,42 @@ def test_existing_alias_spelling_wins_for_both_profile_and_store_references(tmp_
     assert resolve_model_alias("attended", saved, required=True).model == "current"
 
 
+def test_empty_switch_is_reported_without_creating_an_alias():
+    saved, changes = migrate_document({"model": {"default": "direct", "attended": None}})
+    assert saved == {"model": {"default": "direct"}}
+    assert any("model.attended" in message for message in changes)
+
+
+@pytest.mark.parametrize("model", [None, "", "  "])
+def test_empty_delegation_model_does_not_shadow_legacy_choice(model):
+    cfg = _config()
+    for key_order in (("model", "model_preset"), ("model_preset", "model")):
+        choice = {"model": model, "model_preset": "delegation-sol"}
+        cfg["delegation"] = {key: choice[key] for key in key_order}
+        after, _ = migrate_document(cfg)
+        assert after["delegation"] == {"model": "delegation-sol"}
+
+
+@pytest.mark.parametrize("entry", ["current", {"model": "current"}])
+def test_nested_alias_keeps_its_inherited_provider(entry):
+    from hermes_cli.model_alias_runtime import resolve_model_alias
+    cfg = {"model": {"default": "@attended", "provider": "custom:active",
+                     "aliases": {"Attended": entry}, "attended": {"model": "old"}}}
+    after, _ = migrate_document(cfg)
+    assert after["model"]["default"] == "attended"
+    assert resolve_model_alias("attended", after, required=True).provider == "custom:active"
+
+
+@pytest.mark.parametrize("section", [
+    {"model_aliases": {"AtTended": {"model": "current", "provider": "custom:active"}}},
+    {"model": {"aliases": {"attended": "current"}}},
+])
+def test_conflicting_preset_cannot_silently_replace_an_explicit_choice(section):
+    cfg = {**section, "model_presets": {"attended": {"model": "old", "provider": "custom:old"}}}
+    with pytest.raises(ValueError, match="conflicts with the retiring preset"):
+        migrate_document(cfg)
+
+
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
 def test_store_dry_run_and_apply_rewrite_jobs_and_topics(tmp_path, monkeypatch, encoding):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

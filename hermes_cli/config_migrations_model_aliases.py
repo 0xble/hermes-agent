@@ -47,7 +47,11 @@ def rewrite_references(value: Any, aliases: dict, changes: list[str], path: str 
         else:
             result[key] = rewrite_references(item, aliases, changes, here)
     if any(isinstance(value.get(k), str) and _REFERENCE.fullmatch(value[k]) for k in ("model", "default")):
-        for key in ("provider", "base_url", "api_key", "api_mode"):
+        # Nested model.aliases can inherit model.provider, including aliases
+        # other than the selected default. A stored job has no such readers.
+        if path != "model" or not value.get("aliases"):
+            result.pop("provider", None)
+        for key in ("base_url", "api_key", "api_mode"):
             result.pop(key, None)
     # Topic roles already store a bare name. Promote old expanded overrides into that same owner.
     override = value.get("model_override")
@@ -72,26 +76,31 @@ def _migrate_aliases(cfg: dict, changes: list[str]) -> dict:
     aliases = {} if aliases is None else aliases
     if not isinstance(aliases, dict) or not isinstance(presets, dict):
         raise ValueError("model_aliases and the retiring model_presets must be mappings")
+    existing = _alias_routes(cfg)
     for name, entry in presets.items():
         name = name.strip().lower()
         if not isinstance(entry, dict) or not entry.get("model"):
             raise ValueError(f"model_presets.{name} has no model")
         route = {k: copy.deepcopy(entry[k]) for k in _ALIAS_FIELDS if k in entry}
-        if name in aliases and any(aliases[name].get(k) != route.get(k) for k in ("provider", "model")):
-            raise ValueError(f"model_aliases.{name} conflicts with the retiring preset")
-        aliases[name] = {**route, **aliases.get(name, {})}
+        if name in existing:
+            current = existing[name]
+            if not isinstance(current, dict) or any(current.get(k) != route.get(k) for k in ("provider", "model")):
+                raise ValueError(f"model_aliases.{name} conflicts with the retiring preset")
+            changes.append(f"model_presets.{name}: kept existing alias")
+            continue
+        aliases[name] = existing[name] = route
         changes.append(f"model_presets.{name} -> model_aliases.{name}")
     model = cfg.get("model")
     if isinstance(model, dict):
         # Old topic and cron pins can live outside this document. Keep their route
         # as a plain alias once, without overriding a newer explicit definition.
-        attended = model.pop("attended", None)
-        if (isinstance(attended, dict) and attended.get("model")
-                and "attended" not in aliases and "attended" not in user_alias_table(cfg)):
-            aliases["attended"] = {k: attended[k] for k in _ALIAS_FIELDS if k in attended}
-            changes.append("model.attended -> model_aliases.attended (stored references)")
-        elif attended is not None:
-            changes.append("model.attended: removed automatic switching")
+        if "attended" in model:
+            attended = model.pop("attended")
+            if isinstance(attended, dict) and attended.get("model") and "attended" not in existing:
+                aliases["attended"] = {k: attended[k] for k in _ALIAS_FIELDS if k in attended}
+                changes.append("model.attended -> model_aliases.attended (stored references)")
+            else:
+                changes.append("model.attended: removed automatic switching")
         for key in ("idle_revert_minutes", "compact_before_switch_tokens"):
             if key in model:
                 del model[key]
@@ -111,9 +120,12 @@ def _migrate_delegation(delegation: dict, changes: list[str]) -> bool:
     delegation.pop("subagents", None)
     # A current selection wins. Otherwise rewrite_references translates the
     # original preset into the same bare alias the default backend resolves.
-    if "model_preset" in delegation and (delegation.get("model") or not delegation["model_preset"]):
-        del delegation["model_preset"]
-        changes.append("delegation.model_preset: removed unused preset")
+    if "model_preset" in delegation:
+        if str(delegation.get("model") or "").strip() or not str(delegation["model_preset"] or "").strip():
+            del delegation["model_preset"]
+            changes.append("delegation.model_preset: removed unused preset")
+        else:
+            delegation.pop("model", None)
     return retired
 
 

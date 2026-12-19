@@ -106,7 +106,7 @@ BUSY_PATHS += [("grace", "interrupt"), ("adapter_text_queue", "queue"),
 @pytest.mark.parametrize("path,mode", BUSY_PATHS)
 @pytest.mark.parametrize("kind", ["human", "relay", "goal", "process", "bot"])
 async def test_only_human_receipts_are_stamped_without_blocking(busy_activity, monkeypatch, path, mode, kind):
-    runner, event, key, state = busy_activity
+    runner, event, _, _ = busy_activity
     if path == "command":
         event.text = "/status"
     match kind:
@@ -359,7 +359,7 @@ async def test_replayed_followup_never_counts_as_new_activity(
     from gateway.session import AsyncSessionStore
     from gateway.shutdown_flush import flush_pending_to_file, recover_pending_spool
 
-    runner, original, key, state = busy_activity
+    runner, original, key, _ = busy_activity
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     store = SessionStore(tmp_path / "sessions", runner.config)
     receipt = datetime.fromtimestamp(time.time() - 600).timestamp()
