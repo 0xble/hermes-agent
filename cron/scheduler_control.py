@@ -142,6 +142,19 @@ def defer_unstarted_fire(job: dict, reason: str, *, pause: dict | None = None,
     return jobs._under_fire_fence(job["id"], lambda: jobs._with_job(job["id"], apply, None)) or None
 
 
+def defer_unstarted_fire_once(job: dict, reason: str, *, execution_id: str,
+                              pause: dict | None = None) -> str | None:
+    """``defer_unstarted_fire`` for a recovery that may repeat after a crash.
+
+    A process can die after the occurrence restore committed and before its ledger write. The
+    retry then finds the claim released; when the stamp proves the restore was this attempt's
+    own, it reports ``deferred`` so the caller settles the row once instead of failing it."""
+    outcome = defer_unstarted_fire(job, reason, pause=pause, execution_id=execution_id)
+    if outcome is None and occurrence_deferred_by(job["id"], execution_id):
+        return "deferred"
+    return outcome
+
+
 def occurrence_deferred_by(job_id: str, execution_id: str) -> bool:
     """Whether ``defer_unstarted_fire`` already restored *execution_id*'s occurrence: its stamp is
     still the job's latest fire error and no claim is held."""

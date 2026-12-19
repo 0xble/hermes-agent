@@ -150,6 +150,14 @@ that reached the body gate have no occurrence to restore and still fail visibly.
 `storage_unavailable` answer whose admission did commit follows that admission, never the refusal. Contract tests:
 `tests/cron/test_cron_submit_storage_refusal.py`.
 
+Every recovery that restores an unstarted occurrence (this refusal and the detached attach_lost
+path) goes through `defer_unstarted_fire_once`. The restore stamps the execution id on
+`last_fire_error` in the same jobs write, so a process that dies after the restore and before
+the ledger write settles that row as deferred on the next pass instead of failing it on top of
+the restored slot. Without that stamp a released or foreign claim still fails visibly. Contract
+test: `test_attach_lost_crash_between_restore_and_ledger_settles_once` in
+`tests/cron/test_detached_handshake_timeout.py`.
+
 This is the bounded-age fallback, not a hard epoch fence: existing journals do not bind a
 submit to the owner's epoch, and observing a current epoch separately cannot prove which
 owner received that frame. `cron.submit` is idempotent under the original job/request id;

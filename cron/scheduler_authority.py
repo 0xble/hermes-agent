@@ -430,7 +430,7 @@ def _defer_refused_fire(record, row):
     an operator cancel, a lost claim or busy fire fence, or a row past the body gate fails visibly."""
     from cron.cancellation import cancel_requested
     from cron.executions import recover_receipted_execution
-    from cron.scheduler_control import defer_unstarted_fire, occurrence_deferred_by
+    from cron.scheduler_control import defer_unstarted_fire_once
 
     params, job = record['params'], record.get('job') or {}
     if cancel_requested(params['request_id']):
@@ -439,12 +439,10 @@ def _defer_refused_fire(record, row):
             or row.get('status') not in {'claimed', 'running', 'unknown'}):
         return False
     error = record['refusal'][3]
-    outcome = defer_unstarted_fire(job, error, pause=record.get('pause_recorded'),
-                                   execution_id=params['request_id'])
-    if outcome is None and occurrence_deferred_by(params['job_id'], params['request_id']):
-        # This attempt's restore already committed (by its firer or an earlier pass) before
-        # the process died: settle the row and journal only, never book the refusal too.
-        outcome = 'deferred'
+    # An earlier restore by this attempt (its firer or a prior pass) counts as deferred: settle
+    # the row and journal only, never book the refusal too.
+    outcome = defer_unstarted_fire_once(job, error, pause=record.get('pause_recorded'),
+                                        execution_id=params['request_id'])
     if outcome is None:
         return False
     detail = ('Not started; occurrence superseded by an operator edit: ' if outcome == 'superseded'
