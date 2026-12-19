@@ -65,11 +65,12 @@ def test_real_exact_target_still_wins_over_app():
     """Guard: a genuine pid/window pair keeps its exact-targeting behaviour."""
     backend = _backend_with_windows(_WINDOWS)
 
-    # Ids that match no enumerated window: only the exact branch can produce
-    # this label, so it proves discovery was bypassed rather than consulted.
+    # A real pair wins over app=, and the latest inventory supplies its owner: the caller's label never does.
+    cap = backend.capture(mode="som", app="Ghost", pid=200, window_id=2)
+    assert cap.app == "Comet", f"exact targeting was bypassed; detail={cap.window_title!r}"
+    # A pair the inventory does not know is refused rather than captured under the caller's label.
     cap = backend.capture(mode="som", app="Ghost", pid=999, window_id=99)
-
-    assert cap.app == "Ghost", f"exact targeting was bypassed; detail={cap.window_title!r}"
+    assert cap.app != "Ghost" and "not an identified window" in cap.window_title
 
 
 def test_partial_target_still_reports_the_missing_half():
