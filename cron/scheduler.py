@@ -3342,7 +3342,7 @@ def _settled_before_outcome(job, success, error, execution_id, fire_owner, owner
     if (get_execution(execution_id) or {}).get('body_phase') not in (None, 'attach_lost'):
         return False
     from cron.scheduler_control import defer_unstarted_fire
-    outcome = defer_unstarted_fire(job, error or "gateway handshake failed")
+    outcome = defer_unstarted_fire(job, error or "gateway handshake failed", execution_id=execution_id)
     if outcome is None:
         # Refused (lost claim or busy/fenced write): nothing was restored. The ordinary
         # failure lane owns visible delivery, incident bookkeeping, claim release, and

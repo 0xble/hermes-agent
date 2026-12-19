@@ -13,6 +13,23 @@ MISSING_SUBMIT_READS = 2
 # Job flag (like ``_session_store_unavailable``): no body can have started, either
 # before submit or behind the detached attach gate. The firer may restore the occurrence.
 NOT_STARTED_FLAG = '_gateway_not_started'
+# Pauses between resubmits the owner refused because state.db's writer stayed busy past its
+# write patience. Submit is an exact retry of one request id, so a resubmit never doubles a fire.
+STORAGE_RETRY_DELAYS = (2, 5, 10, 20)
+
+
+def _storage_refusal(exc):
+    """The owner refused a submit only because its store was transiently busy or unavailable."""
+    from hermes_cli.gateway_client import GatewayRPCError
+    if isinstance(exc, GatewayRPCError):
+        return str(exc) == 'storage_unavailable'
+    from persistence.core.errors import AuthorityRefusal, StoreUnavailable, TransientStoreError
+    # An in-process owner raises the translated store error itself (a writer-mutex timeout is
+    # StoreContention, a deferred maintenance write is AuthorityRefusal('storage_unavailable'));
+    # over RPC the same failures answer 5001.
+    if isinstance(exc, AuthorityRefusal):
+        return exc.reason == 'storage_unavailable'
+    return isinstance(exc, (TransientStoreError, StoreUnavailable))
 
 
 class CronExecutionUnknown(RuntimeError):
@@ -112,7 +129,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         record = json.loads(journal.read_text(encoding='utf-8-sig'))
         if record['params'] != params:
             raise CronExecutionUnknown('cron admission identity conflict')
-    attempted = journal.exists()
+    attempted = prior_journal = journal.exists()
     owner = owner_for_home(get_hermes_home())
 
     def write_journal():
@@ -126,17 +143,63 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                     record[key] = saved[key]
             atomic_json_write(journal, dict(saved, **record), mode=0o600, fsync_dir=True)
 
+    def drop_unsent_journal():
+        # Same lock as write_journal and recovery's pause/settlement writes, so a merge that
+        # landed meanwhile is seen here and kept rather than unlinked.
+        with _jobs_lock():
+            saved = json.loads(journal.read_text(encoding='utf-8-sig')) if journal.exists() else {}
+            if any(saved.get(key) is not None
+                   for key in ('pause_recorded', 'canonical_settled', 'refusal', 'receipt')):
+                return False
+            journal.unlink(missing_ok=True)
+            return True
+
     async def save():
         # ``observe`` runs on the owner loop when this process owns the profile: the fsynced journal
         # write (file and directory) waits in a worker, and still completes before the next step.
         await asyncio.to_thread(write_journal)
 
+    def cancelled():
+        return cancel_event is not None and cancel_event.is_set()
+
+    class _CancelledBeforeSubmit(Exception):
+        pass
+
+    async def submit(call):
+        if cancelled():
+            # Checked after the journal save, right before the first send: no admission may follow
+            # a cancel, and nothing has been sent by this attempt yet.
+            raise _CancelledBeforeSubmit()
+        for delay in (*STORAGE_RETRY_DELAYS, None):
+            try:
+                return await call('submit', params)
+            except Exception as exc:
+                # A cancel that lands during the backoff ends the resubmits: no admission may
+                # follow it. The last refusal then settles like any other (recover decides).
+                if delay is None or not _storage_refusal(exc) or cancelled():
+                    raise
+                await asyncio.sleep(delay)
+                if cancelled():
+                    raise
+
     async def observe(call):
         nonlocal attempted
+        if cancelled() and not attempted:
+            # Stopped before anything was sent: no admission may follow the cancel, and with no
+            # journal there is nothing to recover. The caller books the cancel or the lost claim.
+            return False, '', '', 'cancelled before submit'
         attempted = True
         await save()
         try:
-            receipt = await call('submit', params)
+            receipt = await submit(call)
+        except _CancelledBeforeSubmit:
+            if prior_journal:
+                raise  # an earlier process may have sent this request: recovery decides
+            # Nothing of this request was ever sent, so its journal proves nothing; removing it
+            # leaves recovery nothing to book. The caller books the cancel or the lost claim.
+            if not await asyncio.to_thread(drop_unsent_journal):
+                raise  # another writer merged state into it meanwhile: recovery decides
+            return False, '', '', 'cancelled before submit'
         except Exception as exc:
             from hermes_cli.gateway_client import GatewayRPCError
             # A returned owner exception is definite; a transport disconnect is not. Even an
@@ -148,7 +211,14 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                     result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
                     record['refusal'] = result
                     record['job'] = dict(job)
+                    # Refused for a busy store and never admitted: no body ran, so the scheduler
+                    # restores this occurrence instead of booking a failed run. Recorded in the
+                    # same write as the refusal, so receipt recovery defers it too when this
+                    # firer dies before its own tail.
+                    record['not_started'] = _storage_refusal(exc)
                     await save()
+                    if record['not_started']:
+                        job[NOT_STARTED_FLAG] = True
                     return tuple(result)
                 if state['status'] not in {'queued', 'started', 'terminal'}:
                     raise
@@ -387,6 +457,32 @@ def _recovery_state(journal, record, params, allow_connect):
         raise
 
 
+def _defer_refused_fire(record, row):
+    """Restore the occurrence of a fire the owner refused before admission (busy store) whose
+    firer died before its own deferral. False leaves it on the base refusal path: a manual fire,
+    an operator cancel, a lost claim or busy fire fence, or a row past the body gate fails visibly."""
+    from cron.executions import recover_receipted_execution
+    from cron.scheduler_control import defer_unstarted_fire_once
+
+    params, job = record['params'], record.get('job') or {}
+    if (row is None or row.get('job_id') != params['job_id'] or row.get('body_phase') is not None
+            or row.get('status') not in {'claimed', 'running', 'unknown'}):
+        return False
+    error = record['refusal'][3]
+    # An earlier restore by this attempt (its firer or a prior pass) counts as deferred: settle
+    # the row and journal only, never book the refusal too.
+    outcome = defer_unstarted_fire_once(job, error, pause=record.get('pause_recorded'),
+                                        execution_id=params['request_id'])
+    if outcome is None:
+        return False
+    detail = ('Not started; occurrence superseded by an operator edit: ' if outcome == 'superseded'
+              else 'Not started; occurrence deferred: ') + error
+    recover_receipted_execution(params['request_id'], params['job_id'], success=False, error=detail,
+                                delivery_outcome='deferred')
+    retire_completed_journal(params['job_id'], params['request_id'])
+    return True
+
+
 def reconcile_pending(*, allow_connect=True):
     """Observe prepared fires; never submit missing or interrupted work.
 
@@ -431,6 +527,8 @@ def reconcile_pending(*, allow_connect=True):
             pending_canonical = 'worker_result' in record and not record.get('canonical_settled')
             if (terminal_execution or booked_completion) and not pending_canonical:
                 retire_completed_journal(params['job_id'], params['request_id'])
+                continue
+            if record.get('not_started') and 'refusal' in record and _defer_refused_fire(record, row):
                 continue
             state = _recovery_state(journal, record, params, allow_connect)
             if state is None:

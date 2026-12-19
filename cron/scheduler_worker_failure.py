@@ -19,7 +19,7 @@ def defer_proven_unstarted_worker(
     empty transcript nor started_at is proof. Reconnect refusals and hard-wall
     failures stay on the visible failure lane. NULL/legacy and started rows fail closed.
     """
-    from cron.scheduler_control import defer_unstarted_fire
+    from cron.scheduler_control import defer_unstarted_fire_once
 
     if (execution.get('job_id') != job['id'] or execution.get('body_phase') != 'attach_lost'
             or execution.get('status') not in {'failed', 'unknown'}
@@ -27,8 +27,9 @@ def defer_proven_unstarted_worker(
         return False
     deferred = dict(job, _scheduled_instant=(
         job.get('_scheduled_instant') or execution['scheduled_instant']))
-    outcome = defer_unstarted_fire(
-        deferred, execution.get('error') or 'Detached worker died before body start', pause=pause)
+    outcome = defer_unstarted_fire_once(
+        deferred, execution.get('error') or 'Detached worker died before body start',
+        execution_id=execution['id'], pause=pause)
     if outcome is None:
         # No occurrence restored (busy fence, lost claim): stay on the base failure lane.
         return False
