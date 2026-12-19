@@ -63,12 +63,18 @@ class Job:
 @functools.cache
 def jobs_of(workflow: str) -> dict:
     """The ``jobs:`` of a workflow file of the checkout."""
+    # The maintained fork does not carry the upstream Stable Release workflow. Release
+    # policy code still runs in shared checks and must treat that graph as unavailable,
+    # leaving affected jobs unknown and therefore blocking instead of crashing discovery.
+    path = WORKFLOWS / workflow
+    if not path.is_file():
+        return {}
     # Imported here, not at module top: scripts.releases.stable imports this module and runs on
     # bare release interpreters (release_artifacts, the gates); only reading a waiver needs YAML,
     # and those steps run through scripts.ci.python_packages ruamel.yaml.
     from ruamel.yaml import YAML
 
-    return YAML(typ="safe").load((WORKFLOWS / workflow).read_text(encoding="utf-8-sig"))["jobs"]
+    return YAML(typ="safe").load(path.read_text(encoding="utf-8-sig"))["jobs"]
 
 
 def needs(job: dict) -> set[str]:
@@ -106,13 +112,15 @@ def _job(workflow: str, job_id: str, kind: Kind) -> Job:
 
 
 @functools.cache
-def root(caller: str) -> Job:
+def root(caller: str) -> Job | None:
     """stable-release.yml's job ``caller`` and every job it runs.
 
     A caller that is itself one job (no ``uses:``) is its own only leg; tests/ci checks that
     only the summary gates wait on a waivable caller.
     """
-    job = jobs_of(ROOT)[caller]
+    job = jobs_of(ROOT).get(caller)
+    if job is None:
+        return None
     return _job(ROOT, caller, Kind.CALL if "uses" in job else Kind.AGGREGATOR if aggregator(job) else Kind.LEG)
 
 
@@ -152,9 +160,12 @@ def readings(caller: str, name: str, listing: frozenset[str] | None = None) -> t
     With the run's ``listing``, a tie between calls is settled by what the run lists under
     each; without it (a record checked on its own) every reading the names allow is kept.
     """
-    found = _best(_readings(name.split(_SEP), (root(caller),), listing, "", False))
+    caller_root = root(caller)
+    if caller_root is None:
+        return ()
+    found = _best(_readings(name.split(_SEP), (caller_root,), listing, "", False))
     if len(found) > 1 and listing is not None:
-        found = _best(_readings(name.split(_SEP), (root(caller),), listing, "", True))
+        found = _best(_readings(name.split(_SEP), (caller_root,), listing, "", True))
     return found
 
 
@@ -166,7 +177,8 @@ def _best(found) -> tuple[Job, ...]:
 
 def owns(caller: str, name: str) -> bool:
     """Whether the run job ``name`` is ``caller`` itself or one of the jobs it runs."""
-    return _head(name.split(_SEP), root(caller)) is not None
+    caller_root = root(caller)
+    return caller_root is not None and _head(name.split(_SEP), caller_root) is not None
 
 
 def kind(caller: str, name: str, listing: frozenset[str]) -> Kind | None:
