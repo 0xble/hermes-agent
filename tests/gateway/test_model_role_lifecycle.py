@@ -27,9 +27,7 @@ def lane(tmp_path, monkeypatch):
     home = tmp_path / "owner"
     home.mkdir()
     cfg = {
-        "model": {"default": "base", "provider": "baseline", "attended": {
-            "model": "attended-model", "provider": "attended-provider", "idle_revert_minutes": 1,
-        }},
+        "model": {"default": "base", "provider": "baseline"},
         "model_aliases": {
             "default": {"model": "base", "provider": "baseline"},
             "attended": {"model": "attended-model", "provider": "attended-provider"},
@@ -86,7 +84,7 @@ def _wire_role_provider(lane, monkeypatch, server):
     import run_agent
     import agent.model_metadata as metadata
 
-    lane.cfg["model"].update(provider="custom", attended={})
+    lane.cfg["model"]["provider"] = "custom"
     for preset in lane.cfg["model_aliases"].values():
         preset["provider"] = "custom"
     lane.cfg["platform_toolsets"] = {"telegram": ["memory"]}
