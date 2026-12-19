@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -38,6 +38,11 @@ class ReplyReceipt:
     last_delivery_text: str = ""
     log_dir: Path | None = None
     timing: TurnTiming | None = None
+    # A machine or eventless execution has no inbound of its own. It binds a carrier that logs
+    # nothing, so its deliveries still reach human inputs folded into it (``join_running_turn``).
+    carrier: bool = False
+    joined_at: float | None = None  # set on a steered or redirected input when it joins a turn
+    joined: list[ReplyReceipt] = field(default_factory=list)
 
 
 _current: contextvars.ContextVar[ReplyReceipt | None] = contextvars.ContextVar(
@@ -51,6 +56,8 @@ _ANSWERED_MAX = 4096
 
 
 def _emit(receipt: ReplyReceipt, event: str, timestamp: float, **details: Any) -> None:
+    if receipt.carrier:
+        return
     try:
         if event in {"received", "agent_start", "first_reply"}:
             fields = ("profile", "platform", "chat_id", "thread_id", "turn_id", "message_id", "origin")
@@ -180,15 +187,28 @@ def record_received(event: Any) -> ReplyReceipt | None:
         return None
 
 
-def bind_agent_start(event: Any) -> None:
+def _carrier(event: Any, source: Any) -> ReplyReceipt:
+    source = getattr(event, "source", None) or source
+    chat, thread = getattr(source, "chat_id", None), getattr(source, "thread_id", None)
+    return ReplyReceipt({"chat_id": str(chat) if chat is not None else None,
+                         "thread_id": str(thread) if thread is not None else None}, carrier=True)
+
+
+def bind_agent_start(event: Any, source: Any = None) -> ReplyReceipt:
     """Bind the admitted event so newly constructed consumers retain its own receipt.
 
-    Event-less interrupt text has no attributable inbound message. Clear the parent
-    receipt rather than logging this text as an answer to the chain head.
+    A machine opener or event-less interrupt text has no attributable inbound message. It
+    gets a fresh carrier rather than the parent receipt, so its text never answers the chain
+    head, while a human input folded into it later is still answered by its deliveries.
+    Returns the bound receipt, which the session's turn keeps for ``join_running_turn``.
     """
     receipt = record_received(event)
+    if receipt is None:
+        receipt = _carrier(event, source)
+        if event is not None:
+            event._reply_latency_receipt = receipt  # the outer final send reads it from the event
     _current.set(receipt)  # synthetic turns must clear an inherited human clock
-    if receipt is not None and not receipt.started:
+    if not receipt.carrier and not receipt.started:
         receipt.started = True
         now = time.time()
         received = getattr(event, "_attended_activity_received_at", None) or now
@@ -198,7 +218,32 @@ def bind_agent_start(event: Any) -> None:
             receipt.timing.mark("admitted", receipt.admitted_at)
         receipt.timing.mark("agent_start", now)
         _emit(receipt, "agent_start", now)
-    turn_timing.bind(receipt.timing if receipt is not None else None)
+    turn_timing.bind(receipt.timing)
+    return receipt
+
+
+def join_running_turn(receipt: ReplyReceipt | None, event: Any) -> None:
+    """A steer or redirect folded *event* into the execution bound to *receipt*.
+
+    That execution's later confirmed deliveries answer *event* too, each at its own transport
+    clock. A delivery confirmed before the join never does. Telemetry only, so it never raises.
+    """
+    try:
+        joined = record_received(event)
+        if receipt is None or joined is None or joined is receipt or joined.started:
+            return  # a repeated delivery callback joins once
+        joined.started = True
+        joined.joined_at = time.time()
+        receipt.joined.append(joined)
+        _emit(joined, "agent_start", joined.joined_at, start_kind="joined_turn")
+    except Exception:
+        logger.debug("Could not join reply latency receipt", exc_info=True)
+
+
+def _owners(receipt: ReplyReceipt, stamp: float) -> tuple[ReplyReceipt, ...]:
+    """The receipt plus every input that had joined it by *stamp*."""
+    return (receipt, *(joined for joined in tuple(receipt.joined)
+                       if joined.joined_at is not None and joined.joined_at <= stamp))
 
 
 def record_admitted(event: Any) -> None:
@@ -280,6 +325,12 @@ def record_first_reply(
         return
     raw = getattr(result, "raw_response", None)
     stamp = raw.get("reply_latency_confirmed_at", time.time()) if isinstance(raw, dict) else time.time()
+    for owner in _owners(receipt, stamp):
+        _record_delivery(owner, text, stamp, kind)
+    return stamp
+
+
+def _record_delivery(receipt: ReplyReceipt, text: str, stamp: float, kind: str) -> None:
     receipt.last_delivery_at, receipt.last_delivery_kind = stamp, kind
     receipt.last_delivery_text = text.strip()
     if not receipt.visible:
@@ -293,7 +344,6 @@ def record_first_reply(
         if receipt.timing is not None:
             receipt.timing.mark("first_reply", stamp)
         _emit(receipt, "first_reply", stamp, delivery_kind=kind)
-    return stamp
 
 
 def _is_final_text(payload: dict[str, Any]) -> bool:
@@ -317,7 +367,7 @@ def _payload_destination(payload: dict[str, Any]) -> tuple[str | None, str | Non
 def pending_reply_identity(kind: str, payload: dict[str, Any]) -> dict[str, Any] | None:
     """The inbound a durable final-text send answers, while that input still has no first reply."""
     receipt = current_receipt()
-    if (kind != "send" or receipt is None or receipt.replied
+    if (kind != "send" or receipt is None or receipt.carrier or receipt.replied
             or not (_delivery_kind.get() or "").startswith("text_")
             or _receipt_key(receipt) in _ANSWERED
             or not _is_final_text(payload)
@@ -363,7 +413,8 @@ def transport_confirmed(text: str, result: Any, *, chat_id: str, thread_id: Any 
 def record_final_reply(receipt: ReplyReceipt | None, text: str, result: Any, *, kind="text_send") -> None:
     stamp = record_first_reply(receipt, text, result, kind=kind)
     if stamp is not None:
-        _emit(receipt, "final_delivery", stamp, delivery_kind=kind)
+        for owner in _owners(receipt, stamp):
+            _emit(owner, "final_delivery", stamp, delivery_kind=kind)
         emit_turn_timing(receipt, "final_delivery", stamp)
 
 
@@ -394,6 +445,7 @@ def record_stream_final(receipt: ReplyReceipt | None, text: str) -> None:
     if (receipt is not None and receipt.last_delivery_at is not None
             and (receipt.last_delivery_kind or "").startswith("text_")
             and text.strip() and receipt.last_delivery_text == text.strip()):
-        _emit(receipt, "final_delivery", receipt.last_delivery_at,
-              delivery_kind=receipt.last_delivery_kind)
+        for owner in _owners(receipt, receipt.last_delivery_at):
+            _emit(owner, "final_delivery", receipt.last_delivery_at,
+                  delivery_kind=receipt.last_delivery_kind)
         emit_turn_timing(receipt, "final_delivery", receipt.last_delivery_at)
