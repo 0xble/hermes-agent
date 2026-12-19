@@ -262,9 +262,24 @@ class TestSkillViewDedupRaces:
         assert again.get("dedup") is True
 
 
+def _pin_skills_clock(monkeypatch, at: float) -> dict:
+    """Pin ``time.monotonic`` as skills_tool sees it. The fast-path fingerprint carries a
+    ``monotonic() // _SKILLS_CACHE_TTL_SECONDS`` epoch, so two views on either side of an epoch
+    boundary take the full path by design; a real clock lands there at random."""
+    import types
+    import tools.skills_tool as st
+    clock = {"t": at}
+    shim = types.SimpleNamespace(**{k: getattr(time, k) for k in dir(time) if not k.startswith("__")})
+    shim.monotonic = lambda: clock["t"]
+    monkeypatch.setattr(st, "time", shim)
+    return clock
+
+
 class TestFastRepeatPath:
     def test_repeat_skips_resolve_and_edit_forces_full_path(self, skills_home, monkeypatch):
         import tools.skills_tool as st
+        ttl = st._SKILLS_CACHE_TTL_SECONDS
+        _pin_skills_clock(monkeypatch, (time.monotonic() // ttl + 0.5) * ttl)
         assert _view("demo-dedup-skill")["success"]
         monkeypatch.setattr(st, "skill_view", lambda *a, **k: pytest.fail("heavy path taken"))
         again = _view("demo-dedup-skill")
@@ -274,6 +289,19 @@ class TestFastRepeatPath:
         md.write_text(md.read_text() + "\nchanged\n", encoding="utf-8")
         st._SCAN_POLL.clear()
         assert "status" not in _view("demo-dedup-skill") or _view("demo-dedup-skill").get("status") != "unchanged"
+
+    def test_cache_ttl_epoch_boundary_forces_full_path(self, skills_home, monkeypatch):
+        import tools.skills_tool as st
+        ttl = st._SKILLS_CACHE_TTL_SECONDS
+        boundary = (time.monotonic() // ttl + 1) * ttl
+        clock = _pin_skills_clock(monkeypatch, boundary - 0.5)
+        assert _view("demo-dedup-skill")["success"]
+        clock["t"] = boundary + 0.5
+        heavy = []
+        real = st.skill_view
+        monkeypatch.setattr(st, "skill_view", lambda *a, **k: heavy.append(1) or real(*a, **k))
+        assert _view("demo-dedup-skill")["success"]
+        assert heavy, "a repeat across the cache-TTL epoch must re-resolve (shadowing installs)"
 
     def test_context_loss_boundary_drops_fast_record(self, skills_home):
         assert _view("demo-dedup-skill")["success"]
