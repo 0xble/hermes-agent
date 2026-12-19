@@ -39,6 +39,24 @@ _ELIGIBLE_SQL = ("SELECT id FROM messages WHERE id IN ({markers}) AND +session_i
                  "AND NOT EXISTS (SELECT 1 FROM compression_locks WHERE session_id=? AND expires_at>?)")
 
 
+def _remote_db_verified(receipt: dict) -> bool:
+    db = receipt["state_db"]
+    verified = receipt["remote_verification"]
+    snapshot = receipt["snapshot_id"]
+    if verified.get("mode") == "full_restore_sha256":
+        # The backup producer verifies the exact Restic snapshot and hashes all
+        # restored files. Only sampled readbacks duplicate the ID and file sizes.
+        return (verified["status"] == "verified"
+                and receipt["source"] == "hermes" and receipt["snapshot_tags"] == ["source:hermes"]
+                and re.fullmatch(r"[0-9a-f]{64}", snapshot) is not None
+                and verified.get("snapshot_id", snapshot) == snapshot
+                and verified["sha256"]["state.db"] == db["sha256"])
+    remote_db = verified["files"]["state.db"]
+    return (bool(snapshot) and verified["snapshot_id"] == snapshot and remote_db["bytes"] == db["bytes"]
+            and ((verified.get("status") == "sampled" and remote_db.get("mode") == "sampled_byte_ranges"
+                  and bool(remote_db.get("ranges"))) or verified.get("full_restore_verified") is True))
+
+
 def _backup_verified(path: Path, store_id: str | None) -> bool:
     """Accept the daily backup's current (or last known good) verified receipt, only when its
     snapshot carries this store's ``store_instance_id``: a receipt for another profile's
@@ -49,8 +67,6 @@ def _backup_verified(path: Path, store_id: str | None) -> bool:
         if receipt["status"] != "ok":
             receipt = receipt["last_verified_success"]
         db = receipt["state_db"]
-        verified = receipt["remote_verification"]
-        remote_db = verified["files"]["state.db"]
         completed = datetime.fromisoformat(receipt["completed_at"])
         captured = datetime.fromisoformat(db["snapshot_at"])
         now = datetime.now(UTC)
@@ -59,10 +75,8 @@ def _backup_verified(path: Path, store_id: str | None) -> bool:
                 and bool(store_id) and db["store_instance_id"] == store_id
                 and db["file"] == "state.db" and db["quick_check"] == "ok"
                 and re.fullmatch(r"[a-fA-F0-9]{64}", db["sha256"]) is not None
-                and type(db["bytes"]) is int and db["bytes"] > 0 and remote_db["bytes"] == db["bytes"]
-                and bool(receipt["snapshot_id"]) and verified["snapshot_id"] == receipt["snapshot_id"]
-                and ((verified.get("status") == "sampled" and remote_db.get("mode") == "sampled_byte_ranges"
-                      and bool(remote_db.get("ranges"))) or verified.get("full_restore_verified") is True))
+                and type(db["bytes"]) is int and db["bytes"] > 0
+                and _remote_db_verified(receipt))
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
         return False
 

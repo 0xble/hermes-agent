@@ -49,7 +49,38 @@ def _verified_receipt(path, *, age_hours=1, verified=True, matching_size=True, s
     }), encoding="utf-8")
 
 
-@pytest.mark.parametrize("gate", ["open", "stale", "missing", "unverified", "wrong_size", "low_disk",
+def _full_readback(receipt):
+    data = json.loads(receipt.read_text())
+    data.update(source="hermes", snapshot_id="a" * 64, snapshot_tags=["source:hermes"],
+                remote_verification={"status": "verified", "mode": "full_restore_sha256",
+                                     "sha256": {"state.db": data["state_db"]["sha256"]}})
+    receipt.write_text(json.dumps(data))
+    return data
+
+
+def test_full_readback_requires_this_snapshot_and_store(tmp_path):
+    receipt = tmp_path / "backup.json"
+    _verified_receipt(receipt)
+    original = _full_readback(receipt)
+    store = original["state_db"]["store_instance_id"]
+    assert retention._backup_verified(receipt, store)
+    assert not retention._backup_verified(receipt, "different-store")
+    remote = original["remote_verification"]
+    for change in (
+        {"source": "other"}, {"snapshot_tags": ["source:other"]}, {"snapshot_id": ""},
+        {"remote_verification": {**remote, "snapshot_id": "b" * 64}},
+        {"remote_verification": {**remote, "mode": "other"}},
+        {"remote_verification": {**remote, "status": "pending"}},
+        {"remote_verification": {**remote, "sha256": {}}},
+        {"remote_verification": {**remote, "sha256": {"state.db": "1" * 64}}},
+        {"state_db": {**original["state_db"], "quick_check": "failed"}},
+        {"state_db": {**original["state_db"], "snapshot_at": (datetime.now(UTC) - timedelta(hours=31)).isoformat()}},
+    ):
+        receipt.write_text(json.dumps({**original, **change}))
+        assert not retention._backup_verified(receipt, store), change
+
+
+@pytest.mark.parametrize("gate", ["open", "full_readback", "stale", "missing", "unverified", "wrong_size", "low_disk",
                                   "window_closed", "default_off", "owner_missing", "startup"])
 def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
     import hermes_cli.config
@@ -62,6 +93,8 @@ def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
     if gate != "missing":
         _verified_receipt(receipt, age_hours=40 if gate == "stale" else 1, verified=gate != "unverified",
                           matching_size=gate != "wrong_size")
+        if gate == "full_readback":
+            _full_readback(receipt)
     assert not process_ownership.owns(tmp_path)
     if gate != "owner_missing":
         process_ownership.reserve([tmp_path])
@@ -101,10 +134,11 @@ def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
         with db._read_ctx() as conn:
             contents = {row[0] for row in conn.execute("SELECT content FROM messages")}
             matches = conn.execute("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'redotter'").fetchone()[0]
+        allowed = gate in ("open", "full_readback")
         assert contents == {"foreground", "rewound", "recent", "held history"} | (
-            set() if gate == "open" else {"deletable redotter"})
-        assert matches == int(gate != "open")
-        if gate == "open":
+            set() if allowed else {"deletable redotter"})
+        assert matches == int(not allowed)
+        if allowed:
             assert caplog.text.count("rows_deleted=1") == 1
             assert "page_count=" in caplog.text
             assert "freelist_count=" in caplog.text
