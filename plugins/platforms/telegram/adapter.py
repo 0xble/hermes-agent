@@ -210,8 +210,6 @@ _MEDIA_KIND_KEYS = {
 
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, TextBatchKey, shared_sender_suffix
 from plugins.platforms.telegram.rich_messages import project_rich_message
-from plugins.platforms.telegram.reply_anchor import (
-    DELIVERED_ANCHOR_KEY, REPLY_ANCHOR_KEY, carry_reply_anchor, new_reply_anchor, with_reply_anchor)
 from plugins.platforms.telegram.rich_delivery import is_rich_capability_error, is_rich_fallback_error, rich_message_payload
 from plugins.platforms.telegram.rich_markdown import RICH_EMAIL_TOKEN_RE
 from plugins.platforms.telegram.telegram_audio_meta import (
@@ -1812,7 +1810,7 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
 
     async def _try_send_rich(
         self, chat_id: str, content: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
-        *, anchor_ok: bool = True) -> Optional[SendResult]:
+    ) -> Optional[SendResult]:
         """Attempt a single ``sendRichMessage``. Returns a SendResult (success, or a transient failure the
         caller must NOT legacy-resend), or ``None`` = fall back to legacy MarkdownV2."""
         thread_id = self._metadata_thread_id(metadata)
@@ -1827,29 +1825,18 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
         if reply_to_id is not None:
             # sendRichMessage takes reply_parameters, NOT reply_to_message_id (silently ignored → anchor dropped).
             payload["reply_parameters"] = {"message_id": reply_to_id}
-        # An invisible anchor ties a later reaction on Brian's copy to this reply. Never required: a rejected
-        # anchor retries once as the same message without it, so the send never depends on the marker.
-        anchor = new_reply_anchor() if anchor_ok and self._wants_reply_anchor(chat_id, thread_id, metadata) else None
         request = self._standalone_rich_request or self._request_rich_message
-        while True:
-            attempt = payload
-            if anchor:
-                attempt = {**payload, "rich_message": with_reply_anchor(payload["rich_message"], anchor)}
-            try:
-                # Raw Bot API result: return_type=Message would make PTB deserialize a 10.1 shape it doesn't
-                # fully model; a post-delivery parse error ≠ send failure.
-                msg = await request(attempt)
-                break
-            except Exception as exc:
-                if self._rich_rejected(exc, "sendRichMessage", "MarkdownV2"):
-                    if anchor:
-                        anchor = None
-                        continue
-                    return None
-                wait = _telegram_retry_after(exc)
-                if wait is not None:
-                    return self._record_send_flood_cooldown(chat_id, wait)
-                return self._rich_transient_result(exc, "sendRichMessage")
+        try:
+            # Raw Bot API result: return_type=Message would make PTB deserialize a 10.1 shape it doesn't
+            # fully model; a post-delivery parse error ≠ send failure.
+            msg = await request(payload)
+        except Exception as exc:
+            if self._rich_rejected(exc, "sendRichMessage", "MarkdownV2"):
+                return None
+            wait = _telegram_retry_after(exc)
+            if wait is not None:
+                return self._record_send_flood_cooldown(chat_id, wait)
+            return self._rich_transient_result(exc, "sendRichMessage")
         if isinstance(msg, dict):
             message_id = msg.get("message_id")
             if message_id is None:
@@ -1862,17 +1849,8 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
         if message_id is None:
             from plugins.platforms.telegram.telegram_send_errors import idless_send_result
             return idless_send_result(self.name, chat_id, "sendRichMessage")
-        if anchor:
-            result.raw_response = {**(result.raw_response or {}), REPLY_ANCHOR_KEY: {
-                "name": anchor, "chat_id": str(chat_id), "message_id": str(message_id)}}
         await self._record_sent_text(chat_id, message_id, content)
         return result
-
-    def _wants_reply_anchor(self, chat_id: str, thread_id: Optional[str], metadata: Optional[dict[str, Any]]) -> bool:
-        """Anchor only a final reply into a DM topic, never progress or notice sends."""
-        if isinstance(metadata, dict) and (metadata.get("_interim_send") or metadata.get("copy_block")):
-            return False
-        return self._is_private_dm_topic_send(chat_id, thread_id, metadata)
 
     async def _request_rich_message(self, payload: dict[str, Any]):
         bot = self._bot
@@ -4524,11 +4502,10 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
         self, chat_id: str, result: SendResult, *, reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
         """Send only the chunks a partial ``send()`` could not deliver (``undelivered_chunks``, or the never-attempted
         ``unattempted_chunks``), continuing the message-id sequence; ``None`` when no tail is certain-undelivered.
-        The reply's first-part anchor, when one was delivered, rides along so the eventual success binds it."""
+        Previously delivered chunks are never resent."""
         raw = result.raw_response if isinstance(result.raw_response, dict) else {}
-        anchor = raw.get(DELIVERED_ANCHOR_KEY)
         if raw.get("undelivered_rich_parts") and self._bot:  # a rich part that never left: resend it rich
-            return carry_reply_anchor(await resume_rich_parts(self, chat_id, result, metadata), anchor)
+            return await resume_rich_parts(self, chat_id, result, metadata)
         undelivered = raw.get("undelivered_chunks") or raw.get("unattempted_chunks")
         if not undelivered or not self._bot:
             return None
@@ -4537,17 +4514,16 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
         async with self._chat_send_lock(chat_id):
             cooldown = self._send_flood_cooldown_remaining(chat_id)
             if cooldown is not None:
-                return carry_reply_anchor(
-                    self._with_partial_send(_flood_cap_result(cooldown), list(undelivered), delivered), anchor)
+                return self._with_partial_send(_flood_cap_result(cooldown), list(undelivered), delivered)
             error_types = self._telegram_error_types()
             try:
-                return carry_reply_anchor(await self._send_chunks(
-                    chat_id, list(undelivered), delivered, reply_to, metadata, error_types), anchor)
+                return await self._send_chunks(
+                    chat_id, list(undelivered), delivered, reply_to, metadata, error_types)
             except Exception as e:
                 classified = classify_send_exception(self, e)
-                return carry_reply_anchor(self._with_partial_send(
+                return self._with_partial_send(
                     classified, list(undelivered)[len(delivered) - prior:], delivered,
-                    tail_certain=classified.retryable), anchor)
+                    tail_certain=classified.retryable)
 
     async def send_or_update_status(
         self, chat_id: str, status_key: str, content: str, *, metadata: Optional[dict[str, Any]] = None) -> SendResult:
