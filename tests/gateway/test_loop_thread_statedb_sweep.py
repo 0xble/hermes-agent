@@ -59,12 +59,10 @@ def _source(**overrides) -> SessionSource:
 
 @pytest.fixture
 def lane(tmp_path, monkeypatch):
-    """A real runner with an older profile on the production per-turn path."""
+    """A real runner with a separate profile on the production per-turn path."""
     home = tmp_path / "owner"
     home.mkdir()
-    cfg = {"model": {"default": "base", "provider": "baseline", "attended": {
-        "model": "attended-model", "provider": "attended-provider", "idle_revert_minutes": 1,
-    }}}
+    cfg = {"model": {"default": "base", "provider": "baseline"}}
     (home / "config.yaml").write_text(yaml.safe_dump(cfg))
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions", multiplex_profiles=True))
     source = _source()

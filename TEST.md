@@ -1,4 +1,27 @@
-# Reaction turn acceptance test
+# Hermes acceptance tests
+
+## Saved model choices
+
+In the candidate checkout, set `HERMES_PYTHON` to the test interpreter. These
+checks use temporary profiles, synthetic jobs and a local routing database.
+They need no credentials, network, gateway or real profile.
+
+```sh
+scripts/run_tests.sh tests/hermes_cli/test_model_alias_migration.py \
+  tests/hermes_cli/test_model_alias_db_migration.py \
+  tests/hermes_cli/test_config_migration_transaction.py
+```
+
+Exercise `python -m hermes_cli.config_migrations_model_aliases --home DIR`
+on a temporary profile with a legacy `model.attended` route, a different
+explicit `attended` alias, a cron job pinned to `@attended` and a custom
+fallback list. First append `--dry-run` and check that no input changed.
+Applying the migration should remove automatic switching, keep the explicit
+alias and ordered chain, and store the bare job alias. A second run should
+report no changes. The job and a saved topic should resolve the explicit
+alias through the native scheduler and gateway without making a model call.
+
+## Reaction turn acceptance test
 
 Run from the candidate's linked worktree with its existing `.venv`. This test needs neither model credentials nor a live gateway. It uses a Telegram adapter with a local, in-memory transport and never sends to Telegram or Slack.
 
