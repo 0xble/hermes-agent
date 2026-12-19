@@ -497,13 +497,13 @@ def test_old_langfuse_plugin_key_keeps_naming_the_catalog_plugin(tmp_path, monke
 @pytest.mark.parametrize(("delegation", "expected"), [
     ("backend: model_map", True),
     ("backend: profile_routes", True),
-    ("model_preset: delegation-sol", True),
-    ("by_parent: {'@uncensored': inherit}", True),
-    ("subagents: {research: {model: old-role}}", True),
+    ("model_preset: delegation-sol", False),
+    ("by_parent: {'@uncensored': inherit}", False),
+    ("subagents: {research: {model: old-role}}", False),
     ("backend: default", False),
     ("max_concurrent_children: 4", False),
 ])
-def test_advanced_delegation_install_detection_covers_both_migration_orders(tmp_path, delegation, expected):
+def test_advanced_delegation_install_requires_a_selected_backend(tmp_path, delegation, expected):
     home = _home(tmp_path, config="delegation:\n  " + delegation + "\n")
     assert lcm.advanced_delegation_in_use(home) is expected
 

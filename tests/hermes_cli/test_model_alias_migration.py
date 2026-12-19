@@ -21,37 +21,64 @@ def _config():
     }
 
 
-def test_config_retirement_keeps_aliases_and_plugin_policy_without_mutating_input():
+def test_config_retirement_keeps_the_selected_delegation_route_without_installing_policy():
     before = _config()
     original = copy.deepcopy(before)
     after, changes = migrate_document(before)
     assert before == original
+    assert after["model"] == {"default": "sol"}
+    assert after["delegation"] == {"model": "delegation-sol", "inherit_service_tier": True}
     assert "model_presets" not in after
-    assert "by_parent" not in after["delegation"]
-    assert "model_preset" not in after["delegation"]
-    route = after["delegation"]["backends"]["model_map"]
-    assert route["default"] == "worker"
-    assert after["delegation"]["inherit_service_tier"] is False
-    assert [(o["name"], after["model_aliases"][o["model"]]["model"], o["reasoning_effort"]) for o in route["options"]] == [
-        ("worker", "gpt-6-luna", "low"), ("explorer", "gpt-6.1-terra", "medium"),
-        ("coder", "gpt-6.1-sol", "high"),
-    ]
-    assert all(o["provider"] == "custom:openai-proxy" and o["service_tier"] == "normal" for o in route["options"])
-    assert all("service_tier" not in entry for o in route["options"] for entry in o["fallback_providers"])
-    assert [entry["model"] for entry in route["options"][2]["fallback_providers"]] == [
-        "claude-sonnet-5-5", "muse-wonder-full-1.0", "grok-4.7"
-    ]
-    assert [entry["model"] for entry in after["cron"]["fallback_providers"]] == [
-        "claude-sonnet-5-5", "muse-wonder-full-1.0", "grok-4.7"
-    ]
-    assert all(entry["model"] != "claude-opus-5-5" for entry in after["cron"]["fallback_providers"])
-    assert "inherit_parent_aliases" not in after["delegation"]
-    assert "advanced-delegation" in after["plugins"]["enabled"]
-    assert after["model_aliases"]["attended"]["model"] == "opus"
-    assert "gpt-6.1-sol" not in after["model_aliases"]
+    assert "plugins" not in after and "cron" not in after
+    assert after["model_aliases"]["delegation-sol"] == {
+        "model": "sol-wire", "provider": "custom:codex", "reasoning_effort": "high",
+    }
     assert changes
-    again, changes = migrate_document(after)
-    assert again == after and changes == []
+    assert migrate_document(after) == (after, [])
+
+
+def test_automatic_controls_are_consumed_without_overwriting_a_live_alias():
+    from hermes_cli.model_alias_runtime import resolve_model_alias
+
+    before = _config()
+    model = before["model"]
+    model.update(idle_revert_minutes=30, compact_before_switch_tokens=80000, switch_context_confirm_tokens=0,
+                 pick_ttl_hours=12)
+    model["attended"].update(notices=False, start_new_sessions=True)
+    current = {"model": "new", "provider": "custom:proxy", "reasoning_effort": "high"}
+    before["model_aliases"]["attended"] = current
+    after, _ = migrate_document(before)
+    assert after["model"] == {"default": "sol", "switch_context_confirm_tokens": 0, "pick_ttl_hours": 12}
+    assert after["model_aliases"]["attended"] == current
+    assert resolve_model_alias("attended", after, required=True).model == "new"
+    del after["model_aliases"]["attended"]
+    assert migrate_document(after) == (after, [])
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_existing_alias_spelling_wins_for_both_profile_and_store_references(tmp_path, nested):
+    from hermes_cli.config_migrations_model_aliases import main
+    from hermes_cli.model_alias_runtime import resolve_model_alias
+    import hermes_yaml as yaml
+
+    cfg = {"model": {"default": "@attended", "attended": {"model": "old"}}}
+    alias = {"AtTended": {"model": "current", "provider": "custom:proxy"}}
+    if nested:
+        cfg["model"]["aliases"] = alias
+    else:
+        cfg["model_aliases"] = alias
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    jobs = tmp_path / "cron/jobs.json"
+    jobs.parent.mkdir()
+    jobs.write_text(json.dumps({"jobs": [{"id": "one", "model": "@ATTENDED"}]}))
+    assert main(["--home", str(tmp_path)]) == 0
+    saved = yaml.safe_load(path.read_text())
+    del cfg["model"]["attended"]
+    cfg["model"]["default"] = "attended"
+    assert saved == cfg
+    assert json.loads(jobs.read_text())["jobs"][0]["model"] == "attended"
+    assert resolve_model_alias("attended", saved, required=True).model == "current"
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
@@ -93,62 +120,38 @@ def test_alias_migration_preserves_proxy_credentials_and_fallback_policy():
     before['model_presets']['delegation-sol']['model'] = 'gpt-6.1-sol'
     before['fallback_providers'] = [{'provider': 'openai', 'model': 'paid'}]
     after, _ = migrate_document(before)
-    assert after['model'] == before['model']
-    assert after['fallback_providers'] == before['fallback_providers']
-    route = after['delegation']['backends']['model_map']['options'][0]
-    assert after['model_aliases']['delegation-sol']['provider'] == 'custom:openai-proxy'
-    assert route['provider'] == 'custom:openai-proxy'
-    assert route['fallback_providers'][0]['model'] == 'claude-haiku-5-5'
+    assert after["model"] == {k: v for k, v in before["model"].items() if k != "attended"}
+    assert after["fallback_providers"] == before["fallback_providers"]
+    assert after["model_aliases"]["delegation-sol"]["provider"] == "custom:openai-proxy"
+    assert after["delegation"]["model"] == "delegation-sol"
 
 
-def test_existing_model_map_migration_preserves_explicit_empty_cron_fallbacks():
-    before, _ = migrate_document(_config())
-    before["cron"] = {"fallback_providers": []}
-    after, changes = migrate_document(before)
-    assert after["cron"]["fallback_providers"] == []
-    assert not any("cron.fallback_providers" in change for change in changes)
+@pytest.mark.parametrize("fallbacks", [
+    [], None, [{"provider": "nous", "model": "custom"}],
+    [{"provider": "custom:claude-proxy", "model": "claude-opus-5-5", "reasoning_effort": "high"},
+     {"provider": "custom:other", "model": "keep", "reasoning_effort": "medium"}],
+])
+def test_existing_routes_survive_legacy_retirement_and_replay(fallbacks):
+    before = {
+        "delegation": {"backend": "default", "model": "selected", "fallback_providers": fallbacks,
+                       "backends": {"model_map": {"default": "background", "redirects": {"worker": "background"},
+                                     "options": [{"name": "background", "model": "worker-model",
+                                                  "provider": "custom:worker"}]}}},
+        "cron": {"model": "cron-model", "fallback_providers": fallbacks},
+        "auxiliary": {key: {"model": "review-model", "fallback_chain": copy.deepcopy(fallbacks)}
+                      for key in ("review", "background_review", "vision", "goal_judge")},
+        "plugins": {"disabled": ["advanced-delegation"]},
+    }
+    assert migrate_document(before) == (before, [])
+    legacy = copy.deepcopy(before)
+    legacy["delegation"].update(by_parent={"@old": "inherit"}, model_preset="obsolete")
+    after, _ = migrate_document(legacy)
+    assert after == before
+    before["delegation"]["backend"] = "model_map"
+    assert migrate_document(before) == (before, [])
 
 
-def test_existing_model_map_migration_preserves_custom_cron_fallbacks():
-    custom = [{"provider": "nous", "model": "x"}]
-    before, _ = migrate_document(_config())
-    before["cron"] = {"fallback_providers": custom}
-    after, changes = migrate_document(before)
-    assert after["cron"]["fallback_providers"] == custom
-    assert not any("cron.fallback_providers" in change for change in changes)
-
-
-def test_existing_model_map_migration_preserves_explicit_none_cron_fallbacks():
-    before, _ = migrate_document(_config())
-    before["cron"] = {"fallback_providers": None}
-    after, changes = migrate_document(before)
-    assert after["cron"]["fallback_providers"] is None
-    assert not any("cron.fallback_providers" in change for change in changes)
-
-
-def test_existing_model_map_migration_repairs_cron_opus_default():
-    before, _ = migrate_document(_config())
-    before["cron"] = {"fallback_providers": [
-        {"provider": "custom:claude-proxy", "model": "claude-opus-5-5"},
-        {"provider": "custom:openai-proxy", "model": "old-fallback"},
-    ]}
-    after, changes = migrate_document(before)
-    assert [entry["model"] for entry in after["cron"]["fallback_providers"]] == [
-        "claude-sonnet-5-5", "muse-wonder-full-1.0", "grok-4.7"
-    ]
-    assert after["cron"]["fallback_providers"][-1]["model"] == "grok-4.7"
-    assert any("cron.fallback_providers" in change for change in changes)
-
-
-def test_retirement_installs_missing_cron_fallbacks():
-    after, changes = migrate_document(_config())
-    assert [entry["model"] for entry in after["cron"]["fallback_providers"]] == [
-        "claude-sonnet-5-5", "muse-wonder-full-1.0", "grok-4.7"
-    ]
-    assert any("cron.fallback_providers" in change for change in changes)
-
-
-def test_migration_persists_disabled_routes_as_comments_through_config_writer(tmp_path, monkeypatch):
+def test_config_writer_keeps_user_choices_on_a_second_migration(tmp_path, monkeypatch):
     import hermes_yaml as yaml
     from hermes_cli.config import atomic_config_replace
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -156,17 +159,9 @@ def test_migration_persists_disabled_routes_as_comments_through_config_writer(tm
     path.write_text(yaml.safe_dump(_config()))
     after, _ = migrate_document(_config())
     atomic_config_replace(path, after)
-    text = path.read_text()
-    assert "# - name: critical" in text and "# - name: writer" in text
-    saved = yaml.safe_load(text)
-    assert len(saved["delegation"]["backends"]["model_map"]["options"]) == 3
-    assert migrate_document(saved)[0] == saved
-    preview = "\n".join(line.replace("# ", "", 1) if line.lstrip().startswith(("# - name:", "#   ")) else line
-                        for line in text.splitlines())
-    options = yaml.safe_load(preview)["delegation"]["backends"]["model_map"]["options"]
-    assert {entry["name"] for entry in options} == {
-        "worker", "explorer", "coder", "critical", "planner", "designer", "visual", "writer",
-    }
+    saved = yaml.safe_load(path.read_text())
+    assert saved == after
+    assert migrate_document(saved) == (saved, [])
 
 
 def test_cli_dry_run_reads_bom_config_without_writing(tmp_path, capsys):
@@ -178,47 +173,3 @@ def test_cli_dry_run_reads_bom_config_without_writing(tmp_path, capsys):
     assert main(["--home", str(tmp_path), "--dry-run"]) == 0
     assert "DRY RUN" in capsys.readouterr().out
     assert config.read_bytes() == before
-
-
-def _review_chain(first_model, effort):
-    return [
-        {"provider": "custom:claude-proxy", "model": first_model, "reasoning_effort": effort, "note": "keep"},
-        {"provider": "custom:openai-proxy", "model": "muse-wonder-full-1.0", "reasoning_effort": effort},
-        {"provider": "xai-oauth", "model": "grok-4.7", "reasoning_effort": effort},
-    ]
-
-
-def test_review_chains_replace_opus_with_sonnet_and_keep_grok_last():
-    before, _ = migrate_document(_config())
-    before["auxiliary"] = {
-        "review": {"model": "gpt-6.1-sol", "fallback_chain": _review_chain("claude-opus-5-5", "high")},
-        "background_review": {"model": "gpt-6.1-sol", "fallback_chain": _review_chain("claude-opus-5-5", "low")},
-        "vision": {"model": "gpt-6.1-sol", "fallback_chain": _review_chain("claude-opus-5-5", "medium")},
-    }
-    after, changes = migrate_document(before)
-    for name, effort in (("review", "high"), ("background_review", "low"), ("vision", "medium")):
-        chain = after["auxiliary"][name]["fallback_chain"]
-        assert [e["model"] for e in chain] == ["claude-sonnet-5-5", "muse-wonder-full-1.0", "grok-4.7"]
-        assert all(e["reasoning_effort"] == effort for e in chain)
-        assert chain[0]["note"] == "keep" and chain[0]["provider"] == "custom:claude-proxy"
-        assert after["auxiliary"][name]["model"] == "gpt-6.1-sol"
-        assert any(f"auxiliary.{name}.fallback_chain" in change for change in changes)
-    again, changes = migrate_document(after)
-    assert again == after and changes == []
-
-
-@pytest.mark.parametrize("route", [
-    {"model": "gpt-6.1-sol"},
-    {"model": "gpt-6.1-sol", "fallback_chain": []},
-    {"model": "gpt-6.1-sol", "fallback_chain": None},
-    {"model": "gpt-6.1-sol", "fallback_chain": [{"provider": "custom:openai-proxy", "model": "x"}]},
-    {"model": "gpt-6.1-sol", "fallback_chain": [{"provider": "other", "model": "claude-opus-5-5"}]},
-    {"model": "claude-opus-5-5", "provider": "custom:claude-proxy", "fallback_chain": [
-        {"provider": "custom:openai-proxy", "model": "gpt-6.1-sol"}]},
-])
-def test_review_migration_leaves_other_routes_alone(route):
-    before, _ = migrate_document(_config())
-    before["auxiliary"] = {"review": copy.deepcopy(route), "goal_judge": {"model": "claude-opus-5-5"}}
-    after, changes = migrate_document(before)
-    assert after["auxiliary"] == before["auxiliary"]
-    assert not any("auxiliary." in change for change in changes)

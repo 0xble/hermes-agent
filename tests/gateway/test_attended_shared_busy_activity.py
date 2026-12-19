@@ -21,8 +21,7 @@ async def flush_busy_burst(adapter, key):
 @pytest_asyncio.fixture
 async def shared_busy(monkeypatch):
     monkeypatch.setattr('gateway.run._load_gateway_config', lambda: {
-        'model': {'default': 'ordinary', 'provider': 'openrouter', 'idle_revert_minutes': 30,
-                  'attended': {'model': 'attended', 'provider': 'openrouter'}},
+        'model': {'default': 'ordinary', 'provider': 'openrouter'},
     })
     adapter, source = _signal(monkeypatch)
     owner = await _busy_owner(monkeypatch, adapter, source, busy_text_mode='queue',

@@ -16,10 +16,7 @@ from gateway.run import GatewayRunner
 from gateway.session import Platform, SessionSource, SessionStore
 
 
-CONFIG = {"model": {
-    "default": "default", "provider": "nous", "idle_revert_minutes": 15,
-    "attended": {"model": "opus", "provider": "anthropic", "reasoning_effort": "high"},
-}}
+CONFIG = {"model": {"default": "default", "provider": "nous"}}
 
 
 @pytest.fixture
