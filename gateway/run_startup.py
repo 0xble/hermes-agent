@@ -705,7 +705,7 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                     and not entry.suspended
                     and entry.origin is not None
                     and entry.resume_reason in self._AUTO_RESUME_REASONS
-                    and entry.session_key not in owed
+                    and getattr(entry, "session_key", None) not in owed
                     and (platform is None or getattr(entry.origin, "platform", None) == platform
                          or (callable(fronts) and fronts(getattr(entry.origin, "platform", None))))
                 ])

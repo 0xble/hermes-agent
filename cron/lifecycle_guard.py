@@ -1833,7 +1833,7 @@ def _contains_unsafe_gateway_action(
         if run and as_shell:
             visited[resolved] = _CHECKED_AS_SHELL
         if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd, run,
-                   rescan=rescan, soft_refs=soft and not as_shell):
+                   rescan=rescan, soft_refs=(candidate_executed or soft) and not as_shell):
             return True
     return False
 
