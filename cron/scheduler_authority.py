@@ -143,6 +143,17 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                     record[key] = saved[key]
             atomic_json_write(journal, dict(saved, **record), mode=0o600, fsync_dir=True)
 
+    def drop_unsent_journal():
+        # Same lock as write_journal and recovery's pause/settlement writes, so a merge that
+        # landed meanwhile is seen here and kept rather than unlinked.
+        with _jobs_lock():
+            saved = json.loads(journal.read_text(encoding='utf-8-sig')) if journal.exists() else {}
+            if any(saved.get(key) is not None
+                   for key in ('pause_recorded', 'canonical_settled', 'refusal', 'receipt')):
+                return False
+            journal.unlink(missing_ok=True)
+            return True
+
     async def save():
         # ``observe`` runs on the owner loop when this process owns the profile: the fsynced journal
         # write (file and directory) waits in a worker, and still completes before the next step.
@@ -186,7 +197,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 raise  # an earlier process may have sent this request: recovery decides
             # Nothing of this request was ever sent, so its journal proves nothing; removing it
             # leaves recovery nothing to book. The caller books the cancel or the lost claim.
-            await asyncio.to_thread(journal.unlink, missing_ok=True)
+            if not await asyncio.to_thread(drop_unsent_journal):
+                raise  # another writer merged state into it meanwhile: recovery decides
             return False, '', '', 'cancelled before submit'
         except Exception as exc:
             from hermes_cli.gateway_client import GatewayRPCError
