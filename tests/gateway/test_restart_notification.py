@@ -344,11 +344,11 @@ async def test_shutdown_notifications_use_cached_live_thread_source_when_origin_
 async def test_survivor_notification_acknowledges_only_successful_gateway_admission(tmp_path, monkeypatch):
     import asyncio
     import contextlib
-    from tools.process_registry import ProcessRegistry, ProcessSession
-    import tools.process_registry as registry_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as registry_module
 
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     registry = ProcessRegistry()
     monkeypatch.setattr(registry_module, "process_registry", registry)
     run_dir = home / "process-runs" / "proc_notice"
@@ -388,7 +388,7 @@ async def test_survivor_notification_acknowledges_only_successful_gateway_admiss
 @pytest.mark.asyncio
 async def test_shutdown_fences_survivor_pollers_before_work_drain(monkeypatch):
     from gateway.run_shutdown import GatewayShutdownMixin
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     runner, _ = make_restart_runner()
     calls = []
@@ -484,11 +484,11 @@ async def test_survivor_watcher_does_not_admit_completion_claimed_by_live_peer(t
     """A peer gateway's unacknowledged claim fences admission; its ack ends the watcher."""
     import asyncio
     import contextlib
-    from tools.process_registry import ProcessRegistry, ProcessSession
-    import tools.process_registry as registry_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as registry_module
 
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     run_dir = home / "process-runs" / "proc_peer"
     run_dir.mkdir(parents=True)
 
@@ -528,11 +528,11 @@ async def test_survivor_watcher_does_not_admit_completion_claimed_by_live_peer(t
 async def test_survivor_watcher_acknowledges_after_presenting_or_suppressing(tmp_path, monkeypatch, mode, notify):
     """Both delivery paths settle once, including notifications deliberately suppressed by off."""
     import contextlib
-    from tools.process_registry import ProcessRegistry, ProcessSession
-    import tools.process_registry as registry_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as registry_module
 
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     run_dir = home / "process-runs" / "proc_text"
     run_dir.mkdir(parents=True)
     registry = ProcessRegistry()
@@ -564,11 +564,11 @@ async def test_survivor_watcher_acknowledges_after_presenting_or_suppressing(tmp
 async def test_survivor_text_watcher_retries_failed_send_before_acknowledging(tmp_path, monkeypatch):
     import asyncio
     import contextlib
-    from tools.process_registry import ProcessRegistry, ProcessSession
-    import tools.process_registry as registry_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as registry_module
 
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     run_dir = home / "process-runs" / "proc_retry"
     run_dir.mkdir(parents=True)
     registry = ProcessRegistry()

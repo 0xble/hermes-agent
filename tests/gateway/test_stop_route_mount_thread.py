@@ -52,7 +52,7 @@ async def test_stop_route_mount_keeps_authority_mutation_on_gateway_loop(monkeyp
         assert owner in authority.sessions
         assert _rows(authority, owner) == [('A', 'terminal', 'cancelled'), ('B', 'terminal', 'cancelled')]
     finally:
-        authority.db.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -76,7 +76,7 @@ async def test_stop_route_mount_plan_failure_still_fences_and_cancels(monkeypatc
 
     assert authority.route_epoch(route) == before + 1
     assert _rows(authority, owner) == [('A', 'terminal', 'cancelled'), ('B', 'terminal', 'cancelled')]
-    authority.db.close()
+    runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -114,7 +114,7 @@ async def test_stop_route_mount_plan_failure_mounts_repointed_owner_detached(mon
     assert owner in authority.sessions
     assert authority.sessions[owner].detached
     assert _rows(authority, owner) == [('A', 'terminal', 'cancelled'), ('B', 'terminal', 'cancelled')]
-    authority.db.close()
+    runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -157,7 +157,7 @@ async def test_stop_route_unmountable_owner_fences_without_on_loop_cold_mount(mo
     assert owner not in authority.sessions
     assert authority.route_epoch(route) > before
     assert _rows(authority, owner) == [('A', 'queued', None), ('B', 'queued', None)]
-    authority.db.close()
+    runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -178,4 +178,4 @@ async def test_stop_route_probe_failure_still_fences(monkeypatch):
 
     assert authority.route_epoch(route) == before + 1
     assert _rows(authority, owner) == [('A', 'queued', None), ('B', 'queued', None)]
-    authority.db.close()
+    runner.session_store.close_all_db_handles()

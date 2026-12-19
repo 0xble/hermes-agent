@@ -50,8 +50,8 @@ def _interrupt_agent_for_signal(agent, signum) -> None:
         pass  # never block signal handling
 
 
-def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, log=None):
-    """Drive a kanban goal_mode worker through ``goals.run_kanban_goal_loop`` after its first turn.
+def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, log=None) -> None:
+    """Drive a kanban goal_mode worker through ``hermes_cli.goals.run_kanban_goal_loop`` after its first turn.
 
     ``run_turn`` defaults to the bare ``-Q`` turn (final answer only). The ``-q`` worker path
     passes ``cli.chat`` so every follow-up turn keeps the tool activity feed that the Kanban
@@ -68,7 +68,7 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
 
     from hermes_cli import kanban_db as _kb
     from hermes_cli import kanban_db_connect as _kbc
-    from hermes_cli.goals import run_kanban_goal_loop as _run_loop, DEFAULT_MAX_TURNS as _DEF_TURNS
+    from hermes_cli.goals import DEFAULT_MAX_TURNS as _DEF_TURNS, run_kanban_goal_loop as _run_loop
 
     # Goal text = title + body (the acceptance criteria the judge evaluates against).
     with _kbc.connect_closing() as conn:
@@ -83,6 +83,12 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
     def _quiet_turn(prompt: str) -> dict:
         result = cli.agent.run_conversation(user_message=prompt, conversation_history=cli.conversation_history)
         _sync_cli_session_id_from_agent(cli)
+        # A goal turn's handed-back /steer: the judge, not this turn, decides whether more turns
+        # run under the claim, so it goes to the worker log instead of being dropped.
+        from hermes_cli.single_query_steer import pop_pending_steer, report_undelivered_steers
+        _steers: list = []
+        pop_pending_steer(result, _steers)
+        report_undelivered_steers(_steers)
         from gateway.copy_blocks import render_copy_blocks_inline
         resp = render_copy_blocks_inline(result.get("final_response", "") if isinstance(result, dict) else str(result))
         if resp:
@@ -103,7 +109,7 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
         with _kbc.connect_closing() as c:
             _kb.block_task(c, task_id, reason=reason, expected_run_id=worker_run_id)
 
-    return _run_loop(
+    _run_loop(
         task_id=task_id, goal_text=goal_text, run_turn=run_turn or _quiet_turn,
         task_status_fn=_task_status, block_fn=_block,
         max_turns=task.goal_max_turns or _DEF_TURNS, first_response=first_response or "",
@@ -111,7 +117,7 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
     )
 
 
-def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str):
+def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str) -> None:
     """``-q`` worker variant: follow-up turns go through ``cli.chat`` (tool feed stays on stdout,
     which is the Kanban worker log) and judge verdicts are printed there too, so a goal_mode card's
     log reads like any other worker's instead of staying blank until the final answer."""
@@ -121,7 +127,7 @@ def _run_kanban_goal_loop_chat(cli: HermesCLI, first_response: str):
         logger.info("%s", msg)
         print(msg, flush=True)
 
-    return _run_kanban_goal_loop_q(cli, first_response, run_turn=lambda p: cli.chat(p) or "", log=_log)
+    _run_kanban_goal_loop_q(cli, first_response, run_turn=lambda p: cli.chat(p) or "", log=_log)
 
 
 def _sync_cli_session_id_from_agent(cli) -> None:
@@ -211,7 +217,6 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
     turn_report_path = take_turn_report_path()
     author_kwargs = {"turn_author": author} if author is not None and _accepts_keyword(cli.agent.run_conversation, "turn_author") else {}
     origin_kwargs = _quiet_query_origin_kwargs(cli.agent.run_conversation, author)
-    result = None
     with bind_quiet_session_key(getattr(cli, "session_id", "") or "default"):
         try:
             result = cli.agent.run_conversation(
@@ -226,6 +231,11 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
         # The exit line below reports session_id to stderr for automation wrappers;
         # without this sync it would point at the ended parent after compression.
         _sync_cli_session_id_from_agent(cli)
+        # A /steer a turn handed back unplaced: carried here because recovery and notify
+        # follow-ups replace ``result``; delivered (or reported) once the turns below settle.
+        from hermes_cli import single_query_steer as _steer
+        steers: list = []
+        _steer.pop_pending_steer(result, steers)
         # Kanban worker: a turn that died on a retryable provider failure is retried
         # IN PLACE (same session, context preserved) instead of ending the run silently.
         # Authority (typed retryable failure, no interrupt / terminal settlement) and the
@@ -242,6 +252,7 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
                 conversation_history=_history or cli.conversation_history,
                 **author_kwargs,
             )
+            _steer.pop_pending_steer(result, steers)
             _sync_cli_session_id_from_agent(cli)
 
         _recover_turns(
@@ -269,6 +280,7 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
                 follow = cli.agent.run_conversation(
                     user_message=text, conversation_history=history, **author_kwargs,
                 )
+                _steer.pop_pending_steer(follow, steers)
                 if isinstance(follow, dict) and follow.get("messages"):
                     history = follow["messages"]
                 # Same sync contract as the main turn: a compression rotation during a
@@ -295,6 +307,25 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
                 result = continued
                 # A teammate's reply displaced the answer this run prints; tell the spawner.
                 _report_turn(result)
+
+        def _take_steers() -> list:
+            _steer.drain_buffered_steer(cli.agent, steers)
+            taken = steers[:]
+            steers.clear()
+            return taken
+
+        def _steer_turn(text) -> bool:
+            nonlocal result
+            _history = result.get("messages") if isinstance(result, dict) else None
+            result = cli.agent.run_conversation(
+                user_message=text, conversation_history=_history or cli.conversation_history, **author_kwargs,
+            )
+            _steer.pop_pending_steer(result, steers)
+            _sync_cli_session_id_from_agent(cli)
+            return _steer.may_run_steer_turns(result)
+
+        if _steer.deliver_leftover_steers(_take_steers, _steer_turn, may_run=_steer.may_run_steer_turns(result)):
+            _report_turn(result)  # the steer's reply is the answer this run prints
         from gateway.copy_blocks import render_copy_blocks_inline
         response = render_copy_blocks_inline(result.get("final_response", "") if isinstance(result, dict) else str(result))
     # Surface backend errors that produced no visible output (e.g. invalid model slug
@@ -328,10 +359,7 @@ def _run_quiet_single_query(cli, effective_query, emitter=None):
     # authority this process can no longer prove (round-3 finding).
     if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1" and _exit_code == 0:
         try:
-            from hermes_cli.turn_exit import apply_goal_loop_outcome
-            loop_result = _run_kanban_goal_loop_q(cli, response)
-            result = apply_goal_loop_outcome(result, loop_result)
-            _exit_code = _single_query_exit_code(result)
+            _run_kanban_goal_loop_q(cli, response)
         except Exception as _goal_exc:
             logger.debug("kanban goal loop failed: %s", _goal_exc)
 
@@ -428,7 +456,7 @@ def _install_single_query_signal_handlers(cli):
     def _kill_foreground_and_exit(*_):
         # The worker's command runs in its own process group: SIGKILL it or it outlives os._exit.
         with suppress(Exception):
-            from tools.environments.base import kill_live_foreground_processes
+            from terminal_backends.environment_foreground import kill_live_foreground_processes
             kill_live_foreground_processes(now=True)
         os._exit(0)
 
@@ -587,6 +615,23 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
             lambda: getattr(cli, "_last_turn_result", None),
             emit=lambda msg: print(msg, file=sys.stderr, flush=True),
         )
+        # chat() queued any handed-back /steer on _pending_input as the next turn, which only the
+        # interactive input loop drains: run it here (literal text), or report it on stderr.
+        from hermes_cli import single_query_steer as _steer
+        from hermes_cli.cli_abandoned_turn import take_leftover_steers
+
+        def _take_steers() -> list:
+            taken = take_leftover_steers(cli)
+            _steer.drain_buffered_steer(getattr(cli, "agent", None), taken)
+            return taken
+
+        def _steer_turn(text) -> bool:
+            nonlocal response
+            response = cli.chat(text)
+            return _steer.may_run_steer_turns(getattr(cli, "_last_turn_result", None))
+
+        _steer.deliver_leftover_steers(
+            _take_steers, _steer_turn, may_run=_steer.may_run_steer_turns(getattr(cli, "_last_turn_result", None)))
         # Kanban goal_mode on the `-q` path: same judge loop as `-Q`, but each follow-up turn
         # runs through cli.chat so the worker log keeps its live tool feed (the dispatcher
         # used to force -Q here, which left goal_mode cards with a blank Worker log).
@@ -597,11 +642,10 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
         # otherwise continue under an authority this process can no longer prove.
         if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1" and _single_query_exit_code(cli._last_turn_result) == 0:
             try:
-                from hermes_cli.turn_exit import apply_goal_loop_outcome
-                loop_result = _run_kanban_goal_loop_chat(cli, response or "")
-                cli._last_turn_result = apply_goal_loop_outcome(cli._last_turn_result, loop_result)
+                _run_kanban_goal_loop_chat(cli, response or "")
             except Exception as _goal_exc:
                 logger.debug("kanban goal loop failed: %s", _goal_exc)
+        _steer.report_undelivered_steers(_take_steers())  # handed back by a goal turn
         cli._print_exit_summary(clear_screen=False)
         # Same exit contract as `-Q`: scripts and the Kanban dispatcher read the outcome from
         # the exit code. This path used to fall through to an implicit 0 for every outcome.

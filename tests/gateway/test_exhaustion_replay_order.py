@@ -133,3 +133,47 @@ async def test_exhausted_request_is_parked_only_where_an_adapter_task_drains_it(
     parked = queued_after_reset[0]
     # Keep-context exhaustion leaves no adapter-owned retry parked for a later drain.
     assert parked is None, parked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("messages", "offset", "drains", "expected_replays"), [
+    ([{"role": "user"}, {"role": "tool", "content": "done"}], 12, True, 0),
+    ([{"role": "user"}, {"role": "assistant", "tool_calls": [{"id": "c1"}]}], 10, True, 0),
+    ([{"role": "function", "content": "done"}], 7, True, 0),
+    ([], 12, True, 0),
+    ([], 0, False, 0),
+    ([{"role": "tool"}, {"role": "user"}], 1, True, 1),
+])
+async def test_telegram_replay_needs_a_safe_turn_and_a_waiting_adapter(messages, offset, drains, expected_replays):
+    """Exercise Telegram's reset branch. Other transports keep the exhausted conversation."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
+    from gateway.session import SessionSource
+    from gateway.session_ingress import executing_admission
+
+    runner = GatewayTurnPersistenceMixin()
+    fresh = SimpleNamespace(session_id="fresh")
+    runner._hmwa_rotate_exhausted_session = AsyncMock(return_value=fresh)
+    runner._pending_event_audio_paths = Mock(return_value=[])
+    runner._hmwa_fresh_session_has_pending_input = Mock(return_value=False)
+    runner._delivery_adapter_for = Mock(return_value=SimpleNamespace(_pending_messages={}))
+    runner._session_state = Mock(return_value=SimpleNamespace(persistent=SimpleNamespace(exhaustion_replayed=None)))
+    runner._requeue_event_at_front = Mock()
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", user_id="42")
+    event = MessageEvent(text="book the appointment", source=source, message_id="7")
+    event._adapter_drains_after = drains
+    result = {"compression_exhausted": True, "history_offset": offset, "messages": messages}
+    token = executing_admission.set(("old", "admission"))
+    try:
+        _, entry = await runner._hmwa_compression_exhaustion_reset(
+            result, "failed", SimpleNamespace(session_id="old"), "route", source, event=event)
+        assert entry is fresh
+        assert runner._requeue_event_at_front.call_count == expected_replays
+        runner._hmwa_replay_exhausted_request(event, result, fresh, "route", source)
+        assert runner._requeue_event_at_front.call_count == expected_replays
+    finally:
+        executing_admission.reset(token)

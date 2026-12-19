@@ -32,7 +32,7 @@ and writerless-provider populations. Unaccounted writers, duplicate provider
 owners and shutdown-but-alive writers remain separate unhealthy populations.
 
 Use the existing `gateway.control_socket.query_gateway_control(home,
-"writer-census")` client, as with `handover-status`. No monitor, service, cache,
+"writer-census")` client. No monitor, service, cache,
 drain or additional socket is introduced. Owners and providers are never retained
 after the call. Observation references are weak and output is sorted scalar data.
 Session keys are hashed. Process-start fingerprints reuse gateway status, while

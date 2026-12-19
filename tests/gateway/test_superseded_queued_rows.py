@@ -4,7 +4,7 @@ A /new that arrived right after a restart, before startup recovery mounted the r
 FIFO, skipped that FIFO's queued rows: the lane moved to a fresh session and the old rows stayed
 ``queued`` forever. Once superseded, every write (cancel included) was refused as
 ``session_superseded`` and the ledger refused the delete as ``session_busy``. Real GatewayRunner,
-DiscordAdapter and authority over a real SessionDB.
+DiscordAdapter and authority over a real store.
 """
 import pytest
 
@@ -36,9 +36,8 @@ async def _queue_rows(runner, authority, source, *names):
 
 
 def _rows(authority, sid):
-    from hermes_state_runtime import list_session_admissions
-    return [(r['request_id'], r['status'], r['outcome'])
-            for r in list_session_admissions(authority.db, session_id=sid, pending_only=False)]
+    return [(r.request_id, r.status, r.outcome)
+            for r in authority.persistence.admissions.list(session_id=sid, pending_only=False)]
 
 
 @pytest.mark.asyncio
@@ -74,8 +73,7 @@ async def test_a_superseded_sessions_queued_rows_can_be_cancelled_then_deleted(m
     runner._wire_adapter_handlers(adapter)
     source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42')
     key, owner = await _queue_rows(runner, authority, source, 'A', 'B')
-    from hermes_state_runtime import list_session_admissions
-    queued = [r['admission_id'] for r in list_session_admissions(authority.db, session_id=owner)]
+    queued = [r.admission_id for r in authority.persistence.admissions.list(session_id=owner)]
     # The stranded state a pre-fix /new left: the lane moved on, the old rows still queued.
     authority.sessions.pop(owner)
     runner.session_store.reset_session(key)
@@ -89,4 +87,5 @@ async def test_a_superseded_sessions_queued_rows_can_be_cancelled_then_deleted(m
         assert (receipt.status, receipt.outcome) == ('terminal', 'cancelled')
     assert authority.sessions[owner].detached, 'the old conversation stays off the chats new lane'
     assert _rows(authority, owner) == [('A', 'terminal', 'cancelled'), ('B', 'terminal', 'cancelled')]
-    assert authority.db.delete_session(owner, exclude_active_write_guards=True)
+    from gateway.session_ingress_media import native_inputs_root
+    assert authority.persistence.sessions.delete(owner, media_root=str(native_inputs_root()))

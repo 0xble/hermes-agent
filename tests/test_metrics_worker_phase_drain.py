@@ -8,6 +8,7 @@ that draining never starts a worker nobody asked for.
 """
 
 import logging
+from pathlib import Path
 import threading
 
 from hermes_cli.observability import shared_metrics_gateway as smg
@@ -46,6 +47,8 @@ def test_phase_hooks_drain_around_setup_call_and_teardown(monkeypatch):
     monkeypatch.setattr(suite_conftest, "_drain_shared_metrics_worker", lambda: drains.append(1))
 
     class Item:
+        path = Path(__file__)
+
         @staticmethod
         def get_closest_marker(name):
             return None

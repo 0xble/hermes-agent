@@ -10,19 +10,18 @@ from cron import executions, jobs, scheduler, scheduler_authority
 from gateway import session_cron, session_results
 from gateway.config import Platform
 from gateway.session_contract import SessionRef
-from hermes_state_runtime import claim_session_input
+from gateway.session_authority import admission_row
 from tests.fakes import cron_owner as owners
+from tests.gateway.fixtures.storage_handles import close_storage_handles  # noqa: F401  (closes owner handles)
 
 
 @pytest.fixture
 def runtime(monkeypatch):
     import run_agent
-    import hermes_state_registry
     import hermes_cli.env_loader
     import hermes_cli.runtime_provider
 
-    # The actual owner and run-side acquisition share the canonical registry handle.
-    monkeypatch.setattr(owners, 'SessionDB', hermes_state_registry.acquire)
+    # The owner (cron_owner's storage handle) and the run-side acquisition share the profile's one store.
     monkeypatch.setattr(scheduler, 'load_config', dict)
     monkeypatch.setattr(scheduler, '_get_session_db_timeout', lambda: .2)
     monkeypatch.setattr(scheduler, '_init_cron_mcp_tools', lambda *_: None)
@@ -38,7 +37,7 @@ def runtime(monkeypatch):
 
 async def execute_and_book(tmp_path, monkeypatch, *, mode, recovered, schedule):
     """Actual admission, owner run, terminal SQLite result, status polling and bookkeeping."""
-    import hermes_state_registry
+    import persistence_assembly
 
     home = tmp_path / 'profile'
     owner = owners.cron_owner(home, monkeypatch)
@@ -55,12 +54,12 @@ async def execute_and_book(tmp_path, monkeypatch, *, mode, recovered, schedule):
     try:
         receipt = await session_cron.operation(owner, 'submit', params)
         sid = receipt['session_id']
-        row = claim_session_input(owner.db, epoch=owner.epoch, session_id=sid)
+        row = admission_row(owner.persistence.admissions.claim(epoch=owner.epoch, session_id=sid))
         policy = owner.runner.adapters[Platform.LOCAL].policies[sid]
         with monkeypatch.context() as fault:
             if mode == 'store-unavailable':
                 acquire = MagicMock(side_effect=sqlite3.OperationalError('fixture store locked'))
-                fault.setattr(hermes_state_registry, 'acquire', acquire)
+                fault.setattr(persistence_assembly, 'open_persistence', acquire)
                 gate = MagicMock(side_effect=AssertionError('pre-run gate must not consume state'))
                 fault.setattr(scheduler, '_prepare_job_prompt', gate)
             elif mode == 'failed':
@@ -74,9 +73,9 @@ async def execute_and_book(tmp_path, monkeypatch, *, mode, recovered, schedule):
                 assert acquire.call_count == 3
                 gate.assert_not_called()
         captured = owner.pending_results.pop(row['admission_id'])
-        session_results.finish_result(owner.db, epoch=owner.epoch, row=row, response='',
+        session_results.finish_result(owner.persistence, epoch=owner.epoch, row=row, response='',
                                       outcome='completed', result=captured)
-        assert session_results.admission_result(owner.db, row['admission_id']) == captured
+        assert session_results.admission_result(owner.persistence, row['admission_id']) == captured
         # Real status transport must put the run-side flags onto the firing scheduler's copy.
         session_cron.bind_owner(owner)
         result = await asyncio.to_thread(scheduler_authority.run_canonical_job, job, execution_id=fire)
@@ -86,11 +85,11 @@ async def execute_and_book(tmp_path, monkeypatch, *, mode, recovered, schedule):
         if recovered:
             # Lose all process-local result/policy state. Only the original SQLite receipt remains.
             session_cron.unbind_owner(owner)
-            previous_db = owner.db
+            previous_db = owner.persistence
             owner.runner.session_store.close_all_db_handles()
-            owner.db.close()
+            owner.persistence.close()
             owner = owners.cron_owner(home, monkeypatch)
-            assert owner.db is not previous_db
+            assert owner.persistence is not previous_db
             assert not owner.pending_results and not owner.sessions
             with executions._transaction() as conn:
                 conn.execute('UPDATE executions SET process_id=?,pid=? WHERE id=?',
@@ -118,7 +117,7 @@ async def execute_and_book(tmp_path, monkeypatch, *, mode, recovered, schedule):
     finally:
         session_cron.unbind_owner(owner)
         owner.runner.session_store.close_all_db_handles()
-        owner.db.close()
+        owner.persistence.close()
 
 
 @pytest.mark.asyncio

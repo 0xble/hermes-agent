@@ -8,7 +8,11 @@ import pytest
 
 from gateway.config import PlatformConfig
 from gateway.platforms.base import _delivered_reply_anchor
-from hermes_state import SessionDB
+from gateway.reply_anchor import anchor_metadata
+from persistence.conversation.messages import NewMessage
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder, retired_session_key
+from tests.fixtures.storage_seed import seed_session
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from plugins.platforms.telegram.rich_messages import project_rich_message
 from telegram.error import BadRequest
@@ -32,12 +36,15 @@ def _sent_markdowns(adapter):
     return [c.kwargs["api_kwargs"]["rich_message"]["markdown"] for c in adapter._bot.do_api_request.await_args_list]
 
 
-def _db(path):
-    db = SessionDB(db_path=path)
-    db.create_session("s1", "telegram")
-    row = {"role": "assistant", "content": TEXT}
-    db.append_messages_batch("s1", [row])
-    return db, row["message_uid"]
+def _append(store, content=TEXT):
+    (outcome,) = store.messages.append_batch("s1", [NewMessage(role="assistant", content=content)]).outcomes
+    assert outcome.message_uid
+    return outcome
+
+
+def _stamp(store, row, message_id, anchor=None):
+    return store.messages.record_outbound_platform_message(
+        "s1", message_id, "", message_uid=row.message_uid, metadata=anchor_metadata(anchor))
 
 
 async def _send(adapter, metadata=TOPIC):
@@ -54,14 +61,13 @@ async def test_rich_reply_carries_one_anchor_and_binding_matches_sent_message(tm
     anchor = _delivered_reply_anchor(result)
     assert anchor == {"name": names[0], "chat_id": "12345", "message_id": "123"}
 
-    db, uid = _db(tmp_path / "state.db")
-    try:
-        assert db.record_outbound_platform_message("s1", "123", "", message_uid=uid, anchor=anchor)
-        binding = db.reply_anchor_binding(names[0])
-    finally:
-        db.close()
-    assert binding is not None
-    assert (binding["session_id"], binding["chat_id"], binding["platform_message_id"]) == ("s1", "12345", "123")
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, "s1", "telegram")
+        row = _append(store)
+        assert _stamp(store, row, "123", anchor)
+        binding = store.messages.reply_anchor_binding(names[0])
+    assert binding == {"anchor": names[0], "session_id": "s1", "message_row_id": row.id,
+                       "chat_id": "12345", "platform_message_id": "123"}
     print("PROOF (a): exactly 1 anchor", names[0], "binding", binding)
 
 
@@ -69,41 +75,36 @@ async def test_rich_reply_carries_one_anchor_and_binding_matches_sent_message(tm
 async def test_binding_survives_restart(tmp_path):
     adapter = _adapter()
     anchor = _delivered_reply_anchor(await _send(adapter))
-    db, uid = _db(tmp_path / "state.db")
-    db.record_outbound_platform_message("s1", "123", "", message_uid=uid, anchor=anchor)
-    before = db.reply_anchor_binding(anchor["name"])
-    db.close()
-    reopened = SessionDB(db_path=tmp_path / "state.db")
-    try:
-        assert reopened.reply_anchor_binding(anchor["name"]) == before and before is not None
-    finally:
-        reopened.close()
+    scope = profile_scope(home=tmp_path)
+    with open_persistence(scope) as store:
+        seed_session(store, "s1", "telegram")
+        assert _stamp(store, _append(store), "123", anchor)
+        before = store.messages.reply_anchor_binding(anchor["name"])
+        assert before is not None
+        original = raw_holder(store)
+    with open_persistence(scope) as reopened:
+        assert raw_holder(reopened) is not original
+        assert reopened.messages.reply_anchor_binding(anchor["name"]) == before
     print("PROOF (b): binding identical after reopening the database")
 
 
 @pytest.mark.asyncio
 async def test_absent_duplicate_and_rejected_anchor_yield_no_binding(tmp_path):
-    db, uid = _db(tmp_path / "state.db")
-    try:
-        # absent: unknown name, malformed name, and a send with no anchor stamped
-        assert db.reply_anchor_binding("hx-0000000000000000") is None
-        assert db.reply_anchor_binding("not-an-anchor") is None
-        assert db.record_outbound_platform_message("s1", "123", "", message_uid=uid) is True
-        assert db.reply_anchor_binding("hx-0000000000000000") is None
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, "s1", "telegram")
+        row = _append(store)
+        lookup = store.messages.reply_anchor_binding
+        assert lookup("hx-0000000000000000") is None
+        assert lookup("not-an-anchor") is None
+        assert _stamp(store, row, "123") is True
+        assert lookup("hx-0000000000000000") is None
 
-        # duplicate: the same name on 2 rows binds neither
-        other = {"role": "assistant", "content": "other"}
-        db.append_messages_batch("s1", [other])
-        meta = {"reply_anchor": "hx-aaaaaaaaaaaaaaaa", "reply_anchor_chat": "12345"}
-        db.record_outbound_platform_message("s1", "124", "", message_uid=other["message_uid"],
-                                            anchor={"name": meta["reply_anchor"], "chat_id": "12345"})
-        assert db.reply_anchor_binding(meta["reply_anchor"]) is not None
-        db._conn.execute("UPDATE messages SET platform_message_id='123', display_metadata=? WHERE message_uid=?",
-                         ('{"reply_anchor": "hx-aaaaaaaaaaaaaaaa", "reply_anchor_chat": "12345"}', uid))
-        db._conn.commit()
-        assert db.reply_anchor_binding(meta["reply_anchor"]) is None
-    finally:
-        db.close()
+        # A second successful delivery with the same name makes both receipts ambiguous.
+        anchor = {"name": "hx-aaaaaaaaaaaaaaaa", "chat_id": "12345"}
+        assert _stamp(store, _append(store, "other"), "124", anchor)
+        assert lookup(anchor["name"]) is not None
+        assert _stamp(store, _append(store, "duplicate"), "125", anchor)
+        assert lookup(anchor["name"]) is None
 
     # rejected anchor: Telegram refuses the anchored payload, the send retries once without it and succeeds
     calls = []
@@ -142,18 +143,23 @@ async def test_unanchored_paths_and_visible_text(tmp_path):
 
 
 def test_binding_uses_only_the_active_generation(tmp_path):
-    db, uid = _db(tmp_path / "state.db")
-    try:
-        db.record_outbound_platform_message("s1", "123", "", message_uid=uid,
-                                            anchor={"name": "hx-bbbbbbbbbbbbbbbb", "chat_id": "12345"})
-        # a compaction/branch copy keeps the same anchor on an inactive row
-        db._conn.execute("INSERT INTO messages (session_id, role, content, timestamp, platform_message_id, display_metadata, active) "
-                         "SELECT session_id, role, content, timestamp, platform_message_id, display_metadata, 0 FROM messages")
-        db._conn.commit()
-        binding = db.reply_anchor_binding("hx-bbbbbbbbbbbbbbbb")
+    anchor = {"name": "hx-bbbbbbbbbbbbbbbb", "chat_id": "12345"}
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, "s1", "telegram")
+        row = _append(store)
+        assert _stamp(store, row, "123", anchor)
+
+        # A compaction/branch copy keeps the same anchor on an inactive row.
+        raw_holder(store)._execute_write(lambda conn: conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, platform_message_id, display_metadata, active) "
+            "SELECT session_id, role, content, timestamp, platform_message_id, display_metadata, 0 FROM messages "
+            "WHERE id = ?", (row.id,)))
+        binding = store.messages.reply_anchor_binding(anchor["name"])
         assert binding is not None and binding["platform_message_id"] == "123"
-    finally:
-        db.close()
+        assert binding["message_row_id"] == row.id
+        # A retired session's rows are invisible while paged deletion is pending.
+        store.state_meta.set(retired_session_key("s1"), '{"cleanup": {}}')
+        assert store.messages.reply_anchor_binding(anchor["name"]) is None
 
 
 @pytest.mark.asyncio

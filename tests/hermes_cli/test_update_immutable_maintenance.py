@@ -41,7 +41,8 @@ def test_required_maintenance_seeds_catalog_skills_and_migrates_each_home(homes,
         finally:
             reset_hermes_home_override(token)
     assert (root / "cache" / "model_catalog.json").is_file()
-    assert model_catalog._read_disk_cache()[0] is not None
+    copy = model_catalog._read_disk_cache()
+    assert copy is not None and copy.body
 
 
 @pytest.mark.parametrize("failure", ["catalog", "skills", "skills-update"])

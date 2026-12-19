@@ -10,7 +10,7 @@ def _handoff_rows(messages):
     that SessionDB's insert simply never reads. The owner's boundary stays closed; sending those keys
     would fail the receipt and leave the journal stuck pending, refusing every later write.
     """
-    from hermes_state_runtime import HANDOFF_MESSAGE_FIELDS
+    from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS
     return [{k: v for k, v in m.items() if k in HANDOFF_MESSAGE_FIELDS} if isinstance(m, dict) else m
             for m in messages]
 
@@ -78,37 +78,19 @@ class RuntimeSessionCompressionMixin:
     def _apply(self, operation, payload, *, best_effort=False, patience_s=None):  # implemented by RuntimeSessionStore
         raise NotImplementedError
 
-    def _require_public_consumer(self, operation, payload):
-        """Run local privacy admission for the receipt that will consume a handoff.
-
-        A capacity refusal latches ``outbox_full`` and so refuses the next mandatory write to the
-        public worker. A private consumer must be refused as ``privacy_denied`` first, with nothing
-        latched, so an over-limit private publish can never poison a public worker.
-        """
-        from agent.runtime_session_privacy import journal_admission
-        with journal_admission(self.scope, operation=operation, payload=payload):
-            pass
-
-    def _latch_capacity_refusal(self, operation, payload):
-        """Latch and raise ``outbox_full`` for a handoff the owner could never accept.
-
-        Privacy is re-checked under the store lock and held through the latch, as ``_apply`` does, so a
-        consumer that turned private after the early check is refused as ``privacy_denied`` with nothing
-        latched. An earlier failure or an unanswered receipt keeps precedence, as in ``queue_entry``.
-        """
+    def _latch_capacity_refusal(self):
+        """Latch a mandatory capacity refusal only when no earlier write is pending."""
         from agent.runtime_session_journal import OutboxCapacityError
-        from agent.runtime_session_privacy import journal_admission
         from agent.runtime_session_store import WorkerPersistenceError
         with self.lock:
-            with journal_admission(self.scope, operation=operation, payload=payload):
-                if self.failure:
-                    raise WorkerPersistenceError(self.failure)
-                if self.journal['pending']:
-                    raise WorkerPersistenceError('pending_receipt')
-                self.failure = 'outbox_full'
+            if self.failure:
+                raise WorkerPersistenceError(self.failure)
+            if self.journal['pending']:
+                raise WorkerPersistenceError('pending_receipt')
+            self.failure = 'outbox_full'
         raise OutboxCapacityError('outbox_full')
 
-    def _refuse_over_row_limit(self, operation, payload, *, latch=True):
+    def _refuse_over_row_limit(self, payload, *, latch=True):
         """Refuse a handoff list over the owner's row limit before anything is journaled or sent.
 
         The owner validates the lists against that limit whether they travel inline or staged, so one
@@ -117,11 +99,11 @@ class RuntimeSessionCompressionMixin:
         writes still land.
         """
         from agent.runtime_session_journal import OutboxCapacityError
-        from hermes_state_worker_compression import HANDOFF_PROJECTED_FIELDS, MAX_HANDOFF_ROWS
+        from persistence.workers.vocabulary import HANDOFF_PROJECTED_FIELDS, MAX_HANDOFF_ROWS
         if any(len(payload[field]) > MAX_HANDOFF_ROWS for field in HANDOFF_PROJECTED_FIELDS
                if isinstance(payload.get(field), list)):
             if latch:
-                self._latch_capacity_refusal(operation, payload)
+                self._latch_capacity_refusal()
             raise OutboxCapacityError('outbox_full')
 
     def _stage_oversized(self, operation, payload):
@@ -134,9 +116,8 @@ class RuntimeSessionCompressionMixin:
         like any other mandatory capacity rejection, before anything is published, so the failure
         stays visible to flush and finish even if the caller swallows the exception.
         """
-        from hermes_state_worker_compression import MAX_STAGED_BYTES, MAX_STAGED_CHUNKS, STAGEABLE_FIELDS
-        self._require_public_consumer(operation, payload)
-        self._refuse_over_row_limit(operation, payload)
+        from persistence.workers.vocabulary import MAX_STAGED_BYTES, MAX_STAGED_CHUNKS, STAGEABLE_FIELDS
+        self._refuse_over_row_limit(payload)
         if _encoded_size(payload) <= STAGE_OVER_BYTES:
             return payload
         plan = {field: _stage_chunks(payload[field]) for field in STAGEABLE_FIELDS
@@ -146,15 +127,14 @@ class RuntimeSessionCompressionMixin:
             # no chunk would have no binding to consume, so the normal entry admission decides instead.
             return payload
         import secrets
-        # Every chunk names the owners its consuming receipt will touch (a publish's child and model_config
-        # provenance), so a private owner is refused before any transcript byte is journaled or staged.
-        from hermes_state_runtime_privacy import worker_owners
-        owners = sorted(set(worker_owners(self.scope['session_id'], operation, payload)))
+        # The owner matches staged chunks against the consuming receipt's exact targets.
+        from agent.runtime_session_journal import check_receipt
+        owners = sorted(set(check_receipt(self.scope, operation, payload)))
         # The owner refuses a reference over its aggregate budget only after every chunk is held, which
         # would leave an unreplayable pending receipt. Refuse the whole plan here, before the first send.
         if (sum(len(chunks) for chunks in plan.values()) > MAX_STAGED_CHUNKS
                 or sum(_encoded_size(chunk) for chunks in plan.values() for chunk in chunks) > MAX_STAGED_BYTES):
-            self._latch_capacity_refusal(operation, payload)
+            self._latch_capacity_refusal()
         token, staged, out = secrets.token_hex(16), {}, dict(payload)
         for field, chunks in plan.items():
             for index, chunk in enumerate(chunks):
@@ -234,7 +214,7 @@ class RuntimeSessionCompressionMixin:
         # The lease-less staleness fence (#124102): the owner re-verifies the caller's held rows
         # inside its commit transaction. The projection keeps the closed handoff fields plus the
         # persistence marker the CAS compare reads; anything else stays worker-local.
-        from hermes_state_runtime import HANDOFF_MESSAGE_FIELDS
+        from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS
         cas = None if held_for_cas is None else [
             {k: v for k, v in m.items()
              if k in HANDOFF_MESSAGE_FIELDS or k == '_db_persisted'}
@@ -249,8 +229,7 @@ class RuntimeSessionCompressionMixin:
         # An optional prune stays refused when it is too big (its caller keeps the original transcript);
         # only a compaction that must land is staged.
         if best_effort:
-            self._require_public_consumer('compression.archive', payload)
-            self._refuse_over_row_limit('compression.archive', payload, latch=False)
+            self._refuse_over_row_limit(payload, latch=False)
         result = self._apply('compression.archive', payload if best_effort else self._stage_oversized('compression.archive', payload),
                              best_effort=best_effort)
         if 'stale_held_history' in result:
@@ -259,7 +238,7 @@ class RuntimeSessionCompressionMixin:
         from agent.runtime_session_store import apply_row_annotations
         apply_row_annotations(compacted_messages, result['annotations'])
         # Adopt the committed generation as the owner stored it: one dict per message_uid.
-        from hermes_state_identity import _newest_message_uid_rows
+        from persistence.sqlite.conversation._store.identity import _newest_message_uid_rows
         compacted_messages[:] = _newest_message_uid_rows(compacted_messages)
         # The worker's local context version (the prompt-cache clock's compaction witness): every
         # in-place rewrite archives through here, a prune or micro-compaction included.
@@ -310,7 +289,7 @@ class RuntimeSessionCompressionMixin:
             lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling)))
         from agent.runtime_session_store import apply_row_annotations
         apply_row_annotations(messages, result['annotations'])
-        from hermes_state_identity import _newest_message_uid_rows
+        from persistence.sqlite.conversation._store.identity import _newest_message_uid_rows
         messages[:] = _newest_message_uid_rows(messages)
 
     def _compression_receipt_journal(self, candidate, result):

@@ -1,7 +1,5 @@
 """Message hygiene at the resolved auxiliary client boundary."""
 
-from openai import AsyncOpenAI, OpenAI
-
 from agent.proxy_request_class import apply_aux_request_class
 from agent.transports.chat_completions import ChatCompletionsTransport
 from hermes_constants import parse_reasoning_effort
@@ -31,6 +29,9 @@ def prepare_chat_messages(client, kwargs: dict) -> dict:
     transport sanitizes its copy. The resolved SDK client identifies the wire;
     native Messages/Responses adapters must retain their reasoning sidecars.
     """
+    # Probe-mode metadata also imports this module, without an SDK client.
+    from openai import AsyncOpenAI, OpenAI
+
     if not isinstance(client, (OpenAI, AsyncOpenAI)) or "messages" not in kwargs:
         return kwargs
     from agent.reasoning_carriers import shape_wire_carriers

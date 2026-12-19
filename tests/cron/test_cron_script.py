@@ -168,7 +168,7 @@ class TestRunJobScript:
 
     def test_script_subprocess_env_sanitized(self, cron_env, monkeypatch):
         """Cron scripts must not inherit Hermes provider env (SECURITY.md §2.3)."""
-        from tools.environments.local_env_policy import _HERMES_PROVIDER_ENV_BLOCKLIST
+        from terminal_backends.local_env_policy import _HERMES_PROVIDER_ENV_BLOCKLIST
         from cron.scheduler_script import _run_job_script
 
         # sorted() so the probed var is deterministic across runs
@@ -616,6 +616,28 @@ class TestBuildJobPromptWithScript:
         assert "not found" in prompt.lower()
         assert "Report status." in prompt
 
+    def test_script_error_keeps_captured_output_out_of_the_prompt(self, cron_env, caplog):
+        """#156227: the model is told to report a failed pre-run script and its reply goes to
+        chat, so the script's stderr (here a credential on its command line) stays in the local
+        log and the prompt carries only the runner's fixed head."""
+        import logging
+
+        from cron.scheduler import _build_job_prompt
+
+        (cron_env / "scripts" / "crash.py").write_text(
+            "import sys\nsys.stderr.write(\"Command ['curl', '-u', 'user:secret-token'] timed out\\n\")\n"
+            "sys.exit(1)\n")
+        with caplog.at_level(logging.WARNING, logger="cron.scheduler"):
+            prompt = _build_job_prompt({"id": "ab12cd34", "prompt": "Report status.", "script": "crash.py"})
+        assert "## Script Error" in prompt and "Script exited with code 1" in prompt, prompt
+        assert "secret-token" not in prompt and "`hermes logs errors`" in prompt, prompt
+        # The captured output reached the log; assert a plain marker, not the credential, which
+        # a future redaction rule may mask there too.
+        assert "Command ['curl'" in caplog.text and "Command ['curl'" not in prompt
+        # A runner refusal with no fixed head echoes its configured value: only the generic line goes.
+        prompt = _build_job_prompt({"id": "ab12cd34", "prompt": "Report status.", "script": "../secret-token.py"})
+        assert "did not finish successfully" in prompt and "secret-token" not in prompt, prompt
+
     def test_no_script_unchanged(self, cron_env):
         from cron.scheduler import _build_job_prompt
 
@@ -627,7 +649,7 @@ class TestBuildJobPromptWithScript:
 
 @pytest.mark.parametrize("log_store", ["writable", "unwritable", "no-job", "invalid-job"])
 def test_large_script_error_is_bounded_and_full_redacted_output_is_recoverable(
-    cron_env, monkeypatch, log_store
+    cron_env, monkeypatch, log_store, caplog
 ):
     """Build logs must not flood prompts, even when the diagnostic store is unavailable."""
     from agent.redact import redact_sensitive_text
@@ -663,16 +685,23 @@ def test_large_script_error_is_bounded_and_full_redacted_output_is_recoverable(
     assert "Report status." in prompt
     assert len(prompt) < 12000
     assert secret not in prompt
+    assert not any(marker in prompt for marker in ("BUILD START", "OUT START", "BUILD FAILED", "OUT END", "Full output ("))
+    # Only the vetted failure heading reaches the model. Check the bounded
+    # diagnostic and private recovery pointer at the local log boundary.
+    (diagnostic,) = [
+        record.getMessage() for record in caplog.records if "pre-run script failed:" in record.getMessage()
+    ]
+    assert secret not in diagnostic and len(diagnostic) < 12000
     redacted = [(name, redact_sensitive_text(text)) for name, text in (
         ("stderr", stderr), ("stdout", stdout)
     )]
     for name, text in redacted:
         omitted = len(text) - 4000
-        assert f"{name}:\n{text[:1000]}\n[... {omitted} characters omitted ...]\n{text[-3000:]}" in prompt
+        assert f"{name}:\n{text[:1000]}\n[... {omitted} characters omitted ...]\n{text[-3000:]}" in diagnostic
     log = cron_env / "cron" / "output" / "build-check" / "script-error.log"
     if log_store == "writable":
         full = "\n".join(["Script exited with code 3"] + [f"{name}:\n{text}" for name, text in redacted])
-        assert f"Full output ({len(full)} characters): {log}" in prompt
+        assert f"Full output ({len(full)} characters): {log}" in diagnostic
         assert log.read_text(encoding="utf-8") == full + "\n"
         assert secret not in log.read_text(encoding="utf-8")
         if os.name == "posix":
@@ -684,7 +713,7 @@ def test_large_script_error_is_bounded_and_full_redacted_output_is_recoverable(
         _build_job_prompt({"id": job_id, "prompt": "Report status.", "script": str(script)})
         assert log.read_text(encoding="utf-8") == full + "\n"
     else:
-        assert "Full output (" in prompt and "was not saved." in prompt
+        assert "Full output (" in diagnostic and "was not saved." in diagnostic
         assert not log.exists()
 
 

@@ -218,10 +218,14 @@ def test_activation_spends_one_shared_probe_budget(tmp_path, monkeypatch, caplog
     def spend(command, **kwargs):
         if "-c" in command:
             budgets.append(kwargs["timeout"])
-            if expires_in_probe and len(budgets) == 3:
+            try:
+                if expires_in_probe and len(budgets) == 3:
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                result = real_run(command, **kwargs)
+            except subprocess.TimeoutExpired:
+                # A real subprocess timeout spends the same fake budget as the injected one.
                 clock[0] += kwargs["timeout"]
-                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-            result = real_run(command, **kwargs)
+                raise
             clock[0] += 0.25
             return result
         return real_run(command, **kwargs)

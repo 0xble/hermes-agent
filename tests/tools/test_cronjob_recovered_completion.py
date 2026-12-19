@@ -12,7 +12,8 @@ import pytest
 ])
 def test_dead_waiter_observes_exact_execution_once(monkeypatch, tmp_path, state, expected):
     from cron import executions
-    from tools import async_delegation, cronjob_tools
+    from tools import cronjob_tools
+    import agent.subagents.background as async_delegation
 
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "cron" / "executions.db")
     monkeypatch.setattr(async_delegation, "get_hermes_home", lambda: tmp_path)
@@ -60,7 +61,7 @@ def test_dead_waiter_observes_exact_execution_once(monkeypatch, tmp_path, state,
 @pytest.mark.parametrize("age_hours, expected", [(23, "running"), (25, "unknown")])
 def test_missing_cron_execution_recovery_is_bounded(monkeypatch, tmp_path, age_hours, expected):
     from cron import executions
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "cron" / "executions.db")
     monkeypatch.setattr(ad, "get_hermes_home", lambda: tmp_path)
@@ -87,7 +88,7 @@ def test_missing_cron_execution_recovery_is_bounded(monkeypatch, tmp_path, age_h
 
 def test_dead_waiter_does_not_mutate_cron_execution_ledger(monkeypatch, tmp_path):
     from cron import executions
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "cron" / "executions.db")
     monkeypatch.setattr(ad, "get_hermes_home", lambda: tmp_path)

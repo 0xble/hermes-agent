@@ -6,8 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import credential_files
-from tools.terminal_scope import reset_terminal_scope, set_terminal_scope
+from terminal_backends import credential_files
+from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
 
 
 @pytest.mark.parametrize("backend,policy,ambient", [
@@ -49,7 +49,8 @@ def test_cache_mapping_obeys_active_policy_without_creating_unmounted_dirs(
 
 
 def test_optout_callers_omit_unreadable_hints(monkeypatch, tmp_path):
-    from tools import browser_tool_snapshot, delegate_tool_results, image_generation_tool, web_tools_truncate
+    from tools import browser_tool_snapshot, image_generation_tool, web_tools_truncate
+    import agent.subagents.results as delegate_tool_results
 
     home = tmp_path / "hermes"
     home.mkdir()

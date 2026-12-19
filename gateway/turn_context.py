@@ -80,7 +80,7 @@ class TurnContext:
     quiet_progress: bool = False
     # Gateway-only continuation budget/provenance; never enters model history or compression flags.
     silence_retry: bool = False
-    _run_still_current: Callable[[], bool] = None  # type: ignore[assignment]
+    _run_still_current: Callable[[], bool] = field(default=lambda: True)
     _live_status_adapter: Any = None
     _live_status_mode: str = "off"
     _thinking_enabled: bool = False
@@ -129,7 +129,6 @@ class TurnContext:
     inbound_message_id: Optional[str] = None
     # Recovery-only dedupe key; never use this as a transport/reply identity.
     recovery_id: Optional[str] = None
-    moa_config: Optional[dict] = None
     title_user_message: Optional[str] = None
     persist_user_message: Optional[Any] = None
     persist_user_timestamp: Optional[float] = None
@@ -144,6 +143,11 @@ class TurnContext:
     user_config: Any = None
     mute_notification_reply: bool = False
     voice_turn: bool = False  # a voice-note turn: runs on auxiliary.voice_chat
+    # A Grok Voice hand-off turn (resolved once at turn start): the voice speaks for it, so no
+    # classic TTS. ``voice_consult_silent``: also no text (stream, commentary, tool progress) in the
+    # bound channel unless ``voice.grok_live.discord_text_mirror`` is on.
+    voice_consult_turn: bool = False
+    voice_consult_silent: bool = False
     enabled_toolsets: Any = None
     disabled_toolsets: Any = None
     log_mode_enabled: bool = False
@@ -171,6 +175,7 @@ class TurnContext:
     _status_chat_id: Any = None
     _status_thread_metadata: Optional[dict] = None
     # bound TurnRunner callbacks read via ctx
+    seal_streamed_reply: Optional[Callable[[], None]] = None
     progress_callback: Optional[Callable] = None
     voice_ack_callback: Optional[Callable] = None
     _step_callback_sync: Optional[Callable] = None
@@ -214,7 +219,6 @@ class TurnContext:
     def bind_status_adapter(self, resolve: Callable[[], Any]) -> None:
         """Pin the adapter that answers the turn now, and keep *resolve* to re-ask at every send."""
         self._status_adapter_pinned, self._status_adapter_resolver = resolve(), resolve
-
     def bind_agent_lifetime(self, agent: Any) -> None:
         """Keep only drain fences on the agent, never the entire turn context. A soft machine-turn
         preemption aimed at an earlier turn is dropped here, before this turn can run the agent."""

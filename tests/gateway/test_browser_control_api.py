@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import time
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import WSServerHandshakeError, web
@@ -44,8 +45,10 @@ class _SessionDB:
                 "source": "api_server",
             },
         }
+        # The registration checks the session through the storage interface handle's async sessions.
+        self.aio = SimpleNamespace(sessions=SimpleNamespace(get=self._get))
 
-    def get_session(self, session_id):
+    async def _get(self, session_id):
         return self.sessions.get(session_id)
 
 

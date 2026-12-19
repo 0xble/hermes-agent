@@ -14,11 +14,56 @@ from hermes_cli.fs_utils import rmtree_with_handler
 OWNER_RELEASE_WAIT_SECONDS = 60.0
 
 
+def delete_incomplete_message(canon: str, profile_dir: Path | None) -> str | None:
+    """The one refusal every surface gives for a profile whose delete did not finish
+    (``named_profile_delete_incomplete``), else None."""
+    from hermes_constants import named_profile_delete_incomplete
+    if profile_dir is None or not named_profile_delete_incomplete(profile_dir):
+        return None
+    return (f"Deletion of profile '{canon}' did not finish: {profile_dir} still holds its files. "
+            f"Keep it with `hermes profile rename {canon} <new-name>`, or finish deleting it with "
+            f"`hermes profile delete {canon}`.")
+
+
+def unfinished_deletes() -> list[tuple[str, Path]]:
+    """``(name, dir)`` per profile whose delete did not finish: hidden from ``list_profiles`` (it
+    is tombstoned), but its files are still there, so no profile listing may hide it."""
+    from hermes_cli.profiles import _iter_named_profile_dirs
+    return [(d.name, d) for d in _iter_named_profile_dirs(incomplete_only=True)]
+
+
+def delete_failed_error(canon: str, profile_dir: Path, error: Exception) -> RuntimeError:
+    """A delete whose rmtree was refused or failed; names the state it left and how to finish."""
+    # delete_profile recorded the delete as incomplete before its rmtree, so files it left (even with
+    # their identity files already gone) are never mistaken for a shell re-made after a finished delete.
+    left = delete_incomplete_message(canon, profile_dir)
+    return RuntimeError(f"Could not remove profile directory {profile_dir}: {error}" + (f". {left}" if left else ""))
+
+
+def record_delete_finished(profile_dir: Path) -> None:
+    """After a successful rmtree: a plain delete, so a shell a stale writer re-makes is replaceable.
+    Rewrites the existing record only (no ``O_CREAT``): a same-name create in another process may already
+    have cleared it, and recreating it would tombstone the new profile. Any other failure leaves the record
+    ``incomplete``: a shell a stale writer re-makes then lists as delete incomplete, so say how to finish."""
+    from hermes_constants import TOMBSTONE_DELETED, profile_tombstone_path
+    try:
+        fd = os.open(profile_tombstone_path(profile_dir), os.O_WRONLY | os.O_TRUNC)
+        try:
+            os.write(fd, TOMBSTONE_DELETED)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        pass  # cleared by a same-name create: the name is that profile's now
+    except OSError as e:
+        print(f"⚠ Could not record the delete of {profile_dir} as finished: {e}. If "
+              f"'{profile_dir.name}' later lists as delete incomplete, finish it with "
+              f"`hermes profile delete {profile_dir.name}`.")
+
+
 def wait_profile_unowned(profile_dir: Path, *, timeout: float | None = None) -> bool:
-    """True once every runtime slot is unowned, reserved through ``exclusive_maintenance``;
+    """True once both runtime locks are unowned, reserved through ``exclusive_maintenance``;
     False when ownership remains held or unknown after ``timeout`` seconds."""
-    from gateway.gateway_slot import SLOT_ACTIVE, SLOT_STANDBY, slot_filename
-    from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
+    from gateway.runtime_ownership import OwnershipConflict, RUNTIME_LOCK_NAMES, exclusive_maintenance
     deadline = time.monotonic() + (OWNER_RELEASE_WAIT_SECONDS if timeout is None else timeout)
     while True:
         try:
@@ -27,9 +72,8 @@ def wait_profile_unowned(profile_dir: Path, *, timeout: float | None = None) -> 
         except OwnershipConflict:
             pass
         except OSError:
-            # Read-only, unowned copies remain removable, but every sibling slot must be free.
-            if all(_lock_unheld_read_only(profile_dir / slot_filename('gateway.lock', slot))
-                   for slot in (SLOT_ACTIVE, SLOT_STANDBY)):
+            # A legacy lock blocks deletion just like the current gateway lock.
+            if all(_lock_unheld_read_only(profile_dir / name) for name in RUNTIME_LOCK_NAMES):
                 return True
         if time.monotonic() >= deadline:
             return False
@@ -63,7 +107,7 @@ def _rmtree_make_writable(func, path, exc):
     if isinstance(exc, tuple):
         exc = exc[1]
     if not isinstance(exc, PermissionError):
-        raise
+        raise exc
     for target in (path, os.path.dirname(path)):  # parent needed for unlink/rmdir
         if target:
             with contextlib.suppress(OSError):

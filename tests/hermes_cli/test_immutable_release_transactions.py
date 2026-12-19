@@ -477,7 +477,7 @@ def test_deferred_helper_crash_phases_never_acknowledge_transaction(tmp_path, mo
     shim.mkdir()
     launchctl = shim / "launchctl"
     launchctl.write_text(
-        "#!/bin/bash\n"
+        "#!/usr/bin/env bash\n"
         "case $1 in\n"
         "bootout) test \"$CRASH_PHASE\" = after-bootout && kill -KILL $PPID; exit 0;;\n"
         "bootstrap) test \"$CRASH_PHASE\" = after-bootstrap && kill -KILL $PPID; exit 0;;\n"
@@ -486,7 +486,7 @@ def test_deferred_helper_crash_phases_never_acknowledge_transaction(tmp_path, mo
         "esac\nexit 1\n", encoding="utf-8")
     launchctl.chmod(0o755)
     sleep = shim / "sleep"
-    sleep.write_text("#!/bin/bash\ntest \"$CRASH_PHASE\" = before-bootout && kill -KILL $PPID\nexit 0\n")
+    sleep.write_text("#!/usr/bin/env bash\ntest \"$CRASH_PHASE\" = before-bootout && kill -KILL $PPID\nexit 0\n")
     sleep.chmod(0o755)
     # A fake launchctl in the child PATH prevents any interaction with the host's jobs.
     child = real_run(["/bin/bash", "-c", captured["script"]], timeout=15,
@@ -649,7 +649,7 @@ def test_updater_waits_for_deferred_gateway_ack_without_second_reload(tmp_path, 
         receipt = update_receipt.finalize_update_receipt("success")
         assert json.loads(receipt.read_text())["outcome"] == "success"
         assert not (home / "release-txn.json").exists()
-        assert calls == [(plist, {"use_planned_handover": False})]
+        assert calls == [(plist, {})]
     finally:
         timer.join()
         for process in processes:

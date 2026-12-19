@@ -345,7 +345,8 @@ async def resume_rich_parts(adapter: Any, chat_id: str, result: SendResult,
         cooldown = adapter._send_flood_cooldown_remaining(chat_id)
         if cooldown is not None:
             return _partial_failure(_flood_cap_result(cooldown), sent, total, rest=rest)
-        return await _deliver_parts(adapter, chat_id, rest, sent, None, metadata, total)
+        delivered = await _deliver_parts(adapter, chat_id, rest, sent, None, metadata, total)
+        return delivered if delivered is not None else SendResult(success=False, error="rich_parts_empty")
 
 
 async def edit_rich_parts(
@@ -418,9 +419,9 @@ def _fitting_parts(adapter: Any, content: str) -> Optional[list[str]]:
     paragraph spacer rows, ``\\$`` escapes), so a split whose parts overflow is redone with a
     smaller budget, including raw text under the cap whose sent markdown is over it (one part at
     the full cap). ``None`` when even the smallest budget overflows, or one part already fits."""
-    from gateway.copy_blocks import _has_copy_markers
+    from .copy_quotes import has_copy_markers
 
-    if _has_copy_markers(content):
+    if has_copy_markers(content):
         # This splitter cannot carry literal-copy boundaries between parts. The legacy path can.
         return None
     cap = adapter.RICH_MESSAGE_MAX_CHARS

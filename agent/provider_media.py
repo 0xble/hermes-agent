@@ -29,15 +29,9 @@ _MAX_SAVE_URL_REDIRECTS = 5
 
 
 def cache_dir(kind: str) -> Path:
-    """Return the active private cache for generated media, or the normal Hermes cache."""
-    from agent.incognito import is_incognito
-    from agent.incognito_private_dir import private_path_for_current_session
+    """Return ``$HERMES_HOME/cache/<kind>/``, creating parents as needed."""
     from hermes_constants import get_hermes_home
-    private_root = private_path_for_current_session()
-    if private_root is None and is_incognito():
-        raise RuntimeError("No private interval is bound to the current incognito session")
-    path = ((private_root / "cache" / kind) if private_root is not None
-            else get_hermes_home() / "cache" / kind)
+    path = get_hermes_home() / "cache" / kind
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -75,7 +69,7 @@ def save_url(
     callers can fall back to the bare URL; a partial file is never left behind.
 
     The URL is provider-supplied, so every hop is validated with
-    ``tools.url_safety`` before a socket opens (and again at TCP connect by the
+    ``utils.url_safety`` before a socket opens (and again at TCP connect by the
     guarded transport, closing DNS-rebinding TOCTOU). Caller-supplied *headers*
     (e.g. provider auth) go to the first hop only — a redirect target never
     receives them.
@@ -88,7 +82,7 @@ def save_url(
     """
     import httpx
 
-    from tools.url_safety import create_ssrf_safe_client, is_always_blocked_url, is_safe_url
+    from utils.url_safety import create_ssrf_safe_client, is_always_blocked_url, is_safe_url
 
     current_url, hop_headers, trusted_hop = url, headers, trusted_origin
     for _ in range(_MAX_SAVE_URL_REDIRECTS + 1):

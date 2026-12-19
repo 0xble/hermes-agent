@@ -14,7 +14,7 @@ from typing import Any, Optional
 def _reset_read_dedup_caches(task_id: str, *, session_id: str = "") -> None:
     """Re-arm repeat-read dedup after a boundary that removed prior tool results."""
     with contextlib.suppress(Exception):
-        from tools.file_tools_read_tracking import reset_file_dedup
+        from tools.builtin.files.tracking import reset_file_dedup
         reset_file_dedup(task_id)
     if session_id:
         with contextlib.suppress(Exception):

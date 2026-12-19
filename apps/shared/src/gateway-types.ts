@@ -101,7 +101,12 @@ export interface GatewayCompletionItem {
 export interface CommandsCatalogResponse {
   canon?: Record<string, string>
   categories?: SlashCategory[]
+  /** Registry commands (every name and alias): `slash_exec` false = the shared gateway's slash.exec refuses it. */
+  commands?: Record<string, { slash_exec?: boolean | null }>
   pairs?: [string, string][]
+  /** `/old` (lowercase, hyphen spelling) -> the localized notice naming its replacement. Retired
+   *  names are absent from `pairs`/`canon`; a client answers them with the notice and runs nothing. */
+  retired?: Record<string, string>
   skill_count?: number
   sub?: Record<string, string[]>
   warning?: string
@@ -144,6 +149,10 @@ export interface ConfigDisplayConfig {
   battery?: boolean
   bell_on_complete?: boolean
   bell_on_prompt?: boolean
+  /** OSC 7577 Program Resume reports (default on). */
+  program_resume?: boolean
+  /** OSC 7501 Program Status reports (default on). */
+  program_status?: boolean
   busy_input_mode?: string
   details_mode?: string
   /** Focus view (/focus) — display-only reduced-output mode. */
@@ -193,6 +202,7 @@ export interface ConfigVoiceConfig {
   // Callers must normalize/validate at runtime.
   record_key?: unknown
   submit_mode?: unknown
+  auto_tts?: unknown
 }
 
 export interface ConfigApprovalsConfig {
@@ -407,14 +417,16 @@ export interface SessionSteerResponse {
 
 export interface PromptSubmitResponse {
   input_id?: string
+  status?:  'rejected' | AdmissionStatus['status'] | CanonicalCorrectionAck['status'] | PromptSubmitStatus
+  reason?: string
+  message?: string
   admission_id?: string
   target_session_id?: string
   target_profile_home?: string
   outcome?: string | null
   ok?: boolean
-  status?:  'rejected' | AdmissionStatus['status'] | CanonicalCorrectionAck['status'] | PromptSubmitStatus
-  reason?: string
-  message?: string
+  /** Set when an isolated compute host runs the turn (it writes the session row itself, later). */
+  turn_isolation?: boolean
   /** Set when the submitted text was a bare voice stop phrase consumed
    *  server-side to end the voice chat instead of starting a turn. */
   voice_stopped?: boolean
@@ -501,6 +513,8 @@ export interface VoiceRecordResponse {
 export interface WakeStartResponse {
   enabled_persisted?: boolean
   hint?: string
+  /** Started, but `wake_word.enabled: true` could not be written: why. */
+  persist_error?: null | string
   owner_surface?: null | string
   phrase?: string
   provider?: string
@@ -520,6 +534,8 @@ export interface WakeStatusResponse {
   available?: boolean
   /** Config truth (wake_word.enabled). */
   enabled?: boolean
+  /** Armed, but the engine fails on every frame (see `hint`). */
+  engine_error?: string
   hint?: string
   listening?: boolean
   owned_by_caller?: boolean
@@ -545,15 +561,6 @@ export interface SessionExportResponse {
   content: string
   filename?: string
   format: string
-}
-
-export interface ReloadMcpResponse {
-  status?: string
-  message?: string
-  /** The mcp_rev the server actually loaded (re-hashed after discovery).
-   *  The client records THIS as its accepted revision, not the one it
-   *  requested — a reload that raced a config edit reports the newer rev. */
-  loaded_rev?: string
 }
 
 export interface ReloadEnvResponse {

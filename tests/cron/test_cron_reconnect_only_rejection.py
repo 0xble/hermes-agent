@@ -17,13 +17,14 @@ import cron.scheduler_delivery as sd
 from gateway import delivery_ledger as dl
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.base import SendResult
+from persistence_assembly import profile_scope
 
 
 @pytest.fixture(autouse=True)
 def _fresh_ledger(tmp_path, monkeypatch):
     home = tmp_path / "hermes"
     home.mkdir()
-    monkeypatch.setattr(dl, "_db_path", lambda: home / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=home))
     monkeypatch.setattr(dl, "ledger_enabled", lambda config=None: True)
     monkeypatch.setattr(sd, "_maybe_mirror_cron_delivery", lambda *a, **k: None)
 
@@ -58,18 +59,21 @@ def _deliver_through_router(monkeypatch, loop, *, live_error: str):
     target_errors, delivery_errors = [], []
     assert not sd._deliver_via_live_adapter(
         t, "the report", [], target_errors=target_errors, delivery_errors=delivery_errors, unverified_targets=[])
-    sd._deliver_standalone(t, "the report", [], target_errors, delivery_errors)
+    reached_or_pending = sd._deliver_standalone(t, "the report", [], target_errors, delivery_errors)
+    assert bool(reached_or_pending) == (live_error == "send_path_degraded")
     _deliver_through_router.last_job = t.job
     return standalone_calls, delivery_errors
 
 
 def test_reconnect_only_rejection_survives_a_failed_standalone_for_the_sweep(monkeypatch, gateway_loop):
+    monkeypatch.setattr("hermes_cli.profiles.get_active_profile_name", lambda: "job-owner")
     standalone_calls, errors = _deliver_through_router(monkeypatch, gateway_loop, live_error="send_path_degraded")
     assert standalone_calls == ["the report"]  # standalone still gets its chance first
     assert any("queued 1 delivery row for telegram:-100:42" in e for e in errors)
     # A deferral the ledger will redeliver, so the cron queue does not tell the owner it failed.
     assert _deliver_through_router.last_job["_delivery_deferred_targets"] == ["telegram:-100:42"]
     claimed = dl.sweep_failed_for_runtime("telegram", profile="satellite")
+    assert claimed[0]["routing_metadata"]["profile"] == "job-owner"
     assert [(row["chat_id"], row["thread_id"], row["content"]) for row in claimed] == [("-100", "42", "the report")]
 
 
@@ -237,6 +241,17 @@ def test_reconnect_waits_use_the_whole_budget():
     assert sd._short_reconnect_wait(RuntimeError("chat not found"), 0.0, 0) is None
 
 
+def test_pending_report_still_counts_when_retry_stamp_fails(monkeypatch, gateway_loop):
+    def fail_stamp(*args):
+        raise OSError("ledger temporarily unavailable")
+
+    monkeypatch.setattr(dl, "mark_failed", fail_stamp)
+    _deliver_through_router(monkeypatch, gateway_loop, live_error="send_path_degraded")
+
+    monkeypatch.setattr(dl, "_owner_alive", lambda *_: False)
+    assert [row["content"] for row in dl.sweep_recoverable()] == ["the report"]
+
+
 def test_other_live_failures_still_fall_to_standalone_and_queue_nothing(monkeypatch, gateway_loop):
     standalone_calls, errors = _deliver_through_router(monkeypatch, gateway_loop, live_error="chat not found")
     assert standalone_calls == ["the report"]
@@ -272,7 +287,10 @@ def test_multipart_standalone_failure_queues_every_unsent_part(monkeypatch, gate
 
     monkeypatch.setattr(sd, "_standalone_send", standalone)
     delivery_errors = []
-    assert not sd._deliver_standalone(t, "the report", [], [], delivery_errors, copy_blocks=["first", "second"])
+    # True prevents the caller echoing a report that has landed or is already queued.
+    assert sd._deliver_standalone(t, "the report", [], [], delivery_errors, copy_blocks=["first", "second"])
+    assert sent == ([] if fail_on == "the report" else ["the report"])
+    assert any("queued" in error for error in delivery_errors)
     claimed = dl.sweep_failed_for_runtime("telegram", profile="satellite")
     assert sorted(row["content"] for row in claimed) == sorted(expected)
     assert t.job["_delivery_deferred_targets"] == ["telegram:-100:42"]

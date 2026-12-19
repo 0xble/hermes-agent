@@ -5,7 +5,7 @@ import shlex
 
 import pytest
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 
 @pytest.mark.platforms("posix")
@@ -16,7 +16,7 @@ from tools.process_registry import ProcessRegistry
 def test_login_rc_options_preserve_output_and_atomic_exit(
     tmp_path, monkeypatch, shell_name, errexit, spawn_kind, failure,
 ):
-    from tools.environments.local import _find_shell
+    from terminal_backends.local import _find_shell
 
     shell = shutil.which(shell_name)
     if shell is None:
@@ -48,7 +48,7 @@ def test_login_rc_options_preserve_output_and_atomic_exit(
         command = "printf 'rc:%s\\n' \"$__hermes_test_rc_loaded\"; " + failure
     if spawn_kind == "worker":
         log = home / "worker.log"
-        monkeypatch.setattr("tools.process_registry.worker_output_log", lambda session_id: log)
+        monkeypatch.setattr("terminal_backends.process_registry.worker_output_log", lambda session_id: log)
         command = ("printf 'rc:%s\\n' \"$__hermes_test_rc_loaded\"; "
                    f"printf stale > {shlex.quote(str(log.with_suffix('.exit.tmp')))}; " + failure)
     session = registry.spawn_local(command, cwd=str(home), survive_restart=spawn_kind == "survivor",

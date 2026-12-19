@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Callable, Dict, Optional
+import traceback
+from typing import Any, Callable, Optional
 
+from agent.redaction.cdp_path import redact_cdp_url
 from tools.registry import registry, tool_error
 from tools.browser_extension_router import routed_browser_handler
 
@@ -208,13 +210,13 @@ def _current_page_private_url(endpoint: str, target_id: Optional[str]) -> Option
     try:
         infos = _run_async(_cdp_call(endpoint, "Target.getTargets", {}, None, 5.0)).get("targetInfos") or []
     except (TimeoutError, RuntimeError, OSError, ValueError, WebSocketException) as exc:
-        logger.debug("browser_cdp: page-URL probe failed: %s", exc)
+        logger.debug("browser_cdp: page-URL probe failed: %s", redact_cdp_url(exc))
         return _PAGE_URL_UNVERIFIED
     acted = next((t for t in infos if t.get("targetId") == target_id), None) if target_id else None
     url = str((acted or {}).get("url") or "")
     if url and url_blocked(url):
         return url
-    if url and acted.get("type") == "page":
+    if url and acted is not None and acted.get("type") == "page":
         return None
     page_urls = (str(t.get("url") or "") for t in infos if t.get("type") == "page")
     return next((u for u in page_urls if u and not u.startswith(_ORIGINLESS_PAGE_PREFIXES) and url_blocked(u)), None)
@@ -262,7 +264,7 @@ def _browser_cdp_private_guard(*, method: str, params: dict[str, Any], endpoint:
     is always refused. When private-network guarding is active, the actual CDP
     target must be verified before page-reading methods run.
     """
-    from tools.browser_session import is_local_sidecar_key
+    from browser.session import is_local_sidecar_key
     from tools.browser_url_policy import eval_ssrf_guard_active, literal_targets_metadata, url_blocked
     guard_active = eval_ssrf_guard_active() and not is_local_sidecar_key(task_id)
     guard = _METHOD_PARAM_GUARDS.get(method)
@@ -343,7 +345,7 @@ def _browser_cdp_via_supervisor(task_id: str, frame_id: str, method: str, params
                                 timeout: float) -> str:
     """Route a CDP call through the live supervisor session for an OOPIF frame."""
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
     except Exception as exc:  # pragma: no cover — defensive
         return tool_error(f"CDP supervisor is not available: {exc}. frame_id routing requires a running "
                           "supervisor attached via /browser connect or an active Browserbase session.")
@@ -383,7 +385,7 @@ def _browser_cdp_via_supervisor(task_id: str, frame_id: str, method: str, params
             return tool_error("CDP call via supervisor failed: loop unavailable", cdp_docs=CDP_DOCS_URL)
         result_msg = fut.result(timeout=timeout + 2)
     except Exception as exc:
-        return tool_error(f"CDP call via supervisor failed: {type(exc).__name__}: {exc}", cdp_docs=CDP_DOCS_URL)
+        return tool_error(f"CDP call via supervisor failed: {type(exc).__name__}: {redact_cdp_url(exc)}", cdp_docs=CDP_DOCS_URL)
 
     return json.dumps({"success": True, "method": method, "frame_id": frame_id, "session_id": child_sid,
                        "result": _redact_cdp_method_result(method, result_msg.get("result", {}),
@@ -432,7 +434,7 @@ def browser_cdp(method: str, params: Optional[dict[str, Any]] = None, target_id:
                           "Brave, Chromium, or Edge browser, or set 'browser.cdp_url' in config.yaml. The Camofox "
                           "backend is REST-only and does not expose CDP.", cdp_docs=CDP_DOCS_URL)
     if not endpoint.startswith(("ws://", "wss://")):
-        return tool_error(f"CDP endpoint is not a WebSocket URL: {endpoint!r}. Expected ws://... or wss://... — "
+        return tool_error(f"CDP endpoint is not a WebSocket URL: {redact_cdp_url(endpoint)!r}. Expected ws://... or wss://... — "
                           "the /browser connect resolver should have rewritten this. Check that a Chromium-family "
                           "browser is actually listening on the debug port.")
     call_params: dict[str, Any] = params or {}
@@ -452,15 +454,19 @@ def browser_cdp(method: str, params: Optional[dict[str, Any]] = None, target_id:
     try:
         result = _run_async(_cdp_call(endpoint, method, call_params, target_id, safe_timeout))
     except TimeoutError as exc:
-        return tool_error(f"CDP call timed out after {safe_timeout}s: {exc}", method=method)
+        return tool_error(f"CDP call timed out after {safe_timeout}s: {redact_cdp_url(exc)}", method=method)
     except RuntimeError as exc:
-        return tool_error(str(exc), method=method)
+        return tool_error(redact_cdp_url(exc), method=method)
     except WebSocketException as exc:
-        return tool_error(f"WebSocket error talking to CDP at {endpoint}: {exc}. The browser may have "
+        # The endpoint can carry a gateway token in its path (#158758): every echo goes through redact_cdp_url.
+        return tool_error(f"WebSocket error talking to CDP at {redact_cdp_url(endpoint)}: {redact_cdp_url(exc)}. The browser may have "
                           "disconnected — try '/browser connect' again.", method=method)
-    except Exception as exc:  # pragma: no cover — unexpected
-        logger.exception("browser_cdp unexpected error")
-        return tool_error(f"Unexpected error: {type(exc).__name__}: {exc}", method=method)
+    except Exception as exc:  # health: allow BLE001 -- traceback logged below, redacted; exc_info would leak CDP path tokens
+        # The log formatter does not mask CDP path tokens, so the traceback is redacted here
+        # instead of handing the raw exception to exc_info.
+        logger.error("browser_cdp unexpected error:\n%s",
+                     redact_cdp_url("".join(traceback.format_exception(exc))).rstrip())
+        return tool_error(f"Unexpected error: {type(exc).__name__}: {redact_cdp_url(exc)}", method=method)
 
     payload: dict[str, Any] = {"success": True, "method": method, "result": _redact_cdp_method_result(
         method, result, params=call_params, task_id=effective_task_id)}
@@ -520,7 +526,7 @@ BROWSER_CDP_SCHEMA: dict[str, Any] = {
                 "Browserbase where fresh per-call CDP connections can't keep up with signed URL rotation. For "
                 "same-origin iframes, use parent contentWindow/contentDocument from Runtime.evaluate at the "
                 "top-level page instead.")},
-            "timeout": {"type": "number", "default": 30, "description": "Timeout in seconds (default 30, max 300)."},
+            "timeout": {"type": "number", "default": 30, "description": "Timeout in seconds.", "maximum": 300},
         },
         "required": ["method"],
     },

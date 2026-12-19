@@ -8,7 +8,7 @@ import pytest
 # Boot before the real-home guard, matching the CLI entry point used below.
 import hermes_bootstrap
 
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from hermes_cli.cli_loops_mixin import CLILoopsMixin
 
 

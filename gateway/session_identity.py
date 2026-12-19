@@ -112,6 +112,17 @@ def proven_runtime_home(source: Any) -> Optional[Path]:
     return None if home is None else Path(home)
 
 
+def receiving_bridge_home(source: Any) -> Optional[Path]:
+    """Home of the profile whose bot RECEIVED *source* under multiplexing (its authorization home), else
+    None. Stores that bot keeps (WhatsApp ``lid-mapping`` files) are read there, not in the routed runtime's
+    home, so intake and the routed turn derive the same keys."""
+    identity = identity_of(source)
+    if identity is not None:
+        return identity.authorization_home if identity.multiplexed else None
+    stamped = getattr(source, "_authorization_profile_home", None)
+    return Path(stamped) if stamped is not None else None
+
+
 def clear_identity(source: Any) -> None:
     """Drop the pinned identity AND the routed runtime profile so the next :func:`canonical_identity`
     re-routes from scratch — for sources a caller reuses across events whose routing may differ (a

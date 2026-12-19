@@ -6,7 +6,7 @@ import pytest
 import hermes_yaml as yaml
 from hermes_cli import config as config_mod
 from tests.tools.test_delegate import _make_mock_parent
-from tools import delegate_tool as delegate
+import agent.subagents.spawn as delegate
 
 VENICE = "abliteration-abliterated-model-large-v2"
 SOL = "gpt-6.1-sol"

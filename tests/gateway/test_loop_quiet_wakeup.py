@@ -28,17 +28,18 @@ def hermes_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "42")
     from hermes_cli import goals
-    from hermes_state_registry import close_all_under
+    from persistence_assembly import close_stores_under, open_persistence, profile_scope
 
     goals._DB_CACHE.clear()
     # Open the store up front: under load the lazy bootstrap can miss its grace window, leaving loop
     # writes unpersisted while the wake fence reads the store.
-    from hermes_state_registry import acquire
-    goals._DB_CACHE[str(home)] = acquire(home / "state.db")
+    handle = goals._DB_CACHE[str(home)] = open_persistence(profile_scope(home=home), eager=True)
     yield home
     goals._DB_CACHE.clear()
-    close_all_under(home)
+    handle.close()
+    close_stores_under(home)
 
 
 class _Adapter:
@@ -344,7 +345,7 @@ async def _deliver(event, final_response, monkeypatch):
     silence inputs (display kind, reply_expected) from the fired event itself."""
     _stub_gateway_run(monkeypatch)
     runner = _ShapeRunner()
-    session = SimpleNamespace(session_id="loop-session", incognito=False)
+    session = SimpleNamespace(session_id="loop-session")
     shaped, marker, _ = await runner._hmwa_shape_agent_response(
         {"final_response": final_response, "messages": [], "api_calls": 1},
         event.source, history=[], session_entry=session, session_key=None,
@@ -353,6 +354,7 @@ async def _deliver(event, final_response, monkeypatch):
         persist_user_display_kind=display_kind_for_event(event), reply_expected=event.reply_expected,
     )
     runner._delivery_adapter_for = lambda _source: None
+    runner._voice_realtime_controller_for_event = lambda event: None
     runner._should_send_voice_reply = lambda *_args, **_kwargs: False
     return await runner._hmwa_deliver_turn_response(
         event, event.source, session, None, 0,

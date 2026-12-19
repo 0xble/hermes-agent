@@ -9,7 +9,6 @@ for Desktop to honour it too. The ledger integration uses real processes against
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
@@ -19,12 +18,7 @@ import psutil
 import pytest
 
 from tests.waiting import kill_if_alive, process_alive, process_children, terminate_if_alive
-
-
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+from tests.loopback_ports import listen_port as _free_port
 
 
 def _await_ledger_row(ledger, proc, log, *, timeout=45):

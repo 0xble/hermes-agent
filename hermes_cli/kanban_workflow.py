@@ -67,11 +67,11 @@ class Workflow:
         return col
 
     def can_move(self, src: str, dst: str) -> bool:
-        """True when a human may request ``src -> dst``. Archiving is always allowed;
+        """True when a human may request ``src -> dst``. Cancellation requires an explicit reopen;
         ``archived`` is a valid source (restore). ``src == dst`` is not a move."""
         if src != ARCHIVED:
             self._require(src)
-        if src == dst:
+        if src == dst or src == "cancelled":
             return False
         if dst == ARCHIVED:
             return True
@@ -121,6 +121,7 @@ DEFAULT_WORKFLOW = Workflow(
         Column("blocked", "Blocked", "⊘"),
         Column("review", "Review", "◎", drag_target=False),
         Column("done", "Done", "✓"),
+        Column("cancelled", "Cancelled", "×", drag_target=False),
     ),
     manual=_frozen_manual({
         "triage": ("todo", "ready"),
@@ -133,6 +134,7 @@ DEFAULT_WORKFLOW = Workflow(
         # (reopen_review_task ignores the requested target). Phase 1 fixes it.
         "review": ("triage", "todo", "ready", "done"),
         "done": ("triage", "todo", "ready"),
+        "cancelled": (),  # Only the audited reopen command can leave this state.
         ARCHIVED: ("triage", "todo", "ready"),  # restore from the archive filter
     }),
 )

@@ -1,6 +1,5 @@
 """Counted document frames survive the actual adapter media-batching seams."""
 import importlib
-from unittest.mock import Mock
 
 import pytest
 
@@ -12,11 +11,11 @@ from gateway.session import SessionSource
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('platform', ['feishu', 'telegram', 'slack', 'discord', 'whatsapp'])
+@pytest.mark.parametrize('platform', ['telegram', 'slack', 'discord', 'whatsapp'])
 @pytest.mark.parametrize('caption', ['', 'What deadlines did we agree on?'])
 async def test_document_frames_survive_adapter_media_batch(platform, caption):
     module = importlib.import_module(f'plugins.platforms.{platform}.adapter')
-    name = {'feishu': 'FeishuAdapter', 'telegram': 'TelegramAdapter',
+    name = {'telegram': 'TelegramAdapter',
             'slack': 'SlackAdapter', 'discord': 'DiscordAdapter', 'whatsapp': 'WhatsAppAdapter'}[platform]
     cls = getattr(module, name)
     source = SessionSource(platform=Platform(platform), chat_id='chat', chat_type='dm', user_id='user')
@@ -26,13 +25,7 @@ async def test_document_frames_survive_adapter_media_batch(platform, caption):
                            media_text_inlined=[True]) for i, frame in enumerate(frames)]
     if caption:
         events[0].text = caption + '\n\n' + events[0].text
-    if platform == 'feishu':
-        adapter = cls(PlatformConfig())
-        adapter._schedule_media_batch_flush = Mock()
-        for event in events:
-            await adapter._enqueue_media_event(event)
-        merged = next(iter(adapter._pending_media_batches.values()))
-    elif platform == 'telegram':
+    if platform == 'telegram':
         adapter = cls(PlatformConfig())
         pending = {}
         for event in events:

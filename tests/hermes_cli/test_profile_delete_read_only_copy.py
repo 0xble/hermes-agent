@@ -12,11 +12,10 @@ pytestmark = [pytest.mark.platforms("linux", "macos"),
 
 
 def _read_only_copy(home, *, slots, read_only):
-    from gateway.gateway_slot import slot_filename
     (home / 'sub').mkdir(parents=True)
     (home / 'config.yaml').write_text('model: x\n')
     for slot in slots:
-        (home / slot_filename('gateway.lock', slot)).write_text('')
+        (home / ('gateway.b.lock' if slot == 'b' else 'gateway.lock')).write_text('')
     if read_only:
         for parent, _dirs, files in os.walk(home, topdown=False):
             for name in files:
@@ -28,14 +27,13 @@ def _read_only_copy(home, *, slots, read_only):
                          ids=['no-lock', 'slot-a', 'slot-b', 'both-slots'])
 @pytest.mark.parametrize('read_only', [False, True], ids=['writable', 'read-only'])
 def test_read_only_copy_is_unowned_unless_its_lock_is_held(tmp_path, slots, read_only):
-    from gateway.gateway_slot import slot_filename
     from hermes_cli.profiles_remove import wait_profile_unowned
     home = tmp_path / 'profiles' / 'ro'
     _read_only_copy(home, slots=slots, read_only=read_only)
     try:
         assert wait_profile_unowned(home, timeout=0) is True
         if slots:  # Every runtime slot, including a read-only sibling, blocks removal.
-            paths = [home / slot_filename('gateway.lock', slot) for slot in slots]
+            paths = [home / ('gateway.b.lock' if slot == 'b' else 'gateway.lock') for slot in slots]
             holder = subprocess.Popen(
                 [sys.executable, '-c', 'import fcntl,sys;fs=[open(p) for p in sys.argv[1:]];'
                  '[fcntl.flock(f,fcntl.LOCK_SH) for f in fs];print(1,flush=True);sys.stdin.read()',

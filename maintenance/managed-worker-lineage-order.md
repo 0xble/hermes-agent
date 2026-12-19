@@ -1,7 +1,7 @@
 # Managed-worker lineage log ordering
 
 Fork patch identity: `managed-worker-lineage-order`.
-Contract tests: `tests/gateway/test_managed_worker_lineage.py::test_worker_lineage_and_settlement`.
+Contract tests: `tests/gateway/test_managed_worker_lineage.py::test_worker_lineage_and_settlement_normal`.
 
 ## Required behavior
 

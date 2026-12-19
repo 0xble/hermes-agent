@@ -3,6 +3,10 @@
 - Fork patch identity: `repository-ci-contract`
 
 Run `./bin/ci preflight` for fast local feedback, including fork patch ownership.
+The optional [pre-push hook](../.githooks/pre-push) runs it unless you set
+`HERMES_SKIP_PREFLIGHT=1`. The repository leaves an existing global
+`core.hooksPath` in control.
+
 Inspect the final diff before marking a PR ready. Get a second opinion on risky
 changes while CI runs. Resolve findings in the change itself.
 
@@ -19,7 +23,12 @@ changes while CI runs. Resolve findings in the change itself.
 `./bin/ci gate <sha>` runs static and bounded Node checks. Add `--shard I/10`
 to select a Python shard instead. The [portable runner](portable-ci.md) uses
 the same partition for nightly and documents timeouts and platform coverage.
-[The workflow](../.github/workflows/gate.yml) owns the complete hosted job list.
+[The workflow](../.github/workflows/gate.yml) lists the hosted jobs.
+
+Run `./bin/ci nightly <sha>` without a selector for the default lanes. A new
+nightly run leaves the running job alone. For local work, `./bin/ci full`
+combines `setup` and `check`. Use `list` to see the lanes and `check --lane`
+to run a specific one.
 
 All exact-SHA profiles reject a wrong SHA or dirty tracked tree before setup, immediately before checks, and after checks (including failed checks).
 
@@ -31,12 +40,14 @@ Before native macOS qualification, nightly provisions a case-sensitive APFS scra
 
 | Previously active workflow at last CI-enabled revision | Disposition |
 | --- | --- |
-| `ci.yaml` and reusable `tests.yml`, `lint.yml`, `js-tests.yml`, `rust-tests.yml`, `docs-site-checks.yml`, `docker-lint.yml` | Linux PR gate runs static, six bounded Node checks, and all ordinary Python plus PR-safe E2E files across 10 hosted batch shards; nightly reuses those shards and adds complete Node, upgrade E2E, SQLite torture, docs, Rust and container lint. See `portable-ci.md` for every subcheck. |
+| `ci.yaml` and reusable `tests.yml`, `lint.yml`, `js-tests.yml`, `rust-tests.yml`, `docs-site-checks.yml`, `docker-lint.yml` | PR checks include static analysis and 6 bounded Node checks. The merge batch adds ordinary Python and PR-safe E2E tests across 10 shards. Nightly reuses those shards and adds complete Node, upgrade E2E, SQLite torture, docs, Rust and container lint. See `portable-ci.md` for every subcheck. |
 | `history-check.yml`, `contributor-check.yml`, `uv-lockfile-check.yml`, `infographic-check.yml`, `profile-artifact-check.yml`, `case-collision-check.yml`, `fork-patch-check.yml`, `plugin-catalog-ci.yml` | Static gate, via the existing source checks. |
 | `tests-os.yml`, `installer-tests.yml`, `windows-venv-e2e.yml` | `nightly.yml` runs `nightly-native` at its exact SHA on hosted `macos-26` (arm64) and `windows-2025-vs2026`, requiring nonempty host-marked tests and the three Windows installer scripts under both PowerShell hosts. Linux cannot qualify these native checks. No Windows/macOS default PR jobs. The six Windows live tests and full installer release integration remain on-demand, not covered by the marked lane. |
 | `nix.yml` | Advisory `nix flake check` remains manual; not a source correctness gate. |
 | `docker.yml` | Upstream-owner release publish/build stays retired; container-lint nightly is not image execution. `tests/docker` requires separate container-capable qualification for relevant changes. |
 | `install-e2e.yml`, `install-e2e-run.yml`, `install-e2e-macos-run.yml`, `install-e2e-windows-run.yml` | Scheduled/release installer integration remains a separate release decision; not replaced by source green. |
+| `canary-e2e.yml` | Upstream manual entry point, not adopted on the fork. It calls the absent `ci.yaml`, `install-e2e.yml`, and `windows-venv-e2e.yml`; fork checks and native lanes keep their existing entry points. |
+| `catalog-core-imports.yml` | Upstream-only scheduled writer, not adopted on the fork. Keep the imported index and the read-only PR warning in `repo-guards.yml`; sync index changes from upstream without installing its bot credentials. |
 | `skills-index.yml`, `skills-index-freshness.yml`, `deploy-site.yml` | Upstream-owner publication and live freshness remain retired; nightly docs build is not deployment. |
 | `ci-review-comment.yml`, `publish-e2e-evidence.yml` | Trusted presentation/evidence workflows remain retired, not part of gate. No review-comment polling runner is reintroduced. |
 | `lockfile-diff.yml`, `supply-chain-audit.yml`, `review-labels.yml`, `label-rerun.yml`, `osv-scanner.yml`, `js-autofix.yml`, `e2e-desktop.yml` | Dependency bounds and locked setup in static gate; dependency-diff and vulnerability scans remain advisory; custom label/autofix and already-disabled desktop E2E remain retired. |

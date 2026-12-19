@@ -18,9 +18,10 @@ from agent.vault_backends.local import LocalLoginBackend
 from agent.vault_login_classifier import (
     build_fill_js,
     build_inspection_js,
+    build_unstamp_js,
 )
 from tools import browser_vault_tool as vault
-from tools.browser_supervisor import SUPERVISOR_REGISTRY
+from browser.supervisor import SUPERVISOR_REGISTRY
 from tools.browser_use_cli import _attach_vault_supervisor
 from tools.registry import registry
 
@@ -144,6 +145,12 @@ def evaluate(sup, expression):
     return result['result']
 
 
+def verdict(sup, expression):
+    """A fill script's answer: JSON text from the shared checkout fill, an object from the guarded fill."""
+    result = evaluate(sup, expression)
+    return json.loads(result) if isinstance(result, str) else result
+
+
 def shadow_form(sup):
     evaluate(sup, """(() => {
       const host = document.createElement('div'); document.body.append(host);
@@ -175,19 +182,19 @@ def test_shadow_probe_inspection_and_nonce_fill_share_scope(browser):
     assert password['label'].strip() == 'Password'
     assert password['formIndex'] >= 0
     fills = [{'index': password['index'], 'token': 'current-password', 'value': 'dummy-live-value'}]
-    refused = json.loads(evaluate(sup, build_fill_js(fills, origin + '.invalid', 'test-nonce')))
+    refused = verdict(sup, build_fill_js(fills, origin + '.invalid', 'test-nonce'))
     assert refused['refused'] == 'origin_changed'
     assert evaluate(sup, "testRoot.querySelector('input').value === ''")
-    assert json.loads(evaluate(sup, build_fill_js(fills, origin, 'wrong-nonce')))['filled'] == 0
-    # A stale nonce attempt clears stamps; inspect again before the authorized write.
-    evaluate(sup, build_inspection_js('test-nonce'))
-    assert json.loads(evaluate(sup, build_fill_js(fills, origin, 'test-nonce')))['filled'] == 1
+    assert verdict(sup, build_fill_js(fills, origin, 'wrong-nonce'))['filled'] == 0
+    assert verdict(sup, build_fill_js(fills, origin, 'test-nonce'))['filled'] == 1
     assert evaluate(sup, "testRoot.querySelector('input').value === 'dummy-live-value'")
-    assert evaluate(sup, "testRoot.querySelectorAll('[data-hermes-vault-slot]').length") == 0
+    # The operation's cleanup removes every stamp of its inspection, in the shadow root too.
+    evaluate(sup, build_unstamp_js('test-nonce'))
+    assert evaluate(sup, "testRoot.querySelectorAll('[data-hermes-vault-slot], [data-hermes-vault-slot-test-nonce]').length") == 0
     # Stamps alone do not authorize a password write into a field whose type changed.
     evaluate(sup, build_inspection_js('test-nonce'))
     evaluate(sup, "testRoot.querySelector('input').type = 'text'; testRoot.querySelector('input').value = ''")
-    assert json.loads(evaluate(sup, build_fill_js(fills, origin, 'test-nonce')))['filled'] == 0
+    assert verdict(sup, build_fill_js(fills, origin, 'test-nonce'))['filled'] == 0
     # Shadow traversal must not widen mutation scope to embedded documents.
     evaluate(sup, """document.body.innerHTML = '<iframe></iframe>';
       document.querySelector('iframe').contentDocument.body.innerHTML = '<input type=password>'""")
@@ -198,7 +205,7 @@ def test_shadow_probe_inspection_and_nonce_fill_share_scope(browser):
     assert evaluate(sup, vault._TAB_PROBES['login'])
     controls = json.loads(evaluate(sup, build_inspection_js('light-test')))
     fills[0]['index'] = controls[0]['index']
-    assert json.loads(evaluate(sup, build_fill_js(fills, origin, 'light-test')))['filled'] == 1
+    assert verdict(sup, build_fill_js(fills, origin, 'light-test'))['filled'] == 1
 
 
 def test_birth_month_select_follows_visible_month_not_option_value(browser):
@@ -256,7 +263,8 @@ def test_protected_birth_date_refuses_externally_launched_cdp_browser(browser, m
 
 
 @pytest.mark.parametrize('aliased_root', [False, True])
-def test_vault_fill_finds_shadow_login_not_unrelated_first_tab(browser, aliased_root):
+@pytest.mark.parametrize("username_box", [False, True])
+def test_vault_fill_finds_shadow_login_not_unrelated_first_tab(browser, aliased_root, username_box):
     from agent.vault_store import get_vault_store
 
     sup, task, origin, new_page = browser
@@ -264,6 +272,9 @@ def test_vault_fill_finds_shadow_login_not_unrelated_first_tab(browser, aliased_
     login_origin = origin.replace('127.0.0.1', 'localhost')
     new_page(login_origin + '/page')
     shadow_form(sup)
+    if username_box:
+        evaluate(sup, """testRoot.querySelector('form').insertAdjacentHTML(
+            'afterbegin', '<input autocomplete="username">')""")
     if aliased_root:
         # Synthetic-shadow adapters can expose the same root via multiple hosts.
         # Repeated traversal must not overwrite a control's inspection stamp.
@@ -279,15 +290,20 @@ def test_vault_fill_finds_shadow_login_not_unrelated_first_tab(browser, aliased_
                                      'password': 'dummy-live-value'}, origin=login_origin)
     raw = registry.dispatch('browser_vault', {'action': 'fill', 'handle': item.id}, task_id=task)
     result = json.loads(raw)
-    assert result['success'], result
-    assert result['filled_fields'] == 1 and result['origin'] == login_origin
+    if username_box:
+        assert result['success'] and result['identifier_filled'], result
+        assert evaluate(sup, "testRoot.querySelector('[autocomplete=username]').value === 'test'")
+    else:
+        assert not result['success'] and result['error_type'] == 'partial_fill'
+        assert result['missing_fields'] == ['username']
+    assert result['filled_fields'] == (2 if username_box else 1) and result['origin'] == login_origin
     assert 'dummy-live-value' not in raw
-    assert evaluate(sup, "testRoot.querySelector('input').value === 'dummy-live-value'")
+    assert evaluate(sup, "testRoot.querySelector('[type=password]').value === 'dummy-live-value'")
     # Framework observers outside both shadow roots must see the input event,
     # with normal shadow-DOM retargeting and without exposing the field value.
     assert evaluate(sup, 'window.testInputObservers') == [
         {'observer': observer, 'composed': True, 'retargeted': True, 'inputType': 'insertText'}
-        for observer in ('host', 'document')
+        for observer in ('host', 'document') * (2 if username_box else 1)
     ]
     assert sup.focus_page(origin)['ok']
     assert evaluate(sup, "document.querySelectorAll('input').length") == 0

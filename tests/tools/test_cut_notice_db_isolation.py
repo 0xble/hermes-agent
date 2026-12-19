@@ -7,16 +7,17 @@ import time
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import delegation_resume as dr
-from tools.process_registry import process_registry
-from tools.process_registry_notifications import _format_async_delegation, format_process_notification
+from terminal_backends.process_registry import process_registry
+from agent.completion_notices.rendering import _format_async_delegation, format_process_notification
 
 from tests.tools.test_delegation_recovery_admission import _cut_live_batch
 
 
 @pytest.fixture(autouse=True)
 def ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
     ad._reset_for_tests()

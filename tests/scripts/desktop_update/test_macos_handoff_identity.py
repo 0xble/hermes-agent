@@ -74,7 +74,7 @@ lock.release()
 Path({str(witness)!r}).write_text(json.dumps(dict(ok=ok, before=before, after=p.read_text(), pid=os.getpid(), ct=process_create_time())))
 sys.exit(0 if ok else 2)
 ''')
-    launcher.write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} {"-I -S" if no_site else ""} {shlex.quote(str(payload))} "$@"\n')
+    launcher.write_text(f'#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} {"-I -S" if no_site else ""} {shlex.quote(str(payload))} "$@"\n')
     launcher.chmod(0o755)
     env = {**os.environ, "HOME": str(tmp_path), "HERMES_HOME": str(home),
            "TMPDIR": str(tmp_path), "HERMES_UPDATE_SHIM_GRACE_SECONDS": "0"}

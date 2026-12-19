@@ -87,3 +87,10 @@ def test_telegram_send_failure_populates_error_kind():
     assert result.error_kind != "unknown" or result.error
 
 
+
+
+def test_positional_send_error_and_deferred_flags_survive_media_fallback_support():
+    result = SendResult(False, None, "retry", None, True, 10, (), "rate_limited", True)
+    assert result.error_kind == "rate_limited" and result.deferred
+    assert not result.link_fallback
+    assert SendResult(True, link_fallback=True).link_fallback

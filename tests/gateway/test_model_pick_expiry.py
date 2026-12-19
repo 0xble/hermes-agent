@@ -1,7 +1,7 @@
 """Opt-in wall-clock model picks retain the legacy policy when unconfigured."""
 
 import asyncio
-from datetime import datetime, timezone, UTC
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from gateway.config import GatewayConfig, Platform
+from gateway.model_pick import friendly_model_name
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
@@ -74,7 +75,7 @@ async def test_pick_policy_is_opt_in_and_explicit_flags_are_unchanged(harness, a
     else:
         assert (override or {}).get("expires_at") == (clock.now + ttl * 3600 if timed else None)
         assert runner._session_model_override_scope(key) == (
-            "once" if flag == " --once" else "temporary" if not flag and (attended or timed) else "session")
+            "once" if flag == " --once" else "temporary" if timed else "session")
     assert ("Expires" in reply) is timed
     if timed:
         assert f"{ttl:g}h" in reply
@@ -107,7 +108,6 @@ def test_pick_deadline_survives_restart_and_returns_to_normal_route(harness, att
 
     # Fresh process state and store exercise the durable hydration path, not just memory.
     runner = restart()
-    runner.session_store.mark_user_activity(key, datetime.fromtimestamp(clock.now, UTC))
     clock.now += 1800
 
     def resolve():
@@ -115,27 +115,24 @@ def test_pick_deadline_survives_restart_and_returns_to_normal_route(harness, att
             return asyncio.run(runner._resolve_session_agent_runtime_async(source=source, user_config=cfg))[0]
         return runner._resolve_session_agent_runtime(source=source, user_config=cfg)[0]
 
-    assert resolve() == ("default" if attended and not ttl else "picked")
+    assert resolve() == "picked"
     if not ttl:
         return
     clock.now = deadline - 1
     assert resolve() == "picked"
     # At the exact wall-clock deadline it returns to the route live now, not the old default.
     cfg["model"]["default"] = "new-default"
-    if attended:
-        runner.session_store.mark_user_activity(key, datetime.fromtimestamp(clock.now, UTC))
-        runner._session_state(key).conversation.last_user_activity_at = clock.now
     clock.now = deadline
-    assert resolve() == ("attended" if attended else "new-default")
+    assert resolve() == "new-default"
     assert runner.session_store.get_model_override(key) is None
-    notice = runner._session_state(key).conversation.pending_attended_notice
+    notice = runner._session_state(key).conversation.pending_pick_expiry_notice
     assert "pick expired" in notice
-    assert ("attended" if attended else "new-default") in notice
+    assert "new-default" in notice
     assert runner._session_model_override(key) is None
     # The turn consumer clears this notice after emission. Later resolution must not re-arm it.
-    runner._session_state(key).conversation.pending_attended_notice = None
+    runner._session_state(key).conversation.pending_pick_expiry_notice = None
     resolve()
-    assert runner._session_state(key).conversation.pending_attended_notice is None
+    assert runner._session_state(key).conversation.pending_pick_expiry_notice is None
     # A second restart cannot resurrect the expired selection.
     runner = restart()
     assert runner.session_store.get_model_override(key) is None
@@ -163,7 +160,7 @@ async def test_repick_restarts_deadline_and_stale_expiry_cannot_clear_it(harness
 @pytest.mark.parametrize("after_restart", [False, True])
 @pytest.mark.parametrize("past_deadline", [0, 1])
 @pytest.mark.parametrize("role_hold", [False, True])
-async def test_short_attended_turn_expires_before_assignment_and_emits_notice_now(
+async def test_short_turn_expires_before_assignment_and_emits_notice_now(
     harness, monkeypatch, after_restart, past_deadline, role_hold,
 ):
     from gateway.turn_context import TurnContext
@@ -172,7 +169,7 @@ async def test_short_attended_turn_expires_before_assignment_and_emits_notice_no
     cfg["model"].update(pick_ttl_hours=12, attended={"model": "attended", "provider": "openai"})
     runner = restart()
     key = runner._session_key_for_source(source)
-    expected_model = "attended"
+    expected_model = "default"
     if role_hold:
         cfg["model"].pop("attended")
         cfg["model_aliases"] = {"fast": {"model": "fast-model", "provider": "openai"}}
@@ -186,8 +183,6 @@ async def test_short_attended_turn_expires_before_assignment_and_emits_notice_no
         runner = restart()
     runner._gateway_loop = asyncio.get_running_loop()
     clock.now = deadline + past_deadline
-    runner.session_store.mark_user_activity(key, datetime.fromtimestamp(clock.now, UTC))
-    runner._session_state(key).conversation.last_user_activity_at = clock.now
     runner._get_proxy_url = lambda: None
     defaults = TurnContext()
     display = SimpleNamespace(**{name: getattr(defaults, name) for name in runner._DISPLAY_TO_TURN_CTX})
@@ -213,7 +208,7 @@ async def test_short_attended_turn_expires_before_assignment_and_emits_notice_no
     assert turn._model_assignment["override"] is None
     assert runner.session_store.get_model_override(key) is None
     notices, api_models = [], []
-    monkeypatch.setattr(turn, "_emit_persistent_attended_notice", notices.append)
+    monkeypatch.setattr(turn, "_emit_persistent_pick_expiry_notice", notices.append)
     monkeypatch.setattr(turn, "_combined_ephemeral_prompt", lambda: "")
     monkeypatch.setattr(turn, "_setup_stream_consumer", lambda _platform: (None, None, None, False))
     agent = SimpleNamespace(tools=[], context_compressor=None, session_prompt_tokens=0, session_completion_tokens=0)
@@ -222,7 +217,6 @@ async def test_short_attended_turn_expires_before_assignment_and_emits_notice_no
         agent.model = route["model"]
         agent.provider = route["runtime"]["provider"]
         agent.api_mode = route["runtime"]["api_mode"]
-        agent._gateway_attended_decision_key = runner._session_state(key).conversation.last_attended_decision.decision_key
         return agent, False
 
     def switch_model(agent, model, provider, _key, _url, api_mode, _capabilities):
@@ -235,7 +229,7 @@ async def test_short_attended_turn_expires_before_assignment_and_emits_notice_no
     monkeypatch.setattr(turn, "_prepare_turn_message", lambda *_args: ("hi", 0.0))
 
     def conversation(*_args):
-        turn._apply_attended_before_api_call(agent)
+        turn._refresh_role_before_api_call(agent)
         api_models.append(agent.model)
         return {"final_response": "ok", "messages": [], "api_calls": 1}
 
@@ -247,7 +241,7 @@ async def test_short_attended_turn_expires_before_assignment_and_emits_notice_no
     await asyncio.to_thread(turn.run_sync)
     assert api_models == [expected_model]
     assert notices == [f"⇄ Back to {expected_model}, model pick expired."]
-    assert runner._session_state(key).conversation.pending_attended_notice is None
+    assert runner._session_state(key).conversation.pending_pick_expiry_notice is None
 
 
 @pytest.mark.asyncio
@@ -289,20 +283,46 @@ async def test_once_restores_original_deadline_and_scope_without_extending_them(
 
 
 @pytest.mark.asyncio
-async def test_temporary_reasoning_keeps_idle_expiry_while_timed_model_survives(harness):
+async def test_legacy_temporary_reasoning_is_preserved_without_idle_expiry(harness):
     cfg, clock, source, restart = harness
     cfg["model"].update(pick_ttl_hours=12, attended={"model": "attended"})
     runner = restart()
     key = runner._session_key_for_source(source)
     await runner._handle_model_command(MessageEvent(text="/model picked", source=source))
     runner._set_session_reasoning_override(key, {"enabled": True, "effort": "high"}, scope="temporary")
-    runner.session_store.mark_user_activity(key, datetime.fromtimestamp(clock.now, UTC))
     clock.now += 1800
     assert (await runner._resolve_session_agent_runtime_async(source=source, user_config=cfg))[0] == "picked"
-    assert runner._session_reasoning_override(key) is None
+    assert runner._session_reasoning_override(key) == {"enabled": True, "effort": "high"}
 
 
 @pytest.mark.parametrize("value", [True, -1, 0, "bad", float("nan"), float("inf")])
 def test_invalid_persisted_deadlines_do_not_become_expiring_routes(value):
     from gateway.session import sanitize_model_override
     assert sanitize_model_override({"model": "picked", "expires_at": value, "api_key": "not-persisted"}) == {"model": "picked"}
+
+
+def test_expiry_notice_uses_friendly_model_names():
+    assert friendly_model_name("claude-opus-5-5") == "Opus 5.5"
+    assert friendly_model_name("claude-3-5-sonnet-20241022") == "3.5 Sonnet"
+    assert friendly_model_name("claude-3-opus-20240229") == "3 Opus"
+    assert friendly_model_name("gpt-6-astra") == "GPT-6 Astra"
+
+
+def test_unknown_claude_id_keeps_raw_display_value():
+    assert friendly_model_name("claude-future-family-build") == "claude-future-family-build"
+
+
+def test_saved_manual_selection_survives_legacy_activity_fields():
+    from gateway.session import SessionEntry
+    entry = SessionEntry(session_id="legacy", session_key="legacy",
+                         created_at=datetime.fromtimestamp(1), updated_at=datetime.fromtimestamp(1))
+    row = entry.to_dict()
+    row.update(attended_route_active=True, attended_pinned=True, attended_pin_until=1800,
+               last_user_activity_at=datetime.fromtimestamp(123).isoformat(), model_role="fast",
+               model_override={"model": "manual"}, model_override_scope="temporary",
+               reasoning_override={"enabled": True, "effort": "high"}, reasoning_override_scope="temporary")
+    restored = SessionEntry.from_dict(row)
+    assert restored.model_role == "fast"
+    assert restored.model_override["model"] == "manual"
+    assert restored.reasoning_override == {"enabled": True, "effort": "high"}
+    assert restored.to_dict()["attended_pin_until"] == 1800

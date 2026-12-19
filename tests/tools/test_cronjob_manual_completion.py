@@ -12,8 +12,9 @@ from tests.waiting import wait_until
 @pytest.mark.parametrize("terminal", ["completed", "failed", "unknown"])
 def test_live_manual_run_notifies_once_after_exact_terminal_result(monkeypatch, tmp_path, terminal):
     from cron import executions, scheduler
-    from tools import async_delegation as ad, cronjob_tools as tools
-    from tools.process_registry import process_registry
+    from tools import cronjob_tools as tools
+    import agent.subagents.background as ad
+    from terminal_backends.process_registry import process_registry
 
     ad._reset_for_tests()
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "executions.db")

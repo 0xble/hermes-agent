@@ -10,9 +10,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import delegate_tool_registry as delegation
-from tools import process_registry as processes
-from tools.delegate_tool import delegate_task
+import agent.subagents.registry as delegation
+from terminal_backends import process_registry as processes
+from agent.subagents.spawn import delegate_task
+from tools import process_manage_tool
 from tools.registry import registry
 
 CEILING = 180
@@ -24,8 +25,8 @@ def _timed_out_wait(monkeypatch, *, notify, requested=None, owner_task_id="", pa
     monkeypatch.setattr(processes, "_monotonic", lambda: clock.now)
     monkeypatch.setenv("TERMINAL_TIMEOUT", str(CEILING))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    monkeypatch.setattr("tools.interrupt.is_interrupted", lambda: False)
-    monkeypatch.setattr("tools.interrupt.consume_yield", lambda *_: False)
+    monkeypatch.setattr("tools.context.is_interrupted", lambda: False)
+    monkeypatch.setattr("tools.context.consume_yield", lambda *_: False)
 
     class Completion:
         def wait(self, timeout):
@@ -40,6 +41,7 @@ def _timed_out_wait(monkeypatch, *, notify, requested=None, owner_task_id="", pa
     session._completion_event = Completion()
     store._running[session.id] = session
     monkeypatch.setattr(processes, "process_registry", store)
+    monkeypatch.setattr(process_manage_tool, "process_registry", store)
     args = {"action": "wait", "session_id": session.id}
     if requested is not None:
         args["timeout"] = requested
@@ -58,7 +60,8 @@ def _assert_must_collect(waited, note):
 def test_notified_and_reachable_gets_short_default_and_end_turn(monkeypatch):
     waited, note = _timed_out_wait(monkeypatch, notify=True)
     assert waited == 30
-    assert "end the turn" in note and "do not wait again" in note
+    assert "end the turn" in note and "avoid further waits" in note
+    assert note.count("you will be notified") == 1 and "wait again" not in note
 
 
 @pytest.mark.parametrize("notify", [True, False])
@@ -129,8 +132,8 @@ def test_yield_release_uses_full_wait_guidance_for_unroutable_process(monkeypatc
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(processes, "_monotonic", lambda: clock.now)
     monkeypatch.setenv("TERMINAL_TIMEOUT", str(CEILING))
-    monkeypatch.setattr("tools.interrupt.is_interrupted", lambda: False)
-    monkeypatch.setattr("tools.interrupt.consume_yield", lambda *_: True)
+    monkeypatch.setattr("tools.context.is_interrupted", lambda: False)
+    monkeypatch.setattr("tools.context.consume_yield", lambda *_: True)
     store = processes.ProcessRegistry()
     session = processes.ProcessSession(
         id="proc_yield_unroutable", command="bounded-work", task_id="owner", owner_task_id="sa-child",
@@ -138,6 +141,7 @@ def test_yield_release_uses_full_wait_guidance_for_unroutable_process(monkeypatc
     )
     store._running[session.id] = session
     monkeypatch.setattr(processes, "process_registry", store)
+    monkeypatch.setattr(process_manage_tool, "process_registry", store)
     raw = registry.dispatch("process_manage", {"action": "wait", "session_id": session.id})
     result = json.loads(raw) if isinstance(raw, str) else raw
     assert result["status"] == "interrupted"
@@ -149,7 +153,8 @@ def test_yield_release_uses_full_wait_guidance_for_unroutable_process(monkeypatc
 
 @pytest.fixture
 def observations(monkeypatch):
-    from tools import async_delegation, delegation_resume
+    from tools import delegation_resume
+    import agent.subagents.background as async_delegation
 
     monkeypatch.setattr(delegation, "_active_subagents", {})
     monkeypatch.setattr(async_delegation, "list_async_delegations", list)
@@ -190,7 +195,7 @@ def test_list_ignores_elapsed_time_but_reports_changed_state(observations):
 
 @pytest.mark.parametrize("reachable", [True, False])
 def test_unchanged_list_says_end_turn_only_when_results_can_arrive(observations, monkeypatch, reachable):
-    from tools import delegate_tool_progress
+    import agent.subagents.progress as delegate_tool_progress
 
     monkeypatch.setattr(delegate_tool_progress, "can_receive_later", lambda: reachable)
     owner = SimpleNamespace(session_id="owner")
@@ -202,7 +207,7 @@ def test_unchanged_list_says_end_turn_only_when_results_can_arrive(observations,
 
 
 def test_list_observations_are_session_scoped_and_include_queued_changes(observations, monkeypatch):
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     owner = SimpleNamespace(session_id="owner")
     other = SimpleNamespace(session_id="other")
@@ -240,7 +245,7 @@ def test_unchanged_list_keeps_retry_rows_and_retry_metadata_visible(observations
         },
     ]
     monkeypatch.setattr(delegation_resume, "list_retry_pending", lambda: retry_rows)
-    from tools import delegate_tool_progress
+    import agent.subagents.progress as delegate_tool_progress
     monkeypatch.setattr(delegate_tool_progress, "can_receive_later", lambda: True)
     first = _list(owner)
     assert {entry["status"] for entry in first["subagents"]} == {"retry_notified", "retry_terminal"}

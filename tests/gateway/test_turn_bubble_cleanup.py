@@ -148,15 +148,11 @@ async def test_a_superseded_turn_deletes_its_cards_but_drops_its_notices():
     from gateway.config import Platform, PlatformConfig
     from gateway.platforms.base import SendResult
     from gateway.run_turn import GatewayTurnMixin
-    from plugins.platforms.telegram.chat_budget import keep_trigger
     from tests.gateway.test_post_delivery_callback_chaining import _MinAdapter
 
     class Telegramish(_MinAdapter):
-        """Wraps registrations like TelegramAdapter, so the cleanup sits inside a chain of wrappers."""
+        """Track which temporary cards the superseded turn removes."""
         deleted: list
-
-        def register_post_delivery_callback(self, session_key, callback, *, generation=None):
-            super().register_post_delivery_callback(session_key, keep_trigger(callback), generation=generation)
 
         async def delete_message(self, chat_id, message_id):
             self.deleted.append(message_id)

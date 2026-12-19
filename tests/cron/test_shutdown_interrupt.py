@@ -356,6 +356,7 @@ class TestExecutionScopedInterruption:
         with patch("cron.scheduler.claim_dispatch", return_value=True), \
              patch("agent.secret_scope.set_secret_scope", return_value=None), \
              patch("agent.secret_scope.build_profile_secret_scope", return_value={}), \
+             patch("tui_gateway.launch_profile_policy.launch_secret_scope", return_value={}), \
              patch("agent.secret_scope.reset_secret_scope"), \
              patch(
                  "cron.scheduler.run_job",
@@ -435,6 +436,7 @@ class TestBaseExceptionThroughOwnerFencedFlow:
             patch("cron.scheduler.claim_dispatch", return_value=True),
             patch("agent.secret_scope.set_secret_scope", return_value=None),
             patch("agent.secret_scope.build_profile_secret_scope", return_value={}),
+            patch("tui_gateway.launch_profile_policy.launch_secret_scope", return_value={}),
             patch("agent.secret_scope.reset_secret_scope"),
             patch("cron.scheduler.run_job", side_effect=run_side_effect),
             patch("cron.scheduler.heartbeat_fire_claim", return_value=True),
@@ -445,8 +447,8 @@ class TestBaseExceptionThroughOwnerFencedFlow:
 
         import cron.scheduler as sched
 
-        p1, p2, p3, p4, p5, p6 = self._patches(asyncio.CancelledError())
-        with p1, p2, p3, p4, p5, p6, \
+        p1, p2, p3, p4, p5, p6, p7 = self._patches(asyncio.CancelledError())
+        with p1, p2, p3, p4, p5, p6, p7, \
              patch("cron.scheduler.mark_job_run", return_value=True) as mock_mark, \
              patch("cron.scheduler.finish_execution") as mock_finish:
             try:
@@ -464,8 +466,8 @@ class TestBaseExceptionThroughOwnerFencedFlow:
     def test_keyboard_interrupt_records_failure_and_reraises(self):
         import cron.scheduler as sched
 
-        p1, p2, p3, p4, p5, p6 = self._patches(KeyboardInterrupt())
-        with p1, p2, p3, p4, p5, p6, \
+        p1, p2, p3, p4, p5, p6, p7 = self._patches(KeyboardInterrupt())
+        with p1, p2, p3, p4, p5, p6, p7, \
              patch("cron.scheduler.mark_job_run", return_value=True) as mock_mark, \
              patch("cron.scheduler.finish_execution"):
             try:
@@ -485,8 +487,8 @@ class TestBaseExceptionThroughOwnerFencedFlow:
 
         import cron.scheduler as sched
 
-        p1, p2, p3, p4, p5, p6 = self._patches(asyncio.CancelledError())
-        with p1, p2, p3, p4, p5, p6, \
+        p1, p2, p3, p4, p5, p6, p7 = self._patches(asyncio.CancelledError())
+        with p1, p2, p3, p4, p5, p6, p7, \
              patch("cron.scheduler.mark_job_run", return_value=False) as mock_mark, \
              patch("cron.scheduler.finish_execution"):
             try:
@@ -548,6 +550,7 @@ class TestRunOneJobHonoursInterruptedFlag:
         with patch("cron.scheduler.claim_dispatch", return_value=True), \
              patch("agent.secret_scope.set_secret_scope", return_value=None), \
              patch("agent.secret_scope.build_profile_secret_scope", return_value={}), \
+             patch("tui_gateway.launch_profile_policy.launch_secret_scope", return_value={}), \
              patch("agent.secret_scope.reset_secret_scope"), \
              patch(
                  "cron.scheduler.run_job",
@@ -583,6 +586,7 @@ class TestRunOneJobHonoursInterruptedFlag:
         with patch("cron.scheduler.claim_dispatch", return_value=True), \
              patch("agent.secret_scope.set_secret_scope", return_value=None), \
              patch("agent.secret_scope.build_profile_secret_scope", return_value={}), \
+             patch("tui_gateway.launch_profile_policy.launch_secret_scope", return_value={}), \
              patch("agent.secret_scope.reset_secret_scope"), \
              patch(
                  "cron.scheduler.run_job",
@@ -624,6 +628,7 @@ class TestRunOneJobHonoursInterruptedFlag:
         with patch("cron.scheduler.claim_dispatch", return_value=True), \
              patch("agent.secret_scope.set_secret_scope", return_value=None), \
              patch("agent.secret_scope.build_profile_secret_scope", return_value={}), \
+             patch("tui_gateway.launch_profile_policy.launch_secret_scope", return_value={}), \
              patch("agent.secret_scope.reset_secret_scope"), \
              patch("cron.scheduler.run_job", side_effect=RuntimeError("boom")), \
              patch("cron.scheduler.mark_job_run") as mock_mark:

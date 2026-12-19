@@ -352,7 +352,7 @@ class LoopRevisionsMixin:
         state.last_fired_at = state.last_fired_at if carry else 0.0
         floor = interval if not self_paced else float(self_paced_floor_seconds())
         state.next_due_at = max(now, state.last_fired_at + floor) if state.last_fired_at else now
-        state.awaiting_response = False
+        state.release_tick()
         state.last_response_digest = ""
         state.backoff_level = 0
         if not was_paused:

@@ -60,9 +60,6 @@ def _store_full_text(url: str, content: str) -> Optional[str]:
     """Write the full page to cache/web; absolute path or None (best-effort: the truncated content is still
     returned). cache/web is mounted read-only into remote backends (credential_files _CACHE_DIRS) so
     read_file can page the complete text on any backend."""
-    from agent.incognito import is_incognito
-    if is_incognito():
-        return None
     try:
         import hashlib
         from hermes_constants import get_hermes_dir
@@ -75,7 +72,7 @@ def _store_full_text(url: str, content: str) -> Optional[str]:
                 f"\n\n[... stored copy truncated at {MAX_STORED_TEXT_CHARS:,} chars "
                 f"of {len(content):,}; re-extract a more specific URL for the rest ...]"
             )
-        from tools.spill_safety import write_text_exclusive
+        from utils.spill_safety import write_text_exclusive
         # Deterministic name in a well-known dir: refuse symlinks (lstat-unlink + exclusive create);
         # same-URL re-extraction legitimately overwrites. Not private: cache/web is bind-mounted
         # into remote backends' container UID.
@@ -105,7 +102,7 @@ def _truncate_with_footer(content: str, url: str, char_limit: int) -> tuple[str,
     if stored_path:
         # The footer is read by the AGENT, whose read_file runs inside the active backend: render the
         # path where docker/modal/ssh/... see the mounted cache, not the host path (#72389, #81984).
-        from tools.credential_files import to_agent_visible_cache_path
+        from terminal_backends.credential_files import to_agent_visible_cache_path
         stored_path = to_agent_visible_cache_path(stored_path, fallback_to_host=False)
     footer_lines = [
         "", "─" * 8 + " [TRUNCATED] " + "─" * 8,
@@ -143,7 +140,7 @@ def _binary_payload_kind(text: str) -> str:
     """Magic-byte type name when a fetched body is a raw binary file, else ``""``. Backends return
     the body as text with NUL bytes dropped, so signatures are compared NUL-stripped on both sides.
     Only the file tools' own signature table; HTML/markdown/JSON never start with one."""
-    from tools.file_operations import _MAGIC_SIGNATURES
+    from tools.builtin.files.operations import _MAGIC_SIGNATURES
 
     head = text[:32].encode("latin-1", "ignore").replace(b"\x00", b"")
     for prefix, name in _MAGIC_SIGNATURES:

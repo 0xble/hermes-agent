@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 import pytest
 from telegram.error import BadRequest
 
-from agent.incognito import incognito_scope
 from gateway.config import Platform, PlatformConfig
 from gateway.session import SessionSource
 from gateway.telegram_topic_sessions import TopicRequestError, TopicSpec, create_topic_session
@@ -44,7 +43,6 @@ def topic_request(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("private", [False, True])
 @pytest.mark.parametrize("failure,kind,expected", [
     (None, "bot_unavailable", "Telegram's bot is unavailable right now. Continue in the current topic."),
     ("BOT_TOPIC_WRONG_HOME", "server_refused", OUTAGE),
@@ -52,14 +50,13 @@ def topic_request(monkeypatch):
     ("topic_name_duplicate", "duplicate", "Telegram reports that this topic already exists. Use the existing topic instead of retrying creation."),
     ("Private project test-token unexpected failure", "other", "Telegram could not create the topic. Continue in the current topic instead of retrying creation."),
 ])
-async def test_creation_failure_is_specific_and_private_safe(topic_request, private, failure, kind, expected):
+async def test_creation_failure_is_specific_and_redacted(topic_request, failure, kind, expected):
     adapter, request = topic_request
     if failure is None:
         adapter._bot = None
     else:
         adapter._bot.create_forum_topic.side_effect = BadRequest(failure)
-    with incognito_scope(private):
-        message = await request()
+    message = await request()
     assert message.startswith(expected)
     assert adapter._last_topic_creation_failure.kind == kind
     if kind == "server_refused":

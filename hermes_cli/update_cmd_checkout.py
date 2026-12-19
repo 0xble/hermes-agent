@@ -219,6 +219,7 @@ def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha) -> N
     from hermes_cli.update_cmd import (
         _git_run, _m, _park_detached_head, _reconcile_diverged_checkout, _record_stop, sys,
     )
+    from hermes_cli.update_cmd_stash import _park_tracked_leftover_for_ff
     # merge --ff-only the already-fetched commit instead of `git pull`, which would do a
     # SECOND network fetch. Every move names ``target_sha``, never the ref: a ref that moves
     # after the arm cannot land a commit the marker and the debt do not name (review O3).
@@ -235,7 +236,21 @@ def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha) -> N
     if ancestry.returncode == 1:
         _reconcile_diverged_checkout(git_cmd, branch, pre_pull_sha, target_ref=target_sha)
         return
-    print("✗ Fast-forward failed; refusing to reset because history divergence was not proven.")
+    # A stash can exit 0 and leave a tracked path modified. That is not
+    # divergence: HEAD is an ancestor, so park the leftover and retry once.
+    parked = "untouched"
+    if ancestry.returncode == 0:
+        parked = _park_tracked_leftover_for_ff(git_cmd, target_sha)
+        if parked == "retry":
+            merge_result = _git_run(git_cmd, ["merge", "--ff-only", target_sha])
+            if merge_result.returncode == 0:
+                return
+    if parked == "untouched":
+        print("✗ Fast-forward failed; refusing to reset because history divergence was not proven.")
+    elif parked == "retry":
+        print("✗ Fast-forward failed again after the tracked leftover was parked.")
+    else:
+        print("✗ Fast-forward failed; a tracked leftover is still dirty after it was stashed.")
     detail = (merge_result.stderr or merge_result.stdout or "").strip()
     if detail:
         print(f"  {detail}")
@@ -246,7 +261,10 @@ def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha) -> N
         ancestry_detail = (ancestry.stderr or ancestry.stdout or "").strip()
         if ancestry_detail:
             print(f"  {ancestry_detail}")
-    print("  Resolve the Git error and re-run `hermes update`; no reset was attempted.")
+    if parked == "untouched":
+        print("  Resolve the Git error and re-run `hermes update`; no reset was attempted.")
+    else:
+        print("  Resolve the Git error and re-run `hermes update`.")
     from hermes_cli.update_receipt import git_output_stop_class
 
     # The shared classifier: an index.lock that EXISTS is another git's; "Permission denied" on it is not.
@@ -432,7 +450,9 @@ def _switch_branch_at_commit_point(git_cmd, branch, target_ref, *, pre, stash):
 
 def _refuse_before_commit_point(git_cmd, target_ref, _windows_gateway_resume) -> None:
     """Preconditions that used to fail AFTER the swap: refuse with the install untouched."""
-    from hermes_cli.update_cmd import _UPDATE_CRITICAL_FILES, _commit, _m, _record_stop, sys
+    from hermes_cli.update_cmd import (
+        _UPDATE_CRITICAL_FILES, _commit, _m, _record_stop, _resume_paused_gateways_at_exit, sys,
+    )
     reason = _commit.preflight_refusal(git_cmd, _m().PROJECT_ROOT, target_ref, _UPDATE_CRITICAL_FILES)
     if reason is None:
         from hermes_cli.update_downgrade_guard import downgrade_refusal
@@ -443,7 +463,7 @@ def _refuse_before_commit_point(git_cmd, target_ref, _windows_gateway_resume) ->
         return
     print(reason)
     print("  No update was applied; your install is unchanged.")
-    _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
+    _resume_paused_gateways_at_exit(_windows_gateway_resume, None)
     sys.exit(1)
 
 
@@ -508,7 +528,8 @@ def _apply_parked_branch_guard(
     missing). Returns ``(parked_branch_switched, in_place_update, switch_block_reason)``.
     """
     from hermes_cli.update_cmd import (
-        _best_effort, _branch_head_suffix, _git_run, _m, _record_stop, _updates_config, sys,
+        _best_effort, _branch_head_suffix, _git_run, _m, _record_stop, _resume_paused_gateways_at_exit,
+        _updates_config, sys,
     )
     if current_branch == branch or current_branch == "HEAD":
         return False, False, None
@@ -519,8 +540,8 @@ def _apply_parked_branch_guard(
             git_cmd, _m().PROJECT_ROOT, current_branch, branch, switch_block_reason)
         print()
         print(f"⚠ Update finished — code update SKIPPED{_branch_head_suffix(git_cmd, _m().PROJECT_ROOT)}")
-        _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
         _record_stop("parked_branch_blocked")
+        _resume_paused_gateways_at_exit(_windows_gateway_resume, None)
         sys.exit(1)
     if not switch_block_reason.startswith("unmerged:"):
         print(f"  ⚠ Checkout was parked on '{current_branch}' (fully merged) — switching back to {branch}...")

@@ -32,7 +32,9 @@ candidate sync/check/rollback scripts, or the pre-contract context ports.
 - Incomplete backup archives are reported as failures; complete archives survive
   retention; SQLite snapshot members are verified before a quick snapshot is trusted.
 - `scripts/schema_rehearsal.py` proves a copied legacy database opens, migrates, and keeps
-  canonical row counts, metadata, and fork-only rows. Search changes from the upstream
+  canonical row counts, metadata, and fork-only rows. Compare complete metadata values
+  by storage type and SHA-256 so large private values stay out of the report and
+  memory use grows with the number of keys. Search changes from the upstream
   FTS v2-to-v3 migration require independent canonical-projection and rank-1 index
   integrity checks. Unexpected differences and query errors fail the rehearsal.
   A successful open alone is insufficient. Candidate homes must be fresh and resolve under

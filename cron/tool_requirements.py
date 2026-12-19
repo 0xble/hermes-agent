@@ -114,7 +114,7 @@ def _toolset_names(job: dict[str, Any]) -> list[str]:
 def _static_tool_names(names: list[str]) -> set[str]:
     """Resolve built-in and legacy toolsets without importing runtime/plugin discovery."""
     from toolset_compat import _LEGACY_TOOLSET_MAP
-    from toolsets import TOOLSETS, TOOLSET_SESSION_PLATFORMS
+    from tools.toolsets import TOOLSETS, TOOLSET_SESSION_PLATFORMS
 
     def resolve(name: str, visited: set[str] | None = None) -> set[str]:
         visited = set() if visited is None else visited
@@ -148,7 +148,7 @@ def _static_tool_names(names: list[str]) -> set[str]:
 def _static_disabled_tool_names(names: list[str]) -> set[str]:
     """Resolve the scheduler denylist like ``model_tools._apply_toolset_selection`` without importing it."""
     from toolset_compat import _LEGACY_TOOLSET_MAP
-    from toolsets import bundle_non_core_tools, get_toolset
+    from tools.toolsets import bundle_non_core_tools, get_toolset
     tools: set[str] = set()
     for name in names:
         if name in _LEGACY_TOOLSET_MAP:
@@ -188,7 +188,7 @@ def _allows_terminal(names: list[str], cfg: Optional[dict]) -> bool:
 
 def _configured_enabled_mcp_server_names(cfg: Optional[dict]) -> set[str]:
     """Read only native MCP declarations; portable plugin discovery is intentionally excluded."""
-    from tools.mcp_tool_common import mcp_server_enabled
+    from tools.mcp.models import mcp_server_enabled
     servers = (cfg or {}).get("mcp_servers") or {}
     return {
         str(name) for name, server_cfg in servers.items()

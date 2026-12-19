@@ -16,7 +16,10 @@ from tools import browser_vault_tool
 from tools.registry import registry
 
 ORIGIN = "https://login.example.test"
-CONTROLS = [{"index": 0, "formIndex": 0, "type": "password", "autocomplete": "current-password", "name": "password"}]
+CONTROLS = [
+    {"index": 0, "formIndex": 0, "type": "text", "autocomplete": "username", "name": "username"},
+    {"index": 1, "formIndex": 0, "type": "password", "autocomplete": "current-password", "name": "password"},
+]
 
 
 class PreviewWindow:
@@ -38,10 +41,12 @@ class PreviewWindow:
         expression = request["expression"]
         if "location.href" in expression:
             result = self.origin + "/login"
-        elif 'element.setAttribute("data-hermes-vault-slot", stamp)' in expression:
+        elif 'setAttribute("data-hermes-vault-slot-" + nonce' in expression:
             result = json.dumps(CONTROLS)
+        elif "reverted" in expression:  # read-back pass: the page kept the value
+            result = json.dumps({"landed": len(CONTROLS), "reverted": 0, "missing": []})
         else:
-            result = json.dumps({"filled": 1})
+            result = json.dumps({"filled": len(CONTROLS)})
         return json.dumps({"success": True, "result": result})
 
     def ops(self):
@@ -71,6 +76,20 @@ def _login(password, origin=ORIGIN):
                                                              "password": password}, origin=origin)
 
 
+def test_preview_missing_username_reports_partial_fill(home, monkeypatch):
+    from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS, InlineToolContext
+
+    monkeypatch.setitem(globals(), "CONTROLS", [{**CONTROLS[1], "index": 0}])
+    window = PreviewWindow()
+    raw = INLINE_TOOL_EXECUTORS["browser_vault"](SimpleNamespace(drive_preview_callback=window), {
+        "action": "fill", "handle": _login("synthetic-partial").id, "target": "preview"},
+        InlineToolContext(effective_task_id="t"))
+    result = json.loads(raw)
+    assert result["success"] is False and result["error_type"] == "partial_fill"
+    assert result["filled_fields"] == 1 and result["missing_fields"] == ["username"]
+    assert "synthetic-partial" not in raw and window.ops()[-1] == "close"
+
+
 def test_preview_fill_writes_through_the_pinned_tab_and_redacts_echoes(home):
     from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS, InlineToolContext
     from tools.drive_preview_tool import drive_preview_tool
@@ -82,9 +101,12 @@ def test_preview_fill_writes_through_the_pinned_tab_and_redacts_echoes(home):
     raw = INLINE_TOOL_EXECUTORS["browser_vault"](SimpleNamespace(drive_preview_callback=window), {
         "action": "fill", "handle": meta.id, "target": "preview"}, InlineToolContext(effective_task_id="t"))
     result = json.loads(raw)
-    assert result["success"] is True and result["filled_fields"] == 1 and result["origin"] == ORIGIN, result
-    assert window.ops() == ["open", "evaluate", "evaluate", "evaluate", "close"]
-    assert json.dumps(password) in window.calls[-2]["expression"]
+    assert result["success"] is True and result["filled_fields"] == 2 and result["identifier_filled"] and result["origin"] == ORIGIN, result
+    # inspection, origin pre-check, fill, read-back polls, unstamp — all on the one pinned tab
+    ops = window.ops()
+    assert ops[0] == "open" and ops[-1] == "close" and set(ops[1:-1]) == {"evaluate"} and len(ops) >= 7
+    secret_calls = [c["expression"] for c in window.calls if json.dumps(password) in c.get("expression", "")]
+    assert secret_calls  # the fill and the read-back both carry the value; neither leaks it
     assert password not in raw
     # A page can echo its input into its text, an element label or an error.
     echoed = json.dumps({"success": True, "text": password, "elements": [{"label": password}], password: 1})
@@ -128,7 +150,7 @@ def test_omitted_target_picks_the_preview_only_without_a_managed_page(home, monk
     plugin backend (e.g. Camofox), keeps filling that page."""
     from agent import tool_executor
     from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS, InlineToolContext
-    from tools import browser_session
+    from browser import session as browser_session
 
     managed = []
     monkeypatch.setattr(browser_vault_tool, "_fenced_page_op", lambda tid, _op: managed.append(tid) or "{}")

@@ -26,14 +26,14 @@ def dispatch_connector_batch(calls, ids, *, user_task, enabled_tools,
                              middleware_trace, enabled_toolsets, disabled_toolsets):
     from dataclasses import replace
 
-    from model_tools import handle_function_call, suppress_post_tool_call_hook
-    from tools.interrupt import is_interrupted
+    from tools.calls import handle_function_call, suppress_post_tool_call_hook
+    from tools.context import is_interrupted
 
     if (cap_error := batch_cap_error(len(calls))) is not None:
         return tool_error(cap_error)
     partition = partition_calls(calls)
     if partition.local:
-        from tools.tool_search_validation import local_batch_error
+        from tools.deferral import local_batch_error
         return tool_error(local_batch_error(calls))
     entries = list(partition.errors)
     for offset, plan in enumerate(partition.remote):

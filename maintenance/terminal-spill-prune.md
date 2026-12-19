@@ -36,7 +36,7 @@ scan frequency.
 
 ## Proof
 
-`scripts/run_tests.sh tests/tools/test_base_environment.py` (`TestSpillPruning`:
+`scripts/run_tests.sh tests/terminal_backends/test_base_environment.py` (`TestSpillPruning`:
 20 concurrent collectors do not wait and start one scan; a second call within
 the interval does not scan; a call after the interval scans again; stale spills
 are deleted while fresh and unrelated files remain) and
@@ -49,4 +49,4 @@ a rate-limited background job, and `TestSpillPruning` passes without this patch.
 If upstream lengthens spill retention, keep the interval well below it. Roll
 back by reverting the commit carrying `Fork-Patch: terminal-spill-prune`.
 
-Contract tests: `tests/tools/test_base_environment.py`, `tests/tools/test_terminal_truncation_spill.py`.
+Contract tests: `tests/terminal_backends/test_base_environment.py`, `tests/tools/test_terminal_truncation_spill.py`.
