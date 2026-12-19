@@ -23,10 +23,10 @@ def _storage_refusal(exc):
     from hermes_cli.gateway_client import GatewayRPCError
     if isinstance(exc, GatewayRPCError):
         return str(exc) == 'storage_unavailable'
-    import sqlite3
     from persistence.core.errors import StoreUnavailable, TransientStoreError
-    # An in-process owner raises the store error itself; the RPC layer would answer 5001.
-    return isinstance(exc, (sqlite3.OperationalError, TransientStoreError, StoreUnavailable))
+    # An in-process owner raises the translated store error itself (a writer-mutex timeout is
+    # StoreContention); over RPC the same failure answers 5001.
+    return isinstance(exc, (TransientStoreError, StoreUnavailable))
 
 
 class CronExecutionUnknown(RuntimeError):
