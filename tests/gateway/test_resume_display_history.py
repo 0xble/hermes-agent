@@ -227,20 +227,20 @@ async def test_an_idle_retirement_during_the_resume_prepare_still_resumes(tmp_pa
     from gateway import session_local_recovery as recovery
     from gateway.session_retirement import retire_idle
     authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
-    _append(authority.db, physical, 'QUESTION', 'ANSWER')
+    _append(authority.persistence, physical, 'QUESTION', 'ANSWER')
     loop, retired, armed = asyncio.get_running_loop(), [], []
-    real_target, real_prepare = recovery._history_target, recovery.prepare_history
+    real_target, real_prepare = recovery.transcript_target, recovery.prepare_history
 
-    def retire_then_target(authority_, ref_, live=None):
-        if armed and not retired:  # inside prepare_history's worker
+    def retire_then_target(authority_, ref_, *live):
+        if armed and not retired:  # inside prepare_history's worker, before its target read
             retired.append(asyncio.run_coroutine_threadsafe(retire_idle(
                 authority_, ref_.session_id, authority_.sessions[ref_.session_id], physical), loop).result(10))
-        return real_target(authority_, ref_, live)
+        return real_target(authority_, ref_, *live)
 
     async def armed_prepare(authority_, ref_):
         armed.append(True)
         return await real_prepare(authority_, ref_)
-    monkeypatch.setattr(recovery, '_history_target', retire_then_target)
+    monkeypatch.setattr(recovery, 'transcript_target', retire_then_target)
     monkeypatch.setattr(recovery, 'prepare_history', armed_prepare)
     rows = (await _resume(authority, actor, ref))['messages']
     assert retired == [True]  # the entry really left memory inside the window
