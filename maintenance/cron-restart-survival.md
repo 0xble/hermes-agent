@@ -147,6 +147,8 @@ that verdict (`not_started`) in the same write as the refusal, so if the firer d
 tail, receipt recovery restores the occurrence the same way. A cancel during the backoff stops
 further resubmits, and a cancelled fire is never restored. Manual fires, a lost claim and a fire
 that reached the body gate have no occurrence to restore and still fail visibly. A
+An in-process owner's `AuthorityRefusal('storage_unavailable')` (a deferred maintenance write)
+counts the same as the RPC answer. A
 `storage_unavailable` answer whose admission did commit follows that admission, never the refusal. Contract tests:
 `tests/cron/test_cron_submit_storage_refusal.py`.
 
@@ -154,7 +156,8 @@ Every recovery that restores an unstarted occurrence (this refusal and the detac
 path) goes through `defer_unstarted_fire_once`. The restore stamps the execution id on
 `last_fire_error` in the same jobs write, so a process that dies after the restore and before
 the ledger write settles that row as deferred on the next pass instead of failing it on top of
-the restored slot. Without that stamp a released or foreign claim still fails visibly. Contract
+the restored slot. Without that stamp a released or foreign claim still fails visibly, and an
+operator cancel of that execution refuses the restore on every path. Contract
 test: `test_attach_lost_crash_between_restore_and_ledger_settles_once` in
 `tests/cron/test_detached_handshake_timeout.py`.
 

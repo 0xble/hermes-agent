@@ -701,3 +701,20 @@ def test_attach_lost_with_claim_taken_by_another_owner_is_not_settled_as_deferre
     assert not scheduler_worker_failure.defer_proven_unstarted_worker(claimed, executions.get_execution(fire))
     assert executions.get_execution(fire)['delivery_outcome'] is None
     assert not jobs.get_job(claimed['id']).get('pending_slot')
+
+
+@pytest.mark.parametrize('via', ['reconcile', 'waiter'])
+def test_cancelled_attach_lost_fire_is_never_restored(occurrence_home, monkeypatch, via):
+    from cron import cancellation, scheduler_worker_failure
+
+    jobs, executions, scheduler, _counter = occurrence_home
+    claimed, _journal = _prebody_journal(occurrence_home, monkeypatch, 'recurring', 'none')
+    fire = claimed['execution_id']
+    cancellation.request_cancel(fire, reason='operator stop')
+    monkeypatch.setattr(scheduler, '_deliver_crash_failure', lambda *_a, **_k: (None, None))
+    if via == 'reconcile':
+        assert not scheduler_worker_failure.defer_proven_unstarted_worker(claimed, executions.get_execution(fire))
+    else:
+        scheduler_worker_failure.record_external_worker_outcome(claimed, execution_id=fire, worker_exited=True)
+    assert executions.get_execution(fire)['delivery_outcome'] != 'deferred'
+    assert not jobs.get_job(claimed['id']).get('pending_slot')

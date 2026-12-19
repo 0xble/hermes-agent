@@ -246,3 +246,10 @@ def test_firer_death_between_restore_and_ledger_settles_once(tmp_path, monkeypat
         row = executions.get_execution(fire)
         assert row['status'] == 'failed' and row['delivery_outcome'] == 'deferred'
         assert not scheduler_authority.journal_path(job['id'], fire).exists()
+
+
+@pytest.mark.parametrize('reason, busy', [('storage_unavailable', True), ('not_found', False)])
+def test_in_process_authority_refusal_is_classified_by_reason(reason, busy):
+    """An in-process owner refuses a deferred maintenance write with AuthorityRefusal itself."""
+    from persistence.core.errors import AuthorityRefusal
+    assert scheduler_authority._storage_refusal(AuthorityRefusal(reason)) is busy

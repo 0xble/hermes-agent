@@ -23,9 +23,12 @@ def _storage_refusal(exc):
     from hermes_cli.gateway_client import GatewayRPCError
     if isinstance(exc, GatewayRPCError):
         return str(exc) == 'storage_unavailable'
-    from persistence.core.errors import StoreUnavailable, TransientStoreError
+    from persistence.core.errors import AuthorityRefusal, StoreUnavailable, TransientStoreError
     # An in-process owner raises the translated store error itself (a writer-mutex timeout is
-    # StoreContention); over RPC the same failure answers 5001.
+    # StoreContention, a deferred maintenance write is AuthorityRefusal('storage_unavailable'));
+    # over RPC the same failures answer 5001.
+    if isinstance(exc, AuthorityRefusal):
+        return exc.reason == 'storage_unavailable'
     return isinstance(exc, (TransientStoreError, StoreUnavailable))
 
 
@@ -428,13 +431,10 @@ def _defer_refused_fire(record, row):
     """Restore the occurrence of a fire the owner refused before admission (busy store) whose
     firer died before its own deferral. False leaves it on the base refusal path: a manual fire,
     an operator cancel, a lost claim or busy fire fence, or a row past the body gate fails visibly."""
-    from cron.cancellation import cancel_requested
     from cron.executions import recover_receipted_execution
     from cron.scheduler_control import defer_unstarted_fire_once
 
     params, job = record['params'], record.get('job') or {}
-    if cancel_requested(params['request_id']):
-        return False  # an operator stopped this fire: restoring the occurrence would undo that
     if (row is None or row.get('job_id') != params['job_id'] or row.get('body_phase') is not None
             or row.get('status') not in {'claimed', 'running', 'unknown'}):
         return False

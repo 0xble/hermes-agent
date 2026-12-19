@@ -148,7 +148,14 @@ def defer_unstarted_fire_once(job: dict, reason: str, *, execution_id: str,
 
     A process can die after the occurrence restore committed and before its ledger write. The
     retry then finds the claim released; when the stamp proves the restore was this attempt's
-    own, it reports ``deferred`` so the caller settles the row once instead of failing it."""
+    own, it reports ``deferred`` so the caller settles the row once instead of failing it.
+
+    An operator cancel of *execution_id* refuses the restore (None): bringing the occurrence back
+    would undo the stop, so the caller keeps its visible lane."""
+    from cron.cancellation import cancel_requested
+
+    if cancel_requested(execution_id):
+        return None
     outcome = defer_unstarted_fire(job, reason, pause=pause, execution_id=execution_id)
     if outcome is None and occurrence_deferred_by(job["id"], execution_id):
         return "deferred"
