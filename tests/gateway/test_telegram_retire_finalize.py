@@ -137,15 +137,20 @@ async def test_absent_merge_waits_for_existing_receipt_without_replaying_send(ru
                    handoffs={item["id"]: {"item": item, "destination": dest, "moved": False,
                                           "receipt_id": "r1", "address": "hermes:default/next"}})
     delivered = False
+    reads = []
 
     async def cli(*args, **kwargs):
-        if args[2] == "telegram":
-            return []
-        assert args[2:5] == ("relay", "--json", "status")
-        return {"id": "r1", "target": "hermes:default/next", "status": "replied" if delivered else "posted"}
+        assert args[2] == "telegram"
+        return []
+
+    async def read_receipt(_runner, _source, rid, wait):
+        reads.append(rid)
+        return {"id": "r1", "target": "hermes:default/next", "status": "delivered" if delivered else "pending"}
 
     command = AsyncMock(side_effect=cli)
     monkeypatch.setattr(work, "cli", command)
+    monkeypatch.setattr(work, "read_receipt", read_receipt)
+    monkeypatch.setattr(work, "publish_note", AsyncMock(side_effect=AssertionError("a stored receipt is never resent")))
     await retire.save(r.runner, r.source, r.state)
     await retire.resume_all(r.runner)
     assert (await retire.load(r.runner, r.source))["phase"] == "failed"
@@ -156,7 +161,7 @@ async def test_absent_merge_waits_for_existing_receipt_without_replaying_send(ru
     assert final is not None and final["phase"] == "done"
     assert final["handoffs"][item["id"]]["moved"] is True
     assert r.db.sessions.get(r.entry.session_id).session_key is None
-    assert [call.args[4] for call in command.await_args_list if call.args[2] == "relay"] == ["status", "status"]
+    assert reads == ["r1", "r1"]
     r.adapter.send.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
 
