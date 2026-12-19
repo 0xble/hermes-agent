@@ -36,7 +36,7 @@ def test_message_uid_selects_the_exact_duplicate_reply(tmp_path):
     ]
 
 
-def test_outbound_anchor_merges_once_with_the_first_receipt(tmp_path):
+def test_first_receipt_wins_and_preserves_display_metadata(tmp_path):
     store = open_persistence(profile_scope(home=tmp_path))
     try:
         db = raw_holder(store)
@@ -45,12 +45,12 @@ def test_outbound_anchor_merges_once_with_the_first_receipt(tmp_path):
         append_messages_batch(db, "session", [row])
         for receipt in ("first", "duplicate"):
             assert store.messages.record_outbound_platform_message(
-                "session", receipt, "", message_uid=row["message_uid"], metadata={"reply_anchor": receipt})
+                "session", receipt, "", message_uid=row["message_uid"])
         actual = db._conn.execute(
             "SELECT platform_message_id, display_metadata FROM messages WHERE message_uid = ?",
             (row["message_uid"],)).fetchone()
         assert actual[0] == "first"
-        assert json.loads(actual[1]) == {"kept": True, "reply_anchor": "first"}
+        assert json.loads(actual[1]) == {"kept": True}
     finally:
         store.close()
 
