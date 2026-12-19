@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 from typing import Callable
 from typing import Iterable
-from typing import Iterator
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
@@ -30,6 +29,7 @@ from typing import TYPE_CHECKING
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.config_defaults_runtime import DEFAULT_KANBAN_MAX_IN_PROGRESS as DEFAULT_MAX_IN_PROGRESS
+from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 from hermes_cli.kanban_db_schedule import park_rate_limited
 
 if TYPE_CHECKING:
@@ -51,34 +51,12 @@ KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS = 30
 # (two default dispatch ticks).
 TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
 
-# ---------------------------------------------------------------------------
-# Respawn guard constants
-# ---------------------------------------------------------------------------
-
-# Patterns in last_failure_error that indicate a quota / auth blocker.
-# These errors won't resolve by retrying immediately — auto-block instead.
-# The auth family is a curated list, not an open `auth\w*` stem: that stem
-# also matched ordinary English words like "author"/"authored"/"authoring"/
-# "authoritative" in worker progress prose, parking a healthy card forever
-# (#117009).
-_RESPAWN_BLOCKER_RE = re.compile(
-    r"\b(quota|rate[\s_\-]?limit|429|403|"
-    r"auth|authenticat(?:e|es|ed|ing|ion)|authoriz(?:e|es|ed|ing|ation)|"
-    r"authoris(?:e|es|ed|ing|ation)|authz|"
-    r"unauthorized|forbidden|billing|subscription|"
-    r"access[\s_]denied|permission[\s_]denied|"
-    r"invalid[\s_]api[\s_]key)\b",
-    re.IGNORECASE,
-)
-
-# Within this window a completed run counts as "recent proof"; don't re-spawn.
-_RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
-
 # Cooldown after a rate-limited (quota-wall) requeue before re-spawning. Without
 # it the task would re-spawn on the very next tick and bounce off the same quota
 # wall, burning a worker slot every tick for hours. Overridable via
 # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
+
 
 def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
     """Put the running install's package root on a module-form worker's path.
@@ -165,6 +143,10 @@ class DispatchResult:
     writer_pressure: bool = False
     """True when this tick spawned nothing because the in-process state.db writer was
     convoyed (a write waited 10 s or more). Deferred tasks stay queued."""
+    load_hold: Optional[tuple[float, int, float]] = None
+    """``(load5, logical_cpus, limit)`` when this tick spawned nothing because the 5-minute
+    load average exceeded ``kanban.max_load_per_cpu`` x logical CPUs. Deferred tasks stay
+    queued; each held ready card gets one ``load_held`` event per hold episode."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -192,6 +174,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             pressures.add(res.memory_pressure)
         if res.writer_pressure:
             counts["writer_pressure"] = counts.get("writer_pressure", 0) + 1
+        if res.load_hold is not None:
+            counts["load_hold"] = counts.get("load_hold", 0) + 1
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     parts.extend(f"{name}={running}/{limit}" for name, (running, limit) in caps.items())
     parts.extend(f"memory_pressure={p}" for p in sorted(pressures))
@@ -423,6 +407,21 @@ def _worker_alive(pid: Optional[int], started_at) -> bool:
     return not _pid_recycled(pid, started_at)
 
 
+def _worker_exit_confirmed(pid: int, started_at) -> bool:
+    """An unsafe signal target is not necessarily gone. Require absence or proven PID reuse."""
+    if not _kb._pid_alive(pid):
+        return True
+    from gateway.status import get_process_start_time, start_time_fingerprints_match
+
+    # Legacy rows contain only the start tick. A missing boot witness or small
+    # clock adjustment must not turn the same live process into an exit.
+    recorded = str(started_at).rpartition("|")[2]
+    if not recorded.isdecimal() or len(recorded) > 20 or int(recorded) <= 0:
+        return False
+    current = get_process_start_time(pid)
+    return current is not None and current > 0 and not start_time_fingerprints_match(recorded, current)
+
+
 def _pid_recycled(pid: Optional[int], started_at) -> bool:
     """True when a live ``pid`` is NOT the process fingerprinted at spawn (or the fingerprint can no
     longer be read). Signalling it would hit a stranger. ``None`` fingerprint = legacy row, never
@@ -572,6 +571,8 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
             pid, row["claim_lock"], signal_fn=signal_fn, started_at=fingerprint)
         if not termination["terminated"]:
             return  # still alive: try again next tick
+    if not _worker_exit_confirmed(pid, fingerprint):
+        return  # A failed identity read must not erase evidence needed by cancellation.
     with _kb.write_txn(conn):
         conn.execute(
             "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
@@ -1263,7 +1264,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
         rows = conn.execute(
             "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
             "FROM tasks "
-            "WHERE status = 'running' AND worker_pid IS NOT NULL"
+            "WHERE status = 'running'"
         ).fetchall()
         host_prefix = _kb._host_prefix()
         from hermes_cli.kanban_owner_recovery import (apply_attempt_note, managed_run_exit_code, managed_run_result,
@@ -1277,14 +1278,21 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             started_at = _kb._to_epoch(_kb._row_get(row, "started_at"))
             if started_at is not None and time.time() - started_at < _kb._resolve_crash_grace_seconds():
                 continue
-            if _worker_alive(row["worker_pid"], _kb._row_get(row, "worker_started_at")):
-                continue
+            # A dispatcher lost between spawn and recording the submitter PID leaves no
+            # liveness proof. Only a bound terminal save failure can be parked without it.
+            if row["worker_pid"] is None:
+                if not terminal_storage_failure(conn, row["id"]):
+                    continue
+                pid = managed_run_result(conn, row["id"])["pid"]
+            else:
+                pid = int(row["worker_pid"])
+                if _worker_alive(pid, _kb._row_get(row, "worker_started_at")):
+                    continue
             # An ambiguous receipt holds the card while the attempt may still run; once nothing
             # can be executing it (a dead bound interpreter, or a run that never bound one): crash.
             if owner_reclaim_blocked(conn, row["id"], crash_sweep=True):
                 continue
 
-            pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             # Every classifier below matches the worker output in ``dead.error_text``, so an exact
@@ -1292,7 +1300,6 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exact_output = None if exit_code is None else str(managed_run_result(conn, row["id"]).get("last_output") or "")
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board,
                                          exact_output=exact_output)
-            apply_attempt_note(conn, row["id"], pid, dead, exit_code=exit_code)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             # Losing persistence proves the host failed, not that the turn had no effects.
             # Park atomically with release so no dispatcher can claim it in between.
@@ -1303,14 +1310,16 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 dead.event_payload["source_status"] = retry_status
                 retry_status = "blocked"
             else:
+                # An owner restart note cannot supersede a proven terminal save failure.
+                apply_attempt_note(conn, row["id"], pid, dead, exit_code=exit_code)
                 _mark_storage_transient(conn, row["id"], dead)
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
                 "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, row["id"], pid, row["claim_lock"]),
+                "  AND worker_pid IS ? AND claim_lock IS ?",
+                (retry_status, row["id"], row["worker_pid"], row["claim_lock"]),
             )
             if cur.rowcount != 1:
                 continue
@@ -1328,18 +1337,18 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "task_id": row["id"],
                 "assignee": row["assignee"],
                 "run_id": run_id,
-                "worker_pid": pid,
+                "worker_pid": row["worker_pid"],
                 "exit_kind": dead.kind,
                 "exit_code": dead.code,
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
             if dead.rate_limited or dead.protocol_violation:
-                # Stamp last_failure_error WITHOUT touching ``consecutive_failures``:
-                # a rate-limited requeue must show ``check_respawn_guard`` a quota
-                # blocker; a below-budget protocol violation never reaches
-                # ``_record_task_failure`` (which stamps this column), yet the
-                # board UI and retry worker need the corrective message.
+                # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
+                # for the board UI and the retry worker (``check_respawn_guard``
+                # judges a rate-limited run by its outcome, not this text); a
+                # below-budget protocol violation never reaches
+                # ``_record_task_failure``, which stamps this column otherwise.
                 conn.execute(
                     "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
                     (dead.error_text[:500], row["id"]),
@@ -1655,28 +1664,27 @@ def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int, *, run_id=
         _kb._append_event(conn, task_id, "spawned", {"pid": int(pid), "started_at": started_at}, run_id=run_id)
 
 
-def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: int) -> bool:
-    """Worker-side half of ``_set_worker_pid``, run by the worker before its first model call.
-
-    A dispatcher killed between spawning the worker and ``_set_worker_pid`` leaves the run with no
-    pid: no liveness check can see the worker, so a TTL expiry reclaims the card and spawns a second
-    worker beside it. The worker fills the missing pid itself (``worker_registered``). False when
-    ``run_id`` is no longer the card's live run: the card was reclaimed before this worker got here,
-    and it must exit without working it."""
+def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: int, *, claim_lock: Optional[str] = None) -> bool:
+    """Worker-side half of ``_set_worker_pid``: fill a missing pid on a live run, or return False if reclaimed."""
+    sel = "SELECT status, current_run_id, worker_pid, claim_lock FROM tasks WHERE id = ?"
+    def _live(r) -> bool:
+        return (r is not None and r["status"] == "running" and r["current_run_id"] == int(run_id)
+                and (claim_lock is None or r["claim_lock"] == claim_lock))
+    row = conn.execute(sel, (task_id,)).fetchone()
+    if not _live(row):
+        return False
+    host = _kb._host_prefix()
+    if row["worker_pid"] is not None or not (row["claim_lock"] or "").startswith(host):
+        return True
     started_at = _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
     with _kb.write_txn(conn):
-        row = conn.execute("SELECT status, current_run_id, worker_pid, claim_lock FROM tasks WHERE id = ?",
-                           (task_id,)).fetchone()
-        if row is None or row["status"] != "running" or row["current_run_id"] != int(run_id):
+        row = conn.execute(sel, (task_id,)).fetchone()
+        if not _live(row):
             return False
-        # Liveness checks are host-local: a pid from another host (or pid namespace) proves nothing here.
-        if row["worker_pid"] is None and (row["claim_lock"] or "").startswith(_kb._host_prefix()):
-            conn.execute("UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                         (int(pid), started_at, task_id))
-            conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
-                         (int(pid), started_at, int(run_id)))
-            _kb._append_event(conn, task_id, "worker_registered", {"pid": int(pid), "started_at": started_at},
-                              run_id=int(run_id))
+        if row["worker_pid"] is None and (row["claim_lock"] or "").startswith(host):
+            conn.execute("UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?", (int(pid), started_at, task_id))
+            conn.execute("UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?", (int(pid), started_at, int(run_id)))
+            _kb._append_event(conn, task_id, "worker_registered", {"pid": int(pid), "started_at": started_at}, run_id=int(run_id))
     return True
 
 
@@ -1695,114 +1703,15 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
         )
 
 
-def check_respawn_guard(
-    conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
-) -> Optional[str]:
-    """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
-
-    Both lanes check infrastructure cooldown, provider cooldown, and then
-    authentication evidence before claiming. A recent success holds only the
-    ready lane until the success window expires or an operator requeues it.
-    Workers reconcile previous delivery. A PR URL in a comment cannot block admission.
-    """
-    row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
-        (task_id,),
-    ).fetchone()
-    if row is None:
-        return None
-
-    now = int(time.time())
-
-    # 1. Rate-limit cooldown — see docstring for why this precedes blocker_auth.
-    #    LATEST run only: a newer crash/completion supersedes the rate-limit run.
-    #    An infrastructure spawn refusal (#114720) shares the cooldown: the host
-    #    condition is not the card's, so it retries forever, spaced, and never
-    #    reaches the breaker.
-    rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
-    latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata, error FROM task_runs "
-        "WHERE task_id = ? AND ended_at IS NOT NULL "
-        "ORDER BY ended_at DESC, id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if latest_run is not None and latest_run["outcome"] in ("spawn_failed", "crashed"):
-        # ``crashed`` + infrastructure: a proven pre-execution loss (``_DeadWorker.infrastructure``).
-        if rl_cooldown > 0 and _kb._json_dict(latest_run["metadata"]).get("infrastructure"):
-            ended_at = _kb._to_epoch(latest_run["ended_at"])
-            if ended_at is not None and (now - ended_at) < rl_cooldown:
-                return "infrastructure_cooldown"
-    if latest_run is not None and latest_run["outcome"] == "rate_limited":
-        if rl_cooldown <= 0:
-            # Cooldown disabled — respawn immediately, skipping blocker_auth so
-            # the stamped rate-limit text doesn't re-trap the task.
-            return None
-        ended_at = _kb._to_epoch(latest_run["ended_at"])
-        # A scheduled rate-limit park (``kanban_db_schedule.park_rate_limited``) already spaced
-        # this retry to the chain's cooldown reset: once that deadline has passed the card is
-        # due, not cooling — the guard's own window must not hold it a second time.
-        parked_until = _kb._json_dict(latest_run["metadata"]).get("scheduled_until")
-        if isinstance(parked_until, (int, float)) and now >= int(parked_until):
-            return None
-        if ended_at is not None and (now - ended_at) < rl_cooldown:
-            return "rate_limit_cooldown"
-        # Cooldown elapsed — return early so blocker_auth doesn't catch the
-        # stamped rate-limit text; this path intentionally retries forever
-        # (spaced by the cooldown) until quota returns or a real run supersedes it.
-        return None
-
-    # The task stamp is an operator-reset latch. A later run owns the evidence:
-    # a stale quota error cannot turn a successful handoff into an auth hold.
-    # Crash and reclaim errors can contain worker prose rather than a diagnosis.
-    stamp = row["last_failure_error"]
-    latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if stamp is not None and latest_outcome not in {"crashed", "reclaimed"}:
-        error = latest_run["error"] if latest_run is not None else stamp
-        if error is None and latest_outcome in {"spawn_failed", "timed_out", "gave_up"}:
-            # Legacy records can lack a run error for failures that set the stamp.
-            error = stamp
-        decoded_error = _kb._lossy_text(error)
-        if decoded_error and _RESPAWN_BLOCKER_RE.search(decoded_error):
-            return "blocker_auth"
-
-    # A recent successful run is an input to review, not a reason to defer it.
-    if lane == "review":
-        return None
-
-    # 3. Completed run within guard window. Exception: an explicit re-queue
-    #    AFTER that success (done→ready drag, re-promotion, unblock, reclaim) is
-    #    a deliberate "run it again" — otherwise a manual done→ready would sit
-    #    silently held until the window elapses.
-    success = max((t for t, _ in _rows_since(
-        conn, "task_runs", task_id, now - _RESPAWN_GUARD_SUCCESS_WINDOW, "AND outcome = 'completed'")), default=None)
-    if success is not None and not any(_rows_since(
-            conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
-        return "recent_success"
-
-    return None
-
-
-_GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at"}
-
-
-def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str) -> Iterator[tuple[int, Any]]:
-    """SQLite sorts TEXT above integers; compare legacy stamps by parsed epoch."""
-    col = _GUARD_TIME_COLS[table]
-    for row in conn.execute(f"SELECT {col} FROM {table} WHERE task_id = ? {where} AND {col} >= ?", (task_id, since)):
-        t = _kb._to_epoch(row[0])
-        if t is not None and t >= since:
-            yield t, row
-
-
 def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
-    """``profile_exists`` from ``hermes_cli.profiles``; ``None`` when it cannot be
-    imported and no allowlist is set (callers then trust the assignee).
+    """``profile_exists_here``; ``None`` when unimportable and no allowlist is set (callers then trust the assignee).
 
     With ``kanban.dispatch_profiles`` set (#110995) the predicate also requires the
     assignee to be listed, fail-closed: a ``default`` card is only claimable by homes that
     opted in, and a set allowlist whose gate cannot be built claims nothing (#147531)."""
     try:
-        from hermes_cli.profiles import normalize_profile_name, profile_exists
+        from hermes_cli.profiles import normalize_profile_name
+        from hermes_cli.profiles_run_elsewhere import profile_exists_here as profile_exists
     except Exception:
         if _dispatch_profile_allowlist(str) is None:
             return None
@@ -1852,7 +1761,7 @@ def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
             type(exc).__name__, exc,
         )
         return frozenset()
-    if "dispatch_profiles" not in (kanban or {}):
+    if not isinstance(kanban, dict) or "dispatch_profiles" not in kanban:
         return None
     raw = kanban["dispatch_profiles"]
     if raw is None or (isinstance(raw, str) and not raw.strip()):
@@ -1992,24 +1901,24 @@ def resolve_max_in_progress(configured: Optional[int]) -> int:
     return configured if configured is not None else DEFAULT_MAX_IN_PROGRESS
 
 
-def configured_max_in_progress() -> Optional[int]:
-    """Read ``kanban.max_in_progress`` from config, or None when unset/invalid.
-
-    Shared so every dispatch entry point agrees on "explicitly configured": a
-    positive integer wins, anything else falls through to the default cap.
-    """
+def _kanban_config() -> dict:
     try:
         from hermes_cli.config import load_config_readonly
-        raw = (load_config_readonly() or {}).get("kanban", {}).get("max_in_progress")
-    except Exception:
-        return None
-    if raw is None:
-        return None
-    try:
-        ival = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return ival if ival >= 1 else None
+        section = (load_config_readonly() or {}).get("kanban")
+    except Exception:  # health: allow BLE001 -- an unreadable config must not stop a dispatch tick
+        return {}
+    return section if isinstance(section, dict) else {}
+
+
+def resolve_dispatch_caps(max_spawn: Optional[int] = None) -> dict:
+    """Configured ``dispatch_once`` caps (``None`` = uncapped) for every manual entry point (#143222)."""
+    cfg = _kanban_config()  # explicit max_spawn (--max / ?max=) replaces kanban.max_spawn only
+    if max_spawn is None and type(raw_spawn := cfg.get("max_spawn")) is int:
+        max_spawn = raw_spawn  # 0 pauses spawning, as the gateway reads it; a bool is a typo, not a cap
+    return {"max_spawn": max_spawn,
+            "max_in_progress": resolve_max_in_progress(_positive_int(cfg.get("max_in_progress"), 0) or None),
+            "max_in_progress_per_profile": _positive_int(cfg.get("max_in_progress_per_profile"), 0) or None,
+            "default_assignee": a.strip() or None if isinstance(a := cfg.get("default_assignee"), str) else None}
 
 
 def count_running_tasks(conn: sqlite3.Connection) -> int:
@@ -2064,6 +1973,86 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
         except Exception:
             continue
     return total
+
+
+# Off unless configured: holding spawns lowers effective concurrency, an operator decision.
+DEFAULT_MAX_LOAD_PER_CPU = 0.0
+
+
+def configured_max_load_per_cpu() -> Optional[float]:
+    """``kanban.max_load_per_cpu``: the 5-minute load average, per logical CPU, above which the
+    dispatcher holds new spawns. A missing or unreadable value is the default (off); ``0`` or a
+    negative value turns the guard off (None)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get("max_load_per_cpu", DEFAULT_MAX_LOAD_PER_CPU)
+    except (ImportError, OSError, ValueError, AttributeError):
+        _kb._log.warning("kanban config unreadable; using the default load guard", exc_info=True)
+        raw = DEFAULT_MAX_LOAD_PER_CPU
+    try:
+        value = float(DEFAULT_MAX_LOAD_PER_CPU if raw is None else raw)
+    except (TypeError, ValueError):
+        value = DEFAULT_MAX_LOAD_PER_CPU
+    return value if value > 0 else None
+
+
+def _host_load_sample() -> Optional[tuple[float, int]]:
+    """``(5-minute load average, logical CPUs)``, or None when either can't be read.
+
+    Module-level so tests patch one seam (conftest pins it to None: no restriction)."""
+    try:
+        load5 = float(os.getloadavg()[1])
+        cpus = os.cpu_count()
+    except (AttributeError, OSError):
+        return None
+    return (load5, cpus) if cpus else None
+
+
+def _host_load_hold(sample: Optional[tuple[float, int]] = None) -> Optional[tuple[float, int, float]]:
+    """``(load5, cpus, limit)`` when load exceeds the configured multiple of CPUs, else None.
+
+    Fails open: an unreadable load or CPU count, or a disabled guard, holds nothing."""
+    per_cpu = configured_max_load_per_cpu()
+    if per_cpu is None:
+        return None
+    if sample is None:
+        sample = _host_load_sample()
+    if not sample:
+        return None
+    load5, cpus = sample
+    limit = per_cpu * cpus
+    return (load5, cpus, limit) if load5 > limit else None
+
+
+def _record_load_holds(
+    conn: sqlite3.Connection, hold: tuple[float, int, float], default_assignee: Optional[str] = None,
+) -> None:
+    """One ``load_held`` event per held ready card per hold episode.
+
+    Only cards this home would route and claim are recorded: an unassigned card with no usable
+    default, or an assignee outside ``kanban.dispatch_profiles``, would not spawn at any load,
+    and on a shared board it belongs to another home. Assignments are never written here.
+    An episode ends when the card is claimed or changes lane, so a card held across many ticks
+    gets one row, and the ``claimed`` event that follows marks the resume."""
+    load5, cpus, limit = hold
+    payload = {"load5": round(load5, 2), "cpus": cpus, "limit": round(limit, 2)}
+    profile_exists = _profile_exists_fn()
+    fallback = _resolve_default_assignee(default_assignee)
+    for row in _lane_rows(conn, "ready"):
+        assignee = row["assignee"] or fallback
+        if not assignee or (profile_exists is not None and not profile_exists(assignee)):
+            continue
+        with _kb.write_txn(conn):
+            last = conn.execute(
+                "SELECT kind FROM task_events WHERE task_id = ? AND kind IN "
+                "('load_held', 'claimed', 'review_claimed', 'status', 'blocked', 'unblocked', "
+                "'promoted', 'review_requested', 'review_reopened', 'changes_requested') "
+                "ORDER BY id DESC LIMIT 1", (row["id"],),
+            ).fetchone()
+            if last and last["kind"] == "load_held":
+                continue
+            if _kb._task_status(conn, row["id"]) == "ready":
+                _kb._append_event(conn, row["id"], "load_held", payload)
 
 
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
@@ -2144,19 +2133,6 @@ def dispatch_once(
     return result
 
 
-def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -> Optional[int]:
-    """Back-compat: older spawn_fn signatures (and test stubs) accept only
-    ``(task, workspace)``; pass ``board`` only when the callable supports it."""
-    import inspect
-    try:
-        sig = inspect.signature(spawn_fn)
-    except (TypeError, ValueError):
-        return spawn_fn(task, workspace)
-    if "board" in sig.parameters:
-        return spawn_fn(task, workspace, board=board)
-    return spawn_fn(task, workspace)
-
-
 def _record_guard_entry(conn: sqlite3.Connection, task_id: str, reason: str, lane: str) -> None:
     # Read the last relevant event rather than the last comment/heartbeat. Use
     # insertion order for episodes; several transitions can share one second.
@@ -2190,11 +2166,6 @@ def _assignee_scope(assignee: Optional[str]):
         yield load_config_readonly() or {}
 
 
-def _assignee_config(assignee: Optional[str]) -> dict:
-    with _assignee_scope(assignee) as config:
-        return dict(config)
-
-
 def _launch_check_parks(
     conn: sqlite3.Connection, task_id: str, assignee: str, lane: str, result: DispatchResult,
 ) -> bool:
@@ -2202,6 +2173,7 @@ def _launch_check_parks(
     parked until its chain's earliest reset instead of launching. Never raises: a check that
     cannot run launches the card, as before the check existed."""
     from hermes_cli import kanban_launch_check as klc
+    from hermes_cli.config_backend import ConfigBackendUnavailable
     try:
         with _assignee_scope(assignee) as config:
             if not klc.enabled(config):
@@ -2225,6 +2197,10 @@ def _launch_check_parks(
         if not verdict.overload_only:
             klc.notify_pool_empty(conn, task, verdict, cfg, deadline)
         return True
+    except ConfigBackendUnavailable:
+        # This optional capacity probe runs before the claim. The worker's
+        # mandatory profile preflight turns an outage into a retry-free deferral.
+        return False
     except Exception:
         import logging
         logging.getLogger(__name__).warning(
@@ -2327,7 +2303,7 @@ def _dispatch_lane_task(
             # worker's system prompt via KANBAN_GUIDANCE. Inside the guard: reading the assignee's
             # config can raise, and that must release the claim like any other spawn failure.
             claimed.skills = list(dict.fromkeys([*(claimed.skills or []), _assignee_review_skill(assignee)]))
-        pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
+        pid = (spawn_fn if spawn_fn is not None else _default_spawn)(claimed, str(workspace), board=board)
         if pid:
             _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
@@ -2339,11 +2315,12 @@ def _dispatch_lane_task(
         _count_spawn(claimed.assignee)
         return True
     except Exception as exc:
-        from tools.process_registry import RestartSafeScopeUnavailable
+        from hermes_cli.kanban_worker_preflight import ProfileConfigUnavailable
+        from gateway.systemd_scope import RestartSafeScopeUnavailable
 
-        # The host refused the spawn (no restart-safe scope): nothing about the
-        # card ran, so it must not spend the card's retry budget (#114720).
-        infrastructure = isinstance(exc, RestartSafeScopeUnavailable)
+        # The host refused the spawn (no restart-safe scope) or the config backend could not serve
+        # the profile: nothing about the card ran, so it must not spend its retry budget (#114720).
+        infrastructure = isinstance(exc, (RestartSafeScopeUnavailable, ProfileConfigUnavailable))
         if infrastructure:
             _kb._log.warning("kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s", claimed.id, exc)
         else:
@@ -2442,12 +2419,22 @@ def _tick_spawn_budget(
     # Writer-pressure guard: workers share one in-process state.db writer. While a write has recently
     # waited 10 s or more, another worker only adds a waiter, and a waiter past its patience exits
     # unsaved (WriterMutexTimeout). Hold spawns until the convoy has been quiet for the hold window.
-    from hermes_state_write import writer_pressure_remaining_s
+    from persistence.sqlite._state.write import writer_pressure_remaining_s
     if (hold_s := writer_pressure_remaining_s()) > 0:
         result.writer_pressure = True
         _kb._log.warning(
             "kanban dispatch: state.db writer is convoyed; spawning no new workers for %.0fs "
             "(deferred, not dropped)", hold_s,
+        )
+        return False, None
+
+    # Host-load guard: a count cap can't see how heavy each worker is. Hold new spawns while the
+    # 5-minute load average exceeds kanban.max_load_per_cpu x logical CPUs; running work goes on.
+    if (load_hold := _host_load_hold()) is not None:
+        result.load_hold = load_hold
+        _kb._log.warning(
+            "kanban dispatch: 5-min load %.1f exceeds %.1f (%d CPUs); spawning no new workers "
+            "(deferred, not dropped)", load_hold[0], load_hold[2], load_hold[1],
         )
         return False, None
 
@@ -2557,7 +2544,7 @@ def _dispatch_once_locked(
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
-    call ``spawn_fn(task, workspace_path, board) -> Optional[int]``, recording
+    call ``spawn_fn(task, workspace_path, board=board) -> Optional[int]``, recording
     the PID so later ticks catch crashes before the TTL. Cap semantics:
     :func:`_tick_spawn_budget`."""
     result = DispatchResult()
@@ -2569,6 +2556,11 @@ def _dispatch_once_locked(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
     if not may_spawn:
+        if result.load_hold is not None and not dry_run:
+            try:
+                _record_load_holds(conn, result.load_hold, default_assignee)
+            except sqlite3.Error:
+                _kb._log.warning("kanban dispatch: recording load holds failed", exc_info=True)
         return result
 
     ready_rows = _lane_rows(conn, "ready")
@@ -2814,7 +2806,7 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         return None
     try:
         from hermes_cli.config import load_config
-        from hermes_cli.tools_config import _get_platform_tools
+        from tools.toolsets import _get_platform_tools
 
         with _worker_profile_scope(hermes_home):
             cfg = load_config()
@@ -2835,22 +2827,22 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
     """Reclaim pre-tag worker rows in state.db so they leave the session lists.
 
     Best-effort: the durable gate is ``state_meta`` in
-    ``retag_kanban_worker_sessions``; the in-process set avoids reopening
+    ``retag_worker_sessions``; the in-process set avoids reopening
     state.db on every spawn. A tick must never fail because a session DB was
     busy or missing.
     """
     if workspaces_root_path in _retagged_workspace_roots:
         return
     try:
-        from hermes_state_registry import acquire, release_or_close
+        from persistence_assembly import open_persistence, profile_scope
 
-        # Inside the gateway the dispatcher shares the process's registry handle; a bare
-        # SessionDB() here was one more writer connection on the same state.db (#100896).
-        db = acquire()
+        # Inside the gateway the dispatcher shares the process's store for the profile, not one more
+        # writer connection on the same state.db (#100896).
+        store = open_persistence(profile_scope())
         try:
-            db.retag_kanban_worker_sessions(workspaces_root_path)
+            store.sessions.retag_worker_sessions(workspaces_root_path)
         finally:
-            release_or_close(db)
+            store.close()
         _retagged_workspace_roots.add(workspaces_root_path)
     except Exception as exc:
         _kb._log.debug("kanban worker: legacy session retag skipped (%s)", exc)
@@ -2875,18 +2867,6 @@ def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> li
     return [python, "-P", "-m", "hermes_cli.kanban_worker_client"]
 
 
-def _open_worker_log(task: Task, board: Optional[str]):
-    """Append-mode per-task log (a re-run on unblock appends, never overwrites),
-    rotated first. Anchored at the board root (not the shared kanban root) so
-    `hermes kanban log` reads its own file and boards sharing task ids don't
-    collide."""
-    log_dir = _kb.worker_logs_dir(board=board)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / f"{task.id}.log"
-    from hermes_cli.kanban_worker_log import open_worker_log
-    return open_worker_log(log_path)
-
-
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     """Wrap a systemd-hosted dispatcher's worker in the shared restart-safe scope.
 
@@ -2898,7 +2878,7 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     (``Type=oneshot`` dispatch timers, #113612) ``outlives_parent=True`` gets the
     worker its own scope so the unit's cgroup teardown cannot kill it.
     """
-    from tools.process_registry import restart_safe_gateway_child_argv
+    from gateway.systemd_scope import restart_safe_gateway_child_argv
 
     if task.current_run_id is None:
         # Outside managed systemd this is harmless, but a managed dispatch must
@@ -2936,6 +2916,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     """
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
+    from hermes_cli.kanban_worker_preflight import refuse_unresolved_model
+    refuse_unresolved_model(task, workspace, board)  # raises before a worker exists when no model can
 
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 
@@ -2943,7 +2925,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
 
     from agent.secret_scope import is_multiplex_active
     from hermes_cli.kanban_worker_env import worker_client_env
-    from tools.environments.local import _is_routed_home, build_subprocess_env
+    from terminal_backends.local import _is_routed_home, build_subprocess_env
 
     try:
         profile_home = resolve_profile_env(profile_arg)
@@ -2953,7 +2935,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         profile_home = None
 
     # Scrub for a ROUTED home, not only under multiplex: the authority test is "does this worker act
-    # for another profile", exactly as served_profile_child_env decides it (tools/environments/local.py).
+    # for another profile", exactly as served_profile_child_env decides it (terminal_backends/local.py).
     # Gating on the gateway-wide flag left B's worker inheriting the dispatcher's own OPENAI_API_KEY and
     # systemd-injected tokens on every single-profile host.
     routed = bool(profile_home) and _is_routed_home(profile_home)
@@ -3038,13 +3020,13 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # The worker is `-m hermes_cli.kanban_worker_client` with no console-script bootstrap, and the scrub
     # above strips our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
-    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
-    env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
+    from cron.scheduler_worker_env import anchor_pythonpath, pin_hermes_tree_on_pythonpath
+    env = anchor_pythonpath(pin_hermes_tree_on_pythonpath(env, Path(project_root_str())))
     # A worker spawned by a managed systemd gateway must leave the gateway's
     # cgroup before startup; otherwise restarting the service kills the worker
     # that is performing the handoff.
     cmd = _restart_safe_worker_argv(task, cmd)
-    from tools.process_registry import systemd_user_bus_env
+    from gateway.systemd_scope import systemd_user_bus_env
     env = systemd_user_bus_env(env)
     from hermes_cli.immutable_releases import LOADED_RELEASE_ROOT, worker_launch_spec
     if LOADED_RELEASE_ROOT is not None:
@@ -3093,7 +3075,7 @@ def run_daemon(
 
     Calls :func:`dispatch_once` every ``interval`` seconds; exits cleanly on
     SIGINT / SIGTERM so it is systemd-friendly. ``stop_event`` and ``on_tick``
-    are test hooks. Each tick resolves ``kanban.max_in_progress`` exactly like
+    are test hooks. Each tick resolves every ``kanban.*`` cap exactly like
     the gateway dispatcher and ``hermes kanban dispatch`` — the standalone
     daemon must not be the one uncapped entry point.
     """
@@ -3118,14 +3100,9 @@ def run_daemon(
         try:
             # Re-resolved every tick (config load is mtime-cached) so operator
             # edits apply without a restart.
-            max_in_progress = resolve_max_in_progress(configured_max_in_progress())
+            caps = resolve_dispatch_caps(max_spawn)
             with contextlib.closing(_kbc.connect()) as conn:
-                res = dispatch_once(
-                    conn,
-                    max_spawn=max_spawn,
-                    max_in_progress=max_in_progress,
-                    failure_limit=failure_limit,
-                )
+                res = dispatch_once(conn, failure_limit=failure_limit, **caps)
             if on_tick is not None:
                 with contextlib.suppress(Exception):
                     on_tick(res)
@@ -3143,3 +3120,7 @@ from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
 from hermes_cli.kanban_worker_log import _worker_final_output
+# Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
+# ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
+# keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests.
+from hermes_cli.kanban_db_respawn_guard import check_respawn_guard

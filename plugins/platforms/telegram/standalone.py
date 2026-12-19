@@ -122,35 +122,6 @@ def _telegram_fallback_ips(extra):
     return parse_fallback_ip_env(configured) or list(SEED_FALLBACK_IPS)
 
 
-def _standalone_telegram_rate_limiter(token: str | None = None):
-    """Per-chat budget for the standalone lane, tied to the profile's durable flood store: a chat
-    under a known server penalty is refused locally and a new ``retry_after`` is persisted, so this
-    lane (cron fallback, out-of-gateway sends) cannot extend a ban the gateway is waiting out."""
-    from hermes_constants import get_hermes_home
-    from plugins.platforms.telegram import flood_state
-    from plugins.platforms.telegram.chat_budget import ChatBudgetRateLimiter, ChatOutboundBudget
-    profile_dir = get_hermes_home()
-
-    def penalty_remaining(key: str) -> float | None:
-        key = flood_state.storage_key(key, token)
-        try:
-            remaining = max(flood_state.remaining_seconds(profile_dir, key),
-                            flood_state.fallback_remaining_seconds(profile_dir, key))
-        except Exception:
-            logger.warning("send_message: could not read Telegram flood deadline for chat %s", key, exc_info=True)
-            return 60.0  # an unreadable deadline is not evidence the penalty expired
-        return remaining if remaining > 0 else None
-
-    def on_retry_after(key: str, wait: float) -> None:
-        flood_state.record_deadline(profile_dir, flood_state.storage_key(key, token), wait)
-
-    from plugins.platforms.telegram.daily_quota import DailyQuota
-    # One-shot lane: persist every call so the gateway's daily ledger sees this lane's volume.
-    daily = DailyQuota(soft_ceiling=None, call_soft_ceiling=None, profile_dir=profile_dir, flush_interval=0.0)
-    return ChatBudgetRateLimiter(ChatOutboundBudget(), penalty_remaining=penalty_remaining,
-                                 on_retry_after=on_retry_after, daily=daily)
-
-
 def _telegram_bot(token, extra=None):
     """Bot built by the gateway adapter's request builder (``telegram_network.build_ptb_requests``:
     pool size, keepalive limits, timeouts, TLS verify): ``extra.base_url``/``base_file_url``
@@ -158,8 +129,6 @@ def _telegram_bot(token, extra=None):
     server actually reached, else the fallback-IP transport on api.telegram.org. Falls back to PTB
     defaults (same URLs) on failure."""
     from telegram import Bot
-    from plugins.platforms.telegram.chat_budget import MeteredBot
-    limiter = _standalone_telegram_rate_limiter(token)
     from gateway.platforms.base import describe_proxy_error, resolve_proxy_url, safe_proxy_url_for_log
     proxy = None
     extra = extra or {}
@@ -176,12 +145,12 @@ def _telegram_bot(token, extra=None):
             logger.info("send_message: standalone Telegram send routed through proxy %s", safe_proxy_url_for_log(proxy))
         request, updates_request = build_ptb_requests(HTTPXRequest, fallback_ips=fallback_ips, proxy_url=proxy,
                                                       verify=telegram_verify(extra, None))
-        return MeteredBot(Bot(token=token, request=request, get_updates_request=updates_request, **urls), limiter)
+        return Bot(token=token, request=request, get_updates_request=updates_request, **urls)
     except Exception as request_err:
         logger.warning("send_message: failed to build the Telegram request (%s), using PTB defaults",
                        describe_proxy_error(request_err, proxy) or _sanitize_error_text(request_err),
                        exc_info=describe_proxy_error(request_err, proxy) is None)
-    return MeteredBot(Bot(token=token, **urls), limiter)
+    return Bot(token=token, **urls)
 
 
 def _telegram_thread_kwargs(thread_id):

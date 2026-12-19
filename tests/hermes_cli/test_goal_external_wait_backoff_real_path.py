@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from hermes_cli.cli_loops_mixin import CLILoopsMixin, _is_self_injected_turn
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture()
@@ -30,7 +31,7 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
 
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     token = set_hermes_home_override(str(home))
     goals._DB_CACHE.clear()
@@ -58,11 +59,11 @@ def _stub_judge(monkeypatch, payload: dict, calls: list[dict] | None = None):
 
 
 def _new_goal():
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid = f"real-s2-{uuid.uuid4().hex}"
     db = goals._get_session_db()
-    db.ensure_session(sid, source="test")
+    ensure_session(db, sid, source="test")
     manager = goals.GoalManager(sid, default_max_turns=20)
     manager.set("wait for external consolidation", max_turns=20)
     return sid, db, manager
@@ -91,7 +92,7 @@ def _record_terminal_turn(
     """Persist the same assistant tool-call + tool-result rows the runtime writes."""
     call_id = f"real-call-{index}"
     timestamp = time.time()
-    db.append_message(
+    append_message(db,
         sid,
         "assistant",
         "",
@@ -105,7 +106,7 @@ def _record_terminal_turn(
             }
         ],
     )
-    db.append_message(
+    append_message(db,
         sid,
         "tool",
         json.dumps({"output": output, "exit_code": 0}),
@@ -121,7 +122,7 @@ def _record_tool_result(
     """Persist one real assistant tool-call/result pair for a non-terminal tool."""
     call_id = f"real-{tool_name}-{index}-{uuid.uuid4().hex}"
     timestamp = time.time()
-    db.append_message(
+    append_message(db,
         sid,
         "assistant",
         "",
@@ -132,7 +133,7 @@ def _record_tool_result(
             "function": {"name": tool_name, "arguments": json.dumps(arguments)},
         }],
     )
-    db.append_message(
+    append_message(db,
         sid,
         "tool",
         output,
@@ -149,7 +150,7 @@ def _discard_continuation(cli) -> None:
 
 @pytest.mark.parametrize("surface", ["cli", "tui"])
 def test_real_surface_preserves_wait_armed_during_turn(hermes_home, monkeypatch, surface):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, _db, manager = _new_goal()
     turn_started_at = time.time() - 10
@@ -170,7 +171,7 @@ def test_real_surface_preserves_wait_armed_during_turn(hermes_home, monkeypatch,
         from tui_gateway import server
 
         monkeypatch.setattr(server, "_emit", lambda *_args, **_kwargs: None)
-        monkeypatch.setattr(server, "_active_goal_manager", lambda _session: manager)
+        monkeypatch.setattr(server, "_active_goal_manager", lambda _session, *, judging=False: manager)
         monkeypatch.setattr(server, "_plan_goal_compression_recovery", lambda *_a, **_kw: (None, None))
         followup = server._goal_followup_after_turn(
             sid, {"session_key": sid, "agent": SimpleNamespace(session_id=sid)},
@@ -188,7 +189,7 @@ def test_real_repeated_judge_waits_use_idle_lift_backoff_and_one_notice(
     hermes_home, monkeypatch,
 ):
     """P1 red path: repeated timed WAITs must back off instead of re-polling every minute."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     _sid, _db, manager = _new_goal()
     cli = _cli(manager, user_initiated=False)
@@ -294,7 +295,7 @@ def test_real_judge_wait_with_active_delegations_uses_delegation_floor_and_key(
     hermes_home, monkeypatch,
 ):
     """B4: an active delegation floors a timed WAIT at max(600, current rung)."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     _sid, _db, manager = _new_goal()
     _stub_judge(
@@ -312,7 +313,7 @@ def test_real_judge_wait_with_active_delegations_uses_delegation_floor_and_key(
 
 def test_real_actionable_evidence_and_user_turn_reset_shared_wait_streak(hermes_home, monkeypatch):
     """P1: one actionable SessionDB result or a real user turn resets the shared streak."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, db, manager = _new_goal()
     _stub_judge(monkeypatch, {"verdict": "continue", "reason": "waiting for external work"})
@@ -330,12 +331,12 @@ def test_real_actionable_evidence_and_user_turn_reset_shared_wait_streak(hermes_
 
     call_id = "real-actionable-call"
     stamp = time.time()
-    db.append_message(
+    append_message(db,
         sid, "assistant", "", timestamp=stamp,
         tool_calls=[{"id": call_id, "type": "function", "function": {
             "name": "apply_patch", "arguments": json.dumps({"patch": "*** Begin patch"})}}],
     )
-    db.append_message(
+    append_message(db,
         sid, "tool", "patch applied", tool_name="apply_patch", tool_call_id=call_id,
         timestamp=stamp + 0.001,
     )
@@ -359,7 +360,7 @@ def test_real_session_evidence_drives_three_status_continuations_to_backoff(
     hermes_home, monkeypatch,
 ):
     """P1: JSON tool arguments from SessionDB must classify real status polls as read-only."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, db, manager = _new_goal()
     cli = _cli(manager, user_initiated=False)
@@ -385,7 +386,7 @@ def test_real_write_survives_eight_read_only_results_per_automatic_turn(
     hermes_home, monkeypatch,
 ):
     """P1: per-turn classification sees a write even when the judge ledger is capped at eight."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, db, manager = _new_goal()
     _stub_judge(monkeypatch, {"verdict": "continue", "reason": "keep working"})
@@ -411,7 +412,7 @@ def test_real_pause_resume_resets_no_progress_backoff_before_status_turn(
     hermes_home, monkeypatch,
 ):
     """P2: resuming a parked goal starts a fresh automatic no-progress streak."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, db, manager = _new_goal()
     _stub_judge(monkeypatch, {"verdict": "continue", "reason": "still waiting"})
@@ -452,7 +453,7 @@ def test_real_pause_resume_resets_no_progress_backoff_before_status_turn(
 
 def test_real_collector_preserves_json_argument_representation(hermes_home):
     """The persisted evidence shape is JSON text; classification must parse it before matching."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, db, _manager = _new_goal()
     _record_terminal_turn(db, sid, "gh run view 1", "queued", 1)
@@ -486,7 +487,7 @@ def test_real_collector_preserves_json_argument_representation(hermes_home):
 )
 def test_real_evidence_classifier_rejects_shell_operators(hermes_home, monkeypatch, command):
     """P2: chained/exec shell syntax is actionable, never a read-only status poll."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, db, manager = _new_goal()
     cli = _cli(manager, user_initiated=False)
@@ -504,7 +505,7 @@ def test_real_evidence_classifier_rejects_shell_operators(hermes_home, monkeypat
 
 def test_real_truncated_terminal_arguments_fail_closed_as_actionable(hermes_home, monkeypatch):
     """B2: malformed collector JSON never grants a read-only prefix exemption."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, db, manager = _new_goal()
     cli = _cli(manager, user_initiated=False)
@@ -525,7 +526,7 @@ def test_real_truncated_terminal_arguments_fail_closed_as_actionable(hermes_home
 
 def test_real_passing_quality_gate_rows_do_not_reset_no_progress(hermes_home, monkeypatch):
     """A passing gate is judge context, not progress evidence for the current turn."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, _db, manager = _new_goal()
     manager.add_gate("true")
@@ -543,7 +544,7 @@ def test_real_passing_quality_gate_rows_do_not_reset_no_progress(hermes_home, mo
 def test_real_continuation_builders_are_synthetic_to_cli_and_gateway(hermes_home):
     """P2: every standing-goal continuation builder carries automatic-turn provenance."""
     from gateway.run import GatewayRunner
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     prompts = []
     _, _, plain = _new_goal()
@@ -601,7 +602,7 @@ async def test_real_gateway_post_turn_hooks_mark_continuation_gate_failure_and_i
     from gateway.config import Platform
     from gateway.run import GatewayRunner
     from gateway.session import SessionSource
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     _stub_judge(monkeypatch, {"verdict": "continue", "reason": "still working"})
     seen: list[bool] = []
@@ -640,7 +641,7 @@ async def test_real_gateway_post_turn_hooks_mark_continuation_gate_failure_and_i
 
 def test_real_cli_tui_input_provenance_reaches_goal_evaluator_as_automatic(hermes_home, monkeypatch):
     """P2: the CLI/TUI input entry point, not a pre-set flag, classifies injected text."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from hermes_cli.cli_loops_mixin import CLILoopsMixin
     from hermes_cli.cli_tui_runtime_mixin import CLITuiRuntimeMixin
 
@@ -660,6 +661,9 @@ def test_real_cli_tui_input_provenance_reaches_goal_evaluator_as_automatic(herme
     tui.handle_bang_shell = lambda _value: False
     tui._print_user_message_preview = lambda _value: None
     tui._turn_summary_begin = lambda: None
+    # CLIChatTurnMixin's program status and resume reporters, not composed here.
+    tui._sync_program_status = lambda: None
+    tui._sync_program_resume = lambda **_kwargs: None
     tui._tui_after_turn = lambda: tui._maybe_continue_goal_after_turn()
     def chat(*_args, **_kwargs):
         tui.conversation_history = [{"role": "assistant", "content": "automatic result"}]
@@ -683,7 +687,7 @@ def test_real_cli_tui_input_provenance_reaches_goal_evaluator_as_automatic(herme
 
 def test_real_tui_followup_dispatch_reaches_goal_followup_as_automatic(hermes_home, monkeypatch):
     """P2: follow-up dispatch passes user_turn=False into the prompt-turn evaluator."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from tui_gateway import prompt_turn, server
 
     sid, _db, manager = _new_goal()
@@ -691,7 +695,7 @@ def test_real_tui_followup_dispatch_reaches_goal_followup_as_automatic(hermes_ho
     seen = {}
     _stub_judge(monkeypatch, {"verdict": "continue", "reason": "still working"})
     monkeypatch.setattr(server, "_emit", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(server, "_active_goal_manager", lambda _session: manager)
+    monkeypatch.setattr(server, "_active_goal_manager", lambda _session, *, judging=False: manager)
     monkeypatch.setattr(server, "_plan_goal_compression_recovery", lambda *_args, **_kwargs: (None, None))
 
     def fake_submit(_rid, _sid, _session, _text, **kwargs):
@@ -718,8 +722,8 @@ def test_real_delegation_no_progress_uses_sessiondb_evidence_and_lifts_early(
     hermes_home, monkeypatch,
 ):
     """P2: real status evidence plus a live delegation parks for max(600s, rung), then lifts on return."""
-    from hermes_cli import goals
-    from tools import async_delegation as delegation
+    from hermes_cli.goals import manager as goals
+    import agent.subagents.background as delegation
 
     sid, db, manager = _new_goal()
     _record_terminal_turn(db, sid, "gh pr checks 302", "pending", 1)
@@ -759,7 +763,7 @@ def test_real_exited_target_lifts_barrier_for_a_continuation(
     hermes_home, monkeypatch,
 ):
     """An exited target clears the live barrier and returns to normal judging."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, db, manager = _new_goal()
     calls: list[dict] = []
@@ -782,7 +786,7 @@ def test_real_exited_target_lifts_barrier_for_a_continuation(
 def test_classic_cli_settle_keeps_turn_start_for_goal_hook(hermes_home, monkeypatch):
     """Settle clears the status-bar timer before the goal hook runs; the turn start must survive it."""
     from cli import HermesCLI, _ChatTurn
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid, _db, manager = _new_goal()
     cli = HermesCLI.__new__(HermesCLI)

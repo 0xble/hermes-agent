@@ -27,6 +27,10 @@ def _fill(store, controls, statuses, *, with_identifier):
 
     def fake_secret(task_id, expression):
         fills = json.loads(expression.split("const fills = ", 1)[1].split(";", 1)[0])
+        if "reverted" in expression:
+            missing = [f["index"] for f in fills if statuses.get(f["token"]) == "missing"]
+            return {"success": True, "result": json.dumps({
+                "landed": len(fills) - len(missing), "reverted": 0, "missing": missing})}
         sent.append([f["token"] for f in fills])
         results = [{"token": f["token"], "status": statuses.get(f["token"], "filled")} for f in fills]
         return {"success": True, "result": json.dumps({

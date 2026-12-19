@@ -148,8 +148,7 @@ class RouteBind(NamedTuple):
     """``bound`` is ``bind_route_entry``'s result; ``refusal`` says why it is None."""
 
     bound: Optional[tuple[str, str]]
-    # "pinned": the session's model pin refused a different model. "fenced": the quota fence refused
-    # the route. "no_client": the provider has no usable client. Only "no_client" is a broken route.
+    # A pinned model can refuse an otherwise usable route. Only "no_client" marks a broken route.
     refusal: Optional[str] = None
 
 
@@ -167,11 +166,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
 
 def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
                          commit_pool_choice: bool = True, explicit_switch: bool = False) -> RouteBind:
-    """``bind_route_entry`` plus the reason a route was not bound, so a policy refusal (model pin,
-    quota fence) is not reported or cached as an unconfigured provider."""
-    from agent.quota_routing import recovery_allowed
-    if not explicit_switch and not recovery_allowed(agent, provider, model):
-        return RouteBind(None, "fenced")
+    """Report a model-pin refusal separately from an unconfigured provider."""
     pinned = getattr(agent, "_pinned_fallback_model", None)
     if not explicit_switch and isinstance(pinned, str) and pinned:
         from hermes_cli.fallback_config import same_fallback_model
@@ -200,10 +195,6 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
         elif not api_mode_explicit and api_mode == "chat_completions":
             api_mode = _fallback_api_mode_resolved(agent, provider, model, base_url)
 
-    if not explicit_switch and not recovery_allowed(agent, provider, model):
-        if client is not getattr(agent, "client", None):
-            _close_failed_route_client(agent, client)
-        return RouteBind(None, "fenced")
     if (
         not explicit_switch
         and isinstance(pinned, str)
@@ -222,6 +213,14 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
     # the caller never keeps a half-bound route pointing at a closed candidate client.
     from agent.fallback_route_recovery import _capture_route_state
     pre_bind = _capture_route_state(agent)
+    # The explicit-key markers are set before the install and are not in the route snapshot.
+    for name in ("_explicit_route_api_key", "_explicit_route_entry"):
+        if hasattr(agent, name):
+            pre_bind[name] = getattr(agent, name)
+    # Remember an explicitly configured key so the pre-request Anthropic refresh does not replace it.
+    from hermes_cli.fallback_config import resolve_entry_api_key
+    agent._explicit_route_api_key = resolve_entry_api_key(entry) or None
+    agent._explicit_route_entry = entry  # its key_env is re-read on refresh, so a rotated key follows
     # Clear the per-config context_length override so the new model's own context window is
     # resolved instead of the previous model's stale value (#22387).
     agent._config_context_length = None
@@ -232,7 +231,6 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
     if hasattr(agent, "_transport_cache"):
         agent._transport_cache.clear()
     reset_route_verdicts(agent)
-    agent._fallback_activated = True
 
     choice = agent._route_pool_choice = route.pool_choice
     compressor = getattr(agent, "context_compressor", None)
@@ -245,6 +243,9 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
         else:
             from agent.client_lifecycle import _swap_fallback_clients
             _swap_fallback_clients(agent, client, provider, model, base_url, api_mode)
+        # Only once the fallback client is installed: ``try_recover_primary_transport`` skips an
+        # "active" fallback, so a failed install must leave the primary's deferred rebuild owed.
+        agent._fallback_activated = True
 
         from agent.agent_runtime_helpers import sync_credential_pool_entry_id
         sync_credential_pool_entry_id(agent)
@@ -331,9 +332,13 @@ def reinstall_primary_runtime(
     if live_pick != getattr(agent, "reasoning_config", None):
         live_pick = None
     reinstall_runtime_snapshot(agent, rt)
-    _rebind_primary_credential_pool(
-        agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched
-    )
+    if rt.get("explicit_route_entry"):
+        # A fallback pool cannot select a replacement for a caller-owned primary key.
+        agent._credential_pool = agent._credential_pool_entry_id = None
+    else:
+        _rebind_primary_credential_pool(
+            agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched
+        )
     # Older snapshots have no reasoning_config; an explicit None is a saved default.
     if "reasoning_config" in rt:
         saved_reasoning = rt["reasoning_config"]

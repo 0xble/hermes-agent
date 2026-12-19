@@ -7,6 +7,7 @@ rescue-served response, or the one-shot rescue becomes sticky for a whole TTL. L
 """
 
 import logging
+from typing import Any
 
 logger = logging.getLogger("tools.web_tools")
 
@@ -62,14 +63,18 @@ def _managed_search_fallback(provider, original_error: str, query: str, limit: i
     from tools.web_result_cache import search_budget
     budget_warning = search_budget.record(session_id, "firecrawl")
     try:
-        from agent.web_search_registry import get_provider
-        resp = get_provider("firecrawl").search(query, limit)
+        from agent.web_search_registry import get_provider  # ty: ignore[missing-module-member]  # dynamically exported by ProviderRegistry.export(globals())
+        resp: dict[str, Any] = get_provider("firecrawl").search(query, limit)
     except Exception as exc:
         resp = {"success": False, "error": str(exc)}
     if not resp.get("success"):
         logger.warning("managed Firecrawl fallback failed too: %s", str(resp.get("error", ""))[:200])
         return None, budget_warning
-    resp.setdefault("data", {}).update(
+    data = resp.get("data")
+    if not isinstance(data, dict):
+        data = {}
+        resp["data"] = data
+    data.update(
         fallback_from="managed_primary",
         backend_error=f"Primary managed search failed this call ({(original_error or 'unknown error')[:300]}); "
                       "result served by the managed fallback. The next call will use the primary again.",

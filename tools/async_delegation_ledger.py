@@ -7,10 +7,13 @@ import logging
 import os
 import sqlite3
 import threading
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
+from pathlib import Path
+
+from tools import delegation_resume
 
 
-logger = logging.getLogger('tools.async_delegation')
+logger = logging.getLogger('agent.subagents.background')
 
 # Database path -> (device, inode, schema_version, ledger DDL) last reconciled by this process.
 # The stored DDL is the fork's extra content signal for an in-place restore that reuses both the
@@ -46,12 +49,12 @@ def _schema_state(
 
 
 def _db_path():
-    from tools.async_delegation import get_hermes_home
+    from agent.subagents.background import get_hermes_home
     return get_hermes_home() / "state.db"
 
 
 def _connect() -> sqlite3.Connection:
-    from tools.async_delegation import _db_path, _initialize_schema
+    from agent.subagents.background import _db_path, _initialize_schema
     from agent.runtime_session_store import WorkerPersistenceError, is_worker_process
     if is_worker_process():
         raise WorkerPersistenceError('worker_delegation_ledger_unavailable')
@@ -69,7 +72,8 @@ def _connect() -> sqlite3.Connection:
 
 def _initialize_schema(conn: sqlite3.Connection, *, identity: tuple[int, int] | None = None) -> None:
     from hermes_state_repair import apply_durability_barriers
-    from hermes_state_schema import reconcile_state_schema
+    from persistence.sqlite._schema import reconcile_state_schema
+    from agent.subagents.background import _db_path  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     # Preserve the journal mode SessionDB configured on state.db: forcing WAL from
     # every short-lived connection collides with live transcript/FTS writers.
     apply_durability_barriers(conn)
@@ -92,7 +96,7 @@ def _initialize_schema(conn: sqlite3.Connection, *, identity: tuple[int, int] | 
         with _SCHEMA_READY_LOCK:
             if _SCHEMA_READY.get(path) == state:
                 return
-    reconcile_state_schema(conn)
+    reconcile_state_schema(conn, Path(_db_path()).parent)
     path, state = _schema_state(conn)
     if path is not None and state is not None and (identity is None or state[:2] == identity):
         with _SCHEMA_READY_LOCK:
@@ -100,7 +104,7 @@ def _initialize_schema(conn: sqlite3.Connection, *, identity: tuple[int, int] | 
 
 
 def _transaction(*, immediate: bool = False):
-    from tools.async_delegation import _connect
+    from agent.subagents.background import _connect
     from hermes_cli.sqlite_util import transaction
 
     return transaction(_connect(), immediate=immediate)
@@ -112,7 +116,7 @@ def _capture_routing_origin() -> dict[str, Any]:
     Empty ``thread_id`` is retained when a route is captured so a top-level
     completion can clear a stale restored topic. Other empty values are omitted.
     """
-    from tools.async_delegation import _ROUTING_KEYS
+    from agent.subagents.background import _ROUTING_KEYS
     try:
         from gateway.session_context import get_session_env
         values = {k: get_session_env(f"HERMES_SESSION_{k.upper()}", "") for k in _ROUTING_KEYS}
@@ -132,7 +136,7 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
     ``_records_lock`` while this commits, so cancellation cannot transition the
     in-memory record until the row exists.
     """
-    from tools.async_delegation import (
+    from agent.subagents.background import (
         _DB_LOCK, _ROUTING_KEYS, _prune_durable_records, _transaction, json, os, time, worker_ledger,
     )
     if remote := worker_ledger():
@@ -192,7 +196,7 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
 
 def _persist_transition(delegation_id: str, expected: str, new: str) -> int:
     """Conditionally persist one lifecycle transition and return rowcount."""
-    from tools.async_delegation import _DB_LOCK, _LIFECYCLE_STATES, _transaction, time
+    from agent.subagents.background import _DB_LOCK, _LIFECYCLE_STATES, _transaction, time
     if expected not in _LIFECYCLE_STATES or new not in _LIFECYCLE_STATES:
         raise ValueError(f"invalid async delegation transition {expected!r} -> {new!r}")
     with _DB_LOCK, _transaction() as conn:
@@ -210,7 +214,7 @@ def _persist_transition_group(delegation_ids: list[str], expected: str, new: str
     conditional update commits or SQLite rolls the whole group back.  The
     caller must not change any in-memory state until this returns successfully.
     """
-    from tools.async_delegation import _DB_LOCK, _LIFECYCLE_STATES, _transaction, time
+    from agent.subagents.background import _DB_LOCK, _LIFECYCLE_STATES, _transaction, time
     if expected not in _LIFECYCLE_STATES or new not in _LIFECYCLE_STATES:
         raise ValueError(f"invalid async delegation transition {expected!r} -> {new!r}")
     if not delegation_ids:
@@ -231,7 +235,7 @@ def _persist_transition_group(delegation_ids: list[str], expected: str, new: str
 
 def _durable_state(delegation_id: str) -> Optional[dict[str, Any]]:
     """Read the authoritative lifecycle row for an explicit reconcile path."""
-    from tools.async_delegation import _DB_LOCK, _transaction, json
+    from agent.subagents.background import _DB_LOCK, _transaction, json
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
             "SELECT state, event_json, result_json FROM async_delegations WHERE delegation_id=?",
@@ -249,7 +253,7 @@ def _durable_state(delegation_id: str) -> Optional[dict[str, Any]]:
 
 def _log_pruned_ids(kind: str, ids: list[str]) -> None:
     """Make retention decisions auditable without dumping a whole high-churn ledger."""
-    from tools.async_delegation import (
+    from agent.subagents.background import (
         _PRUNE_ID_LOG_LIMIT,
     )
     if ids:
@@ -265,7 +269,7 @@ def _prune_durable_records() -> None:
     Restart-cut/retry rows are exempt from the ordinary history cap and have a
     separate hard ceiling; pending completions are bounded last.
     """
-    from tools.async_delegation import (
+    from agent.subagents.background import (
         _DB_LOCK, _DURABLE_RETENTION_SECONDS, _MAX_DURABLE_PENDING, _MAX_RETAINED_COMPLETED,
         _MAX_RETAINED_RESUMABLE, _RESUMABLE_RETENTION_SQL, _RETENTION_OWED_SQL, _log_pruned_ids,
         _transaction, require_ledger_owner, time,
@@ -273,7 +277,7 @@ def _prune_durable_records() -> None:
     require_ledger_owner()
     # The row a waiting child reports on is neither deleted nor counted against a cap: a silent unit is
     # 'delivered', the first kind the caps delete, and its one give-up failure is routed through that row.
-    from tools.delegate_tool_auto_resume import KEEP_WAITING_UNITS_SQL as keep
+    from persistence.sqlite.authority.subagents import KEEP_WAITING_UNITS_SQL as keep
     cutoff = time.time() - _DURABLE_RETENTION_SECONDS
     from tools.delegation_resume import classify_armed
     classify_armed()
@@ -358,65 +362,71 @@ def _prune_durable_records() -> None:
 def _persist_completion(
     event: dict[str, Any], result: dict[str, Any], delivery_state: str = "pending",
     *, expected_state: Optional[str] = None,
-) -> bool:
-    """Conditionally persist a terminal payload without replacing the row.
+) -> bool | Literal["dropped"]:
+    """Record evidence and report a prior delivery revocation without reopening it.
 
     Checkpoint reconciliation mutates the caller's ``event``/``result`` in place (the producer
     syncs the reconciled payload into its live event); only the stored copies are force-redacted."""
-    from tools.async_delegation import (
+    from agent.subagents.background import (
         _DB_LOCK, _transaction, json, reconcile_checkpoint, redact_child_result, redact_completion_event,
         time, worker_ledger,
     )
     if remote := worker_ledger():
-        return remote.complete(redact_completion_event(event), redact_child_result(result))
+        # The worker protocol encodes silent outcomes as delivered. It has no superseded variant.
+        delivery = "delivered" if delivery_state == "superseded" else delivery_state
+        value = remote.complete(redact_completion_event(event), redact_child_result(result), delivery=delivery)
+        return "dropped" if value == "dropped" else value is not False
     now = time.time()
     expected_state = expected_state or event.get("expected_state") or "queued"
     with _DB_LOCK, _transaction() as conn:
         conn.execute("BEGIN IMMEDIATE")
         reconcile_checkpoint(conn, event, result, expected_state)
         stored_event, stored_result = redact_completion_event(event), redact_child_result(result)
-        changed = conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
-               event_json=?, result_json=?, delivery_state=?
-               WHERE delegation_id=? AND state=?""",
+        row = conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
+               event_json=?, result_json=?,
+               delivery_state=CASE WHEN delivery_state='dropped' THEN 'dropped' ELSE ? END
+               WHERE delegation_id=? AND state=? RETURNING delivery_state""",
             (event.get("status", "completed"), event.get("completed_at", now), now,
              json.dumps(stored_event), json.dumps(stored_result), delivery_state, event["delegation_id"],
-             expected_state)).rowcount
-    if changed != 1:
-        logger.error("Async delegation %s terminal transition %s -> %s changed %s rows",
-                     event.get("delegation_id"), expected_state, event.get("status"), changed)
+             expected_state)).fetchone()
+    if row is None:
+        logger.error("Async delegation %s terminal transition %s -> %s changed 0 rows",
+                     event.get("delegation_id"), expected_state, event.get("status"))
         return False
-    return True
+    return "dropped" if row[0] == "dropped" else True
 
 
 def _attach_retry_note(evt: dict[str, Any]) -> None:
     """Classify only an owned terminal event; replay keeps the durable plan visible."""
-    from tools.async_delegation import (
+    from agent.subagents.background import (
         _stamp_resume_availability,
     )
     if evt.get("type") != "async_delegation" or evt.get("task_failure_notice"):
         return
     provisional_note = evt.get("retry_note")
     try:
-        from tools.delegation_resume import is_user_cancel_reason, retry_note, retry_status, schedule_retry
         delegation_id = evt["delegation_id"]
-        plan = schedule_retry(delegation_id)
+        plan = delegation_resume.schedule_retry(delegation_id)
         if plan is None:
-            record = retry_status(delegation_id)
+            record = delegation_resume.retry_status(delegation_id)
             if record and record["retry_state"] in {"scheduled", "terminal"}:
                 plan = {"retry_state": record["retry_state"], "reason": record["retry_reason"],
                         "due_at": record["retry_due_at"], "attempt": record["retry_attempt"] + 1,
                         "delegation_id": delegation_id, "cut_reason": record["event"].get("cut_reason")}
-        if note := retry_note(plan):
+        if note := delegation_resume.retry_note(plan):
             evt["retry_note"] = note
+        if plan is not None:
+            evt["retry_scheduled"] = delegation_resume.retry_will_run(plan)
         elif plan is None:
             # A user stop invalidates any already-serialized promise.  For legacy
             # CLI/TUI/scalar cuts there is no gateway retry plan, so retain the
             # explicit one-shot resume instruction seeded by the producer.
-            record = retry_status(delegation_id)
+            record = delegation_resume.retry_status(delegation_id)
             stopped = bool(record and record["retry_state"] == "cancelled")
             if stopped or (record and record["event"].get("cut_reason") and
-                           is_user_cancel_reason(record["event"].get("cut_reason"))):
+                           delegation_resume.is_user_cancel_reason(record["event"].get("cut_reason"))):
                 evt.pop("retry_note", None)
+                evt.pop("retry_scheduled", None)
             elif provisional_note:
                 evt["retry_note"] = provisional_note
     except Exception:  # the retry classification deferred; keep the provisional delivery guidance
@@ -437,7 +447,7 @@ def _stamp_resume_availability(evt: dict[str, Any], conn=None) -> None:
 
 def _outbox_event_id(event: dict[str, Any], event_kind: str) -> str:
     """Stable delivery identity for an event that is not the unit's terminal row."""
-    from tools.async_delegation import hashlib, json
+    from agent.subagents.background import hashlib, json
     delegation_id = str(event.get("delegation_id") or "")
     if not delegation_id:
         raise ValueError("durable async delegation events require a delegation_id")
@@ -466,14 +476,16 @@ def _persist_outbox_event(
     the insert, so a competing terminal writer cannot acquire a second durable
     delivery identity.
     """
-    from tools.async_delegation import (
+    from agent.subagents.background import (
         _DB_LOCK, _outbox_event_id, _transaction, json, reconcile_checkpoint, time,
     )
     event_id = _outbox_event_id(event, event_kind)
     now = time.time()
-    with _DB_LOCK, _transaction() as conn:
+    with _DB_LOCK, _transaction(immediate=True) as conn:
+        if conn.execute("SELECT 1 FROM async_delegations WHERE delegation_id=? AND delivery_state='dropped'",
+                        (event["delegation_id"],)).fetchone():
+            raise RuntimeError("async delegation delivery revoked")
         if terminal_status is not None:
-            conn.execute("BEGIN IMMEDIATE")
             terminal_status = reconcile_checkpoint(conn, event, result, expected_state or "running", terminal_status)
         persisted = dict(event)
         persisted["_delivery_event_id"] = event_id
@@ -504,7 +516,7 @@ def _persist_outbox_event(
 
 
 def _terminal_payload_matches(raw: Optional[str], payload: Optional[dict[str, Any]]) -> bool:
-    from tools.async_delegation import json
+    from agent.subagents.background import json
     if raw is None or payload is None:
         return raw is None and payload is None
     try:
@@ -526,7 +538,7 @@ def _reconcile_terminal_write(
     another writer won.  ``active`` means no terminal owner exists yet and
     ``missing`` that no durable row exists at all.
     """
-    from tools.async_delegation import (
+    from agent.subagents.background import (
         _DB_LOCK, _TERMINAL_STATES, _outbox_event_id, _terminal_payload_matches, _transaction,
     )
     lifecycle_event = event if lifecycle_payload is None else lifecycle_payload
@@ -535,12 +547,14 @@ def _reconcile_terminal_write(
     persisted_event["_delivery_event_id"] = event_id
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
-            "SELECT state, event_json, result_json FROM async_delegations WHERE delegation_id=?",
+            "SELECT state, event_json, result_json, delivery_state FROM async_delegations WHERE delegation_id=?",
             (event["delegation_id"],),
         ).fetchone()
         if row is None:
             return "missing"
-        state, event_json, result_json = row
+        state, event_json, result_json, delivery = row
+        if delivery == "dropped":
+            return "dropped"
         if state in _TERMINAL_STATES:
             if _terminal_payload_matches(result_json, result):
                 if event_json is not None and _terminal_payload_matches(event_json, lifecycle_event):
@@ -565,7 +579,7 @@ def _outbox_event_id_from_claim(claim_id: str) -> Optional[str]:
 
 
 def _claim_outbox_delivery(event_id: str, consumer: str) -> Optional[str]:
-    from tools.async_delegation import _CLAIM_LEASE_S, _DB_LOCK, _transaction, os, time, uuid
+    from agent.subagents.background import _CLAIM_LEASE_S, _DB_LOCK, _transaction, os, time, uuid
     now = time.time()
     claim_id = f"outbox:{event_id}|{consumer}:{os.getpid()}:{uuid.uuid4().hex}"
     with _DB_LOCK, _transaction() as conn:
@@ -573,6 +587,9 @@ def _claim_outbox_delivery(event_id: str, consumer: str) -> Optional[str]:
             """UPDATE async_delegation_events SET delivery_claim=?, delivery_claimed_at=?,
                       delivery_attempts=delivery_attempts+1, updated_at=?
                WHERE event_id=? AND delivery_state='pending'
+                 AND NOT EXISTS (SELECT 1 FROM async_delegations d
+                                 WHERE d.delegation_id=async_delegation_events.delegation_id
+                                   AND d.delivery_state='dropped')
                  AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
             (claim_id, now, now, event_id, now - _CLAIM_LEASE_S),
         )
@@ -580,7 +597,7 @@ def _claim_outbox_delivery(event_id: str, consumer: str) -> Optional[str]:
 
 
 def _update_outbox_delivery(event_id: str, claim_id: str, action: str) -> bool:
-    from tools.async_delegation import _DB_LOCK, _MAX_DELIVERY_ATTEMPTS, _transaction, time
+    from agent.subagents.background import _DB_LOCK, _MAX_DELIVERY_ATTEMPTS, _transaction, time
     now = time.time()
     with _DB_LOCK, _transaction() as conn:
         if action == "complete":
@@ -633,13 +650,16 @@ def _outbox_delivery_rows(conn):
         """SELECT event_id, event_json, created_at, updated_at
            FROM async_delegation_events
            WHERE delivery_state='pending' AND event_json IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM async_delegations d
+                             WHERE d.delegation_id=async_delegation_events.delegation_id
+                               AND d.delivery_state='dropped')
            ORDER BY created_at, event_id"""
     ).fetchall()
 
 
 def _recovered_results(task: dict[str, Any], result_json: Optional[str], error: str) -> Optional[list[dict[str, Any]]]:
     """Per-task results for an abandoned unit: recorded children as they finished, the rest ``unknown``."""
-    from tools.async_delegation import json
+    from agent.subagents.background import json
     partial = json.loads(result_json or "{}") or {}
     if not (task.get("is_batch") and partial.get("partial") and partial.get("results")):
         return None

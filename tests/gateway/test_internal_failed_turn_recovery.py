@@ -9,6 +9,11 @@ from gateway.run import GatewayRunner
 from gateway.run_turn import _apply_failed_turn_response, _failed_turn_copy_is_user_facing
 
 
+def _failed_call():
+    return {"failed": True, "completed": False, "failure_retryable": True, "api_calls": 1,
+            "messages": [{"role": "assistant", "display_kind": "failed_turn", "content": ""}]}
+
+
 @pytest.mark.asyncio
 async def test_failed_internal_turn_is_requeued_once_instead_of_becoming_a_refusal():
     runner = object.__new__(GatewayRunner)
@@ -27,7 +32,7 @@ async def test_failed_internal_turn_is_requeued_once_instead_of_becoming_a_refus
     )
 
     result = await GatewayRunner._retry_failed_synthetic_event(
-        runner, event, source, {"failed": True, "completed": False, "failure_retryable": True}
+        runner, event, source, _failed_call()
     )
 
     assert result is True
@@ -39,7 +44,7 @@ async def test_failed_internal_turn_is_requeued_once_instead_of_becoming_a_refus
 
     # A second admission cannot create an unbounded provider retry loop.
     assert await GatewayRunner._retry_failed_synthetic_event(
-        runner, retry, source, {"failed": True, "completed": False, "failure_retryable": True}
+        runner, retry, source, _failed_call()
     ) is False
     assert runner._enqueue_fifo.call_count == 1
 
@@ -74,7 +79,7 @@ async def test_local_failed_internal_retry_keeps_retry_stamp_through_admission(m
         text="background result", message_type=MessageType.TEXT, source=source,
         internal=True, reply_expected=False, metadata={},
     )
-    failure = {"failed": True, "completed": False, "failure_retryable": True}
+    failure = _failed_call()
 
     assert await GatewayRunner._retry_failed_synthetic_event(runner, event, source, failure) is True
     retry = admitted[-1]
@@ -89,13 +94,14 @@ def test_unknown_provenance_internal_failed_turn_has_empty_durable_boundary(tmp_
     from gateway.platforms.event import MessageEvent
     from gateway.response_filters import display_kind_for_event
     from gateway.session import SessionSource
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     sid = "unknown-internal"
-    db.create_session(session_id=sid, source="telegram", model="m")
-    db.append_message(sid, "user", "background wake")
+    seed_session(db, sid, "telegram", model="m")
+    seed_messages(db, sid, {"role": "user", "content": "background wake"})
     messages = [{"role": "user", "content": "background wake"}]
     wake = MessageEvent(
         text="background wake", source=SessionSource(platform=Platform.TELEGRAM, chat_id="chat"),
@@ -104,8 +110,8 @@ def test_unknown_provenance_internal_failed_turn_has_empty_durable_boundary(tmp_
     assert display_kind_for_event(wake) == "internal_notification"
     agent = SimpleNamespace(
         _session_db=db, session_id=sid, _turn_provenance="unknown", _turn_display_kind="internal_notification",
-        _flush_messages_to_session_db=lambda rows: db.append_message(
-            sid, rows[-1]["role"], rows[-1]["content"]),
+        _flush_messages_to_session_db=lambda rows: seed_messages(
+            db, sid, {"role": rows[-1]["role"], "content": rows[-1]["content"]}),
     )
 
     _close_durable_failed_turn(agent, {
@@ -114,7 +120,7 @@ def test_unknown_provenance_internal_failed_turn_has_empty_durable_boundary(tmp_
     })
 
     assert messages[-1]["content"] == ""
-    assert db.get_messages(sid)[-1]["content"] == ""
+    assert db.messages.read_transcript(sid)[-1].content == ""
     db.close()
 
 
@@ -149,7 +155,7 @@ async def test_retry_has_fresh_outbox_transport_identity_and_epoch_stop_fence():
     event._outbox_turn_id = "old-turn"
 
     assert await GatewayRunner._retry_failed_synthetic_event(
-        runner, event, source, {"failed": True, "completed": False, "failure_retryable": True},
+        runner, event, source, _failed_call(),
         invalidation_epoch=2,
     ) is True
     retry = runner._enqueue_fifo.call_args.args[1]
@@ -161,7 +167,7 @@ async def test_retry_has_fresh_outbox_transport_identity_and_epoch_stop_fence():
     runner._enqueue_fifo.reset_mock()
     runner._session_invalidation_epoch = lambda key: 3
     assert await GatewayRunner._retry_failed_synthetic_event(
-        runner, event, source, {"failed": True, "completed": False, "failure_retryable": True},
+        runner, event, source, _failed_call(),
         invalidation_epoch=2,
     ) is False
     runner._enqueue_fifo.assert_not_called()
@@ -179,7 +185,7 @@ async def test_stop_latch_blocks_failed_synthetic_retry():
     event = MessageEvent(text="background result", source=source, internal=True, metadata={})
 
     assert await GatewayRunner._retry_failed_synthetic_event(
-        runner, event, source, {"failed": True, "completed": False, "failure_retryable": True},
+        runner, event, source, _failed_call(),
         invalidation_epoch=1,
     ) is False
     runner._enqueue_fifo.assert_not_called()
@@ -194,7 +200,7 @@ async def test_failed_human_turn_is_not_requeued():
     event = MessageEvent(text="do it", message_type=MessageType.TEXT, source=source)
 
     assert await GatewayRunner._retry_failed_synthetic_event(
-        runner, event, source, {"failed": True, "completed": False, "failure_retryable": True}
+        runner, event, source, _failed_call()
     ) is False
     runner._enqueue_fifo.assert_not_called()
     assert _failed_turn_copy_is_user_facing(event, None) is True

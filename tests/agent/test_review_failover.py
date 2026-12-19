@@ -9,9 +9,9 @@ from agent.error_classifier import FailoverReason
 from agent.review_engine import _load_review_credentials_cfg
 from run_agent import AIAgent
 from agent.shared_primary_cooldown import arm_cooldown, route_from_agent
-from tools.delegate_tool import _build_child_agent, _route_overrides, _routes_for
-from tools.delegate_tool_child_run import _lease_child_credential
-from tools.delegate_tool_routes import route_for_config
+from agent.subagents.spawn import _build_child_agent, _route_overrides, _routes_for
+from agent.subagents.child_run import _lease_child_credential
+from agent.subagents.routes import route_for_config
 
 URL = "http://127.0.0.1:9/v1"
 SPARE = dict(provider="custom:claude-proxy", model="claude-opus-5-5", reasoning_effort="medium")
@@ -109,8 +109,8 @@ def test_precooled_review_child_keeps_the_spare_credentials_through_its_startup_
             assert child.api_mode == "anthropic_messages"
             assert child._pre_fallback_reasoning_override == parent.reasoning_override
             # A continue rebuilds on the saved primary route and endpoint, so it must name the primary model too.
-            from tools.delegate_tool_registry import _resume_spec
-            from tools.delegate_tool_resumable import _spec
+            from agent.subagents.registry import _resume_spec
+            from agent.subagents.resumable import _spec
             child._delegate_resume["route"] = route
             assert _resume_spec({"agent": child, "model": child.model})["model"] == cfg["model"]
             assert _spec(child)["model"] == cfg["model"]
@@ -448,7 +448,7 @@ def test_policy_only_review_keeps_the_delegation_primary(tmp_path, monkeypatch, 
     delegation = {"provider": "custom:openai-proxy", "model": "gpt-6.3-astra"}
     _offline_home(tmp_path, monkeypatch, {"delegation": delegation, "auxiliary": {"review": review}})
     with closing(_parent()) as parent:
-        from tools import delegate_tool_config
+        from agent.subagents import config as delegate_tool_config
         routes, err = _routes_for([{"goal": "review"}], delegate_tool_config._load_config(),
                                   _load_review_credentials_cfg(), parent)
         assert err is None and not routes[0].error
@@ -460,7 +460,7 @@ def test_policy_only_review_keeps_the_delegation_primary(tmp_path, monkeypatch, 
 
 
 def test_review_policy_cannot_inject_routes_into_another_profile(tmp_path):
-    from tools.delegate_tool_routes import TaskRoute, with_route_policy
+    from agent.subagents.routes import TaskRoute, with_route_policy
 
     route = TaskRoute({}, {"fallback_providers": [{"model": "local"}]}, "high", profile_home=tmp_path, request={"profile": "local"})
     assert with_route_policy(route, {"fallback_providers": [SPARE], "reasoning_effort": "low"}) == route
@@ -470,7 +470,7 @@ def test_review_policy_cannot_inject_routes_into_another_profile(tmp_path):
 
 def test_review_cli_none_disables_inherited_reasoning(tmp_path, monkeypatch):
     from hermes_cli.config import set_config_value
-    from tools import delegate_tool_config
+    from agent.subagents import config as delegate_tool_config
 
     delegation = dict(provider="custom:openai-proxy", model="gpt-6.3-astra", reasoning_effort="high")
     _offline_home(tmp_path, monkeypatch, {"delegation": delegation})
@@ -593,7 +593,7 @@ def test_review_excludes_moa_alias_before_cooldown_adoption(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("explicit", [True, False])
 def test_slash_review_moa_primary_has_no_spare(tmp_path, monkeypatch, explicit):
-    from tools import delegate_tool_config
+    from agent.subagents import config as delegate_tool_config
 
     moa = dict(provider="moa", model="review")
     cfg = {"fallback_chain": [SPARE], **(moa if explicit else {})}

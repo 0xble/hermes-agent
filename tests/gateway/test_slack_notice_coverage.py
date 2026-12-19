@@ -15,6 +15,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply, SendResult, as_command_reply
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource, SessionStore, build_session_key
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture
@@ -26,14 +27,13 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     token = set_hermes_home_override(tmp_path)
     goals._DB_CACHE.clear()
-    from hermes_state_registry import acquire
-    goals._DB_CACHE[str(tmp_path)] = acquire(tmp_path / "state.db")
+    from persistence_assembly import open_persistence, profile_scope
+    goals._DB_CACHE[str(tmp_path)] = open_persistence(profile_scope(home=tmp_path))
     # Pin the starting progress mode: /verbose cycles from it, and tier defaults differ by platform.
     (tmp_path / "config.yaml").write_text('display:\n  tool_progress_command: true\n  tool_progress: "off"\n')
     yield tmp_path
-    from hermes_state_registry import release_or_close
     for db in goals._DB_CACHE.values():
-        release_or_close(db)
+        db.close()
     goals._DB_CACHE.clear()
     reset_hermes_home_override(token)
 
@@ -104,86 +104,6 @@ class _BoundaryAgent(StatusOutputMixin):
         self.status_callback = callback
         self.log_prefix = ""
         self._vprint = MagicMock()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("platform", [Platform.SLACK, Platform.TELEGRAM])
-@pytest.mark.parametrize("suppressed", [False, True])
-async def test_cached_attended_unavailable_is_one_context_diagnostic(home, monkeypatch, platform, suppressed):
-    from gateway.attended_model import AttendedResolution
-    from gateway.run_turn_runner import TurnRunner
-    from gateway.turn_context import TurnContext
-    from gateway.warning_notifications import DiagnosticText
-    from hermes_cli.auth import AuthError
-
-    runner, adapter = _runner(home), _adapter(platform)
-    source = _event("", platform).source
-    config = {"model": {"default": "default", "attended": {"model": "opus", "provider": "anthropic"}},
-              "display": {"suppress_warning_notifications": suppressed}}
-    decision = AttendedResolution("opus", "anthropic", "medium", "attended", True)
-    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: config)
-    monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda *_a: "default")
-    monkeypatch.setattr(gateway_run, "_get_channel_override", lambda *_a, **_kw: None)
-    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {
-        "provider": "nous", "api_mode": "chat_completions", "api_key": "test", "base_url": "https://test.invalid"})
-    provider_resolution = MagicMock(side_effect=AuthError("attended credentials unavailable"))
-    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs_for_provider", provider_resolution)
-    monkeypatch.setattr(runner, "_attended_resolution_for_session", lambda **_kw: decision)
-    monkeypatch.setattr(runner, "_rehydrate_session_model_override", lambda _key: None)
-    monkeypatch.setattr(runner, "_expire_attended_temporary_picks", lambda *_a: None)
-    monkeypatch.setattr(runner, "_session_model_override", lambda _key: None)
-    runner.adapters = {platform: adapter}
-    arrived = asyncio.Event()
-    original_send = adapter.send
-
-    async def observe(*args, **kwargs):
-        result = await original_send(*args, **kwargs)
-        arrived.set()
-        return result
-
-    adapter.send = observe
-    ctx = TurnContext(source=source, session_key="cached-session", user_config=config,
-        _run_still_current=lambda: True, _status_adapter_pinned=adapter, _status_chat_id="C1",
-        _status_thread_metadata={"thread_id": "123.0"}, _loop_for_step=asyncio.get_running_loop())
-    turn = TurnRunner(runner, ctx)
-    statuses = []
-
-    def callback(kind, message):
-        statuses.append((kind, message))
-        turn._status_callback_sync(kind, message)
-
-    agent = _BoundaryAgent(callback)
-    # Another session's pending notice must survive this request boundary untouched.
-    runner._commit_session_agent_runtime("other-session", ("other", {}, "other notice", False))
-    try:
-        await asyncio.to_thread(turn._apply_attended_before_api_call, agent)
-        await asyncio.to_thread(turn._apply_attended_before_api_call, agent)
-        assert (agent.model, agent.provider, agent.api_mode) == ("default", "nous", "chat_completions")
-        provider_resolution.assert_called_once_with("anthropic", target_model="opus")
-        assert len(statuses) == 1
-        kind, notice = statuses[0]
-        assert kind == "lifecycle" and isinstance(notice, DiagnosticText)
-        expected = "⚠️ Attended model unavailable; staying on default."
-        assert notice == expected
-        assert runner._consume_pre_agent_fallback_notice("cached-session") is None
-        assert runner._consume_pre_agent_fallback_notice("other-session") == "other notice"
-        if suppressed:
-            assert not arrived.is_set()
-            assert (adapter._web_client.chat_postMessage.call_count if platform == Platform.SLACK else len(adapter.sent)) == 0
-        else:
-            await asyncio.wait_for(arrived.wait(), 5)
-            _assert_sent(adapter, platform == Platform.SLACK, expected)
-            if platform == Platform.SLACK:
-                payload = adapter._web_client.chat_postMessage.call_args.kwargs
-                assert payload["text"] == expected
-                assert payload["blocks"][0]["elements"][0]["text"] == expected
-                assert adapter._web_client.chat_postMessage.call_count == 1
-                adapter._web_client.chat_update.assert_not_awaited()
-            else:
-                assert len(adapter.sent) == 1
-                assert adapter.sent[0] == (expected, {"metadata": {"thread_id": "123.0"}})
-    finally:
-        await _close(runner)
 
 
 @pytest.mark.asyncio
@@ -316,36 +236,50 @@ async def test_failed_settings_saves_are_full(home, command):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command,context", [
-    ("/subgoal new criterion", True), ("/subgoal remove 1", True), ("/subgoal clear", True),
-    ("/subgoal", False), ("/subgoal remove 99", False), ("/subgoal remove nope", False),
-    ("/heartbeat every 10m check the build", True), ("/heartbeat resume", True),
-    ("/heartbeat clear", True), ("/heartbeat status", False), ("/heartbeat pause", False),
-    ("/heartbeat nonsense", False), ("/heartbeat every 1s check", False),
+    ("/goal add new criterion", True), ("/goal remove 1", True), ("/goal remove all", True),
+    ("/goal subgoals", False), ("/goal remove 99", False), ("/goal remove nope", False),
+    ("/loop 10m check the build --later --forever", True), ("/loop resume", True),
+    ("/loop clear", True), ("/loop status", False), ("/loop pause", False),
+    ("/loop 10m", False), ("/loop check --times 0", False),
 ])
 @pytest.mark.parametrize("platform", [Platform.SLACK, Platform.TELEGRAM])
 async def test_autonomy_commands_from_real_managers_to_transport(home, command, context, platform):
     from hermes_cli.goals import GoalManager
     from hermes_cli.heartbeat import HeartbeatManager
+    from hermes_cli.loops import LoopManager
     runner, adapter = _runner(home), _adapter(platform)
     event = _event(command, platform)
     try:
         entry = await runner.async_session_store.get_or_create_session(event.source)
-        goal = GoalManager(entry.session_id)
-        goal.set("watch the build")
-        goal.add_subgoal("first criterion")
-        heartbeat = HeartbeatManager(entry.session_id)
-        heartbeat.set("check the build", 600)
-        if command == "/heartbeat resume":
-            heartbeat.pause()
+        sid = entry.session_id
+        if command.startswith("/goal"):
+            goal = GoalManager(sid)
+            goal.set("watch the build")
+            goal.add_subgoal("first criterion")
+        elif command in {"/loop resume", "/loop clear", "/loop status", "/loop pause"}:
+            # /loop still controls a heartbeat saved before /heartbeat was retired.
+            heartbeat = HeartbeatManager(sid)
+            heartbeat.set("check the build", 600)
+            if command == "/loop resume":
+                heartbeat.pause()
         result = await _command(runner, adapter, event)
         _assert_sent(adapter, context and platform == Platform.SLACK, result)
-        fresh = GoalManager(entry.session_id)
-        if command == "/subgoal new criterion":
-            assert fresh.state.subgoals[-1] == "new criterion"
-        elif command in {"/subgoal remove 1", "/subgoal clear"}:
-            assert fresh.state.subgoals == []
-        elif command in {"/heartbeat resume", "/heartbeat every 10m check the build"}:
-            assert HeartbeatManager(entry.session_id).state.status == "active"
+        if command.startswith("/goal"):
+            expected = {
+                "/goal add new criterion": ["first criterion", "new criterion"],
+                "/goal remove 1": [], "/goal remove all": [],
+            }.get(command, ["first criterion"])
+            assert GoalManager(sid).state.subgoals == expected
+        elif command == "/loop 10m check the build --later --forever":
+            state = LoopManager(sid).state
+            assert state.status == "active" and state.interval_seconds == 600
+            assert not state.max_ticks and state.next_due_at > state.created_at
+        elif command in {"/loop resume", "/loop clear"}:
+            saved = HeartbeatManager(sid)
+            if command == "/loop clear":
+                assert not saved.has_heartbeat()
+            else:
+                assert saved.state.status == "active"
     finally:
         await _close(runner)
 
@@ -378,8 +312,8 @@ async def test_applied_control_outbox_to_adapter(home, kind, action, platform):
     source = _event("", platform).source
     try:
         db = __import__("hermes_cli.goals", fromlist=["_get_session_db"])._get_session_db()
-        db.create_session("requester", platform.value, profile_name="default", chat_id="R1")
-        db.create_session("target", platform.value, profile_name="default", chat_id="C1")
+        ensure_session(db, "requester", platform.value, profile_name="default", chat_id="R1")
+        ensure_session(db, "target", platform.value, profile_name="default", chat_id="C1")
         manager = GoalManager("target") if kind == "goal" else LoopManager("target")
         if kind == "goal":
             manager.set("watch the build")
@@ -390,7 +324,7 @@ async def test_applied_control_outbox_to_adapter(home, kind, action, platform):
         quote = f"Please {action} the target {kind} now"
         if action == "replace":
             quote = "Please replace the target goal with watch the deployment"
-        db.append_message("requester", "user", quote)
+        append_message(db, "requester", "user", quote)
         applied = session_controls.apply_control(kind, action, "target", requester_sid="requester", user_quote=quote,
             payload={"goal": "watch the deployment"} if action == "replace" else None)
         assert applied.get("status") == "applied", applied
@@ -423,9 +357,9 @@ async def test_autonomous_control_replay_uses_native_routing_and_outbox(home, ac
             manager.pause("waiting", by="agent")  # the agent's own pause: an autonomous resume never lifts a user one
         db = _get_session_db()
         # A routed session can precede its first model turn. Seed that turn's normal state row.
-        if db.get_session(entry.session_id) is None:
-            db.create_session(entry.session_id, "slack", profile_name="default", chat_id="C1")
-        db.create_session("requester", "slack", profile_name="default", chat_id="R1")
+        if db.sessions.get(entry.session_id) is None:
+            ensure_session(db, entry.session_id, "slack", profile_name="default", chat_id="C1")
+        ensure_session(db, "requester", "slack", profile_name="default", chat_id="R1")
         result = session_controls.apply_control("goal", action, entry.session_id, requester_sid="requester",
             payload={"goal": "watch the deployment"} if action == "replace" else None)
         assert result.get("status") == "applied", result
@@ -450,8 +384,8 @@ async def test_control_failure_outcomes_remain_full(home, status):
     runner, adapter = _runner(home), _adapter(Platform.SLACK)
     try:
         db = _get_session_db()
-        db.create_session("requester", "telegram", profile_name="default", chat_id="R1")
-        db.create_session("target", "telegram", profile_name="default", chat_id="C1")
+        ensure_session(db, "requester", "telegram", profile_name="default", chat_id="R1")
+        ensure_session(db, "target", "telegram", profile_name="default", chat_id="C1")
         GoalManager("target").set("watch the build")
         request = session_controls.request_control("goal", "resume", "target", requester_sid="requester")
         assert "id" in request, request
@@ -460,7 +394,7 @@ async def test_control_failure_outcomes_remain_full(home, status):
         elif status == "expired":
             pending = session_controls._load_record(request["id"])
             pending["expires_at"] = 0
-            session_controls._save_record(pending)
+            db.state_meta.transaction(lambda cursor: session_controls._save_record(pending, cursor=cursor))
             record = session_controls.expire_request(request["id"])
         else:
             record = session_controls.fail_request(request["id"], "cannot apply")
@@ -569,7 +503,6 @@ async def test_credit_notice_callback_uses_only_producer_marker(home, platform, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed_response", [False, True])
 async def test_busy_saved_receipt_keeps_native_slash_reply_private(home, monkeypatch, failed_response):
-    import time
     from plugins.platforms.slack import adapter as slack_module
     runner, adapter = _runner(home), _adapter(Platform.SLACK)
     adapter._web_client.chat_postEphemeral = AsyncMock(return_value={"ok": True, "ts": "private"})
@@ -582,12 +515,13 @@ async def test_busy_saved_receipt_keeps_native_slash_reply_private(home, monkeyp
     factory = MagicMock()
     factory.return_value.__aenter__ = AsyncMock(return_value=session)
     factory.return_value.__aexit__ = AsyncMock(return_value=False)
-    monkeypatch.setattr(slack_module.aiohttp, "ClientSession", factory)
-    adapter._slash_command_contexts[("C1", "U1")] = {
-        "response_url": "https://slack.invalid/response", "user_id": "U1", "ts": time.monotonic()}
-    token = slack_module._slash_user_id.set("U1")
+    monkeypatch.setattr(slack_module, "aiohttp", SimpleNamespace(ClientSession=factory, ClientTimeout=MagicMock()))
+    event = _event("/busy queue")
+    event.raw_message = {"response_url": "https://slack.invalid/response"}
+    slack_module.attach_reply_owner(event.raw_message, "U1", "C1", "")
     try:
-        result = await _command(runner, adapter, _event("/busy queue"))
+        with slack_module.reply_owner_bound(event):
+            result = await _command(runner, adapter, event)
         assert isinstance(result, EphemeralReply)
         payload = post.call_args.kwargs["json"]
         assert payload["response_type"] == "ephemeral"
@@ -603,7 +537,6 @@ async def test_busy_saved_receipt_keeps_native_slash_reply_private(home, monkeyp
         text, ttl = adapter._unwrap_ephemeral(EphemeralReply(result, ttl_seconds=37))
         assert text == result and text.notice_style == "context" and ttl == 37
     finally:
-        slack_module._slash_user_id.reset(token)
         await _close(runner)
 
 

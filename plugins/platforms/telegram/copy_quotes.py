@@ -3,7 +3,14 @@ from collections.abc import Callable
 from html import escape as html_escape
 import re
 
-from gateway.copy_blocks import protect_inline_copy_bodies, _strip_one_adjacent_newline
+from gateway.copy_blocks import (
+    _has_copy_markers as has_copy_markers,
+    _strip_one_adjacent_newline,
+    map_outside_copy_blocks as map_outside_copy_blocks,
+    protect_inline_copy_bodies,
+    render_copy_blocks_inline as render_copy_blocks_inline,
+    restore_inline_copy_bodies,
+)
 
 
 def protect_copy_quotes(content: str, stash: Callable[[str], str], escape: Callable[[str], str]) -> str:
@@ -75,12 +82,11 @@ def truncate_copy_source(content: str, max_length: int, len_fn, indicator_overhe
     Literal body fences are shielded from the ordinary source fence balancer.
     """
     from gateway.copy_blocks import (
-        CopyMarkerStreamFilter, _has_copy_markers, balance_copy_quote_chunks,
-        restore_inline_copy_bodies, copy_quote_continuation, _DISPLAY_COPY_CLOSE,
+        CopyMarkerStreamFilter, balance_copy_quote_chunks, copy_quote_continuation, _DISPLAY_COPY_CLOSE,
     )
     from gateway.platforms.base import BasePlatformAdapter
 
-    if not _has_copy_markers(content):
+    if not has_copy_markers(content):
         return None
     def source_length(text):
         return len_fn(text) + len(text.splitlines())

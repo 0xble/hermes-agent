@@ -44,8 +44,8 @@ def _all_tool_schemas():
             yield value
 
 
-def test_archive_is_always_a_manual_move():
-    assert all(W.can_move(k, kw.ARCHIVED) for k in W.keys())
+def test_archive_only_for_non_cancelled_tasks():
+    assert all(W.can_move(k, kw.ARCHIVED) == (k != "cancelled") for k in W.keys())
     assert not any(W.can_move(k, "running") for k in W.keys())
 
 
@@ -53,7 +53,7 @@ def test_can_move_is_total_over_task_statuses():
     # Every value tasks.status can hold is a valid source; a same-column drop is not a move.
     for src in kb.VALID_STATUSES:
         assert not W.can_move(src, src)
-        assert any(W.can_move(src, dst) for dst in kb.VALID_STATUSES)
+        assert any(W.can_move(src, dst) for dst in kb.VALID_STATUSES) == (src != "cancelled")
 
 
 @pytest.mark.parametrize("call", [

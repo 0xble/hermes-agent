@@ -19,7 +19,8 @@ def resolve(host, *args, **kwargs):
     return original(host, *args, **kwargs)
 socket.getaddrinfo = resolve
 from agent import models_dev
-from model_tools import _rewrite_browser_exec
+from tools.browser_use_cli import _description_header
+from tools.schemas import _DYNAMIC_SCHEMA_REWRITERS
 models_dev._start_background_refresh_models_dev()
 assert entered.wait(10), "catalog warmer did not enter DNS"
 def stuck():
@@ -30,8 +31,8 @@ watchdog.daemon = True
 watchdog.start()
 try:
     started = time.monotonic()
-    td = {"type": "function", "function": {"name": "browser_exec", "description": "Browser"}}
-    result = _rewrite_browser_exec(td, {"terminal", "vision_analyze", "browser_exec"})
+    td = {"type": "function", "function": {"name": "browser_exec", "description": _description_header()}}
+    result = _DYNAMIC_SCHEMA_REWRITERS["browser_exec"](td, {"terminal", "vision_analyze", "browser_exec"})
     elapsed = time.monotonic() - started
     assert elapsed < 2, f"schema rewrite waited {elapsed:.2f}s"
     assert "vision_analyze" in result["function"]["description"], result
@@ -47,7 +48,7 @@ def test_browser_exec_schema_returns_while_catalog_dns_is_blocked(tmp_path):
     }, env_file={"OPENAI_API_KEY": "loopback-only"})
     result = subprocess.run(
         [sys.executable, "-c", _COLD_SCHEMA], cwd=Path(__file__).resolve().parents[2],
-        env=home.env(), capture_output=True, text=True, timeout=30,
+        env=home.env(), capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "BROWSER_EXEC_SCHEMA_READY" in result.stdout
@@ -63,8 +64,9 @@ def test_browser_exec_schema_returns_while_catalog_dns_is_blocked(tmp_path):
     ],
 )
 def test_browser_exec_names_only_available_non_native_vision(monkeypatch, available, native, expected):
-    from model_tools import _rewrite_browser_exec
+    from tools.schemas import _DYNAMIC_SCHEMA_REWRITERS
     from tools import vision_tools
+    from tools.browser_use_cli import _description_header
 
     policies = []
 
@@ -73,11 +75,12 @@ def test_browser_exec_names_only_available_non_native_vision(monkeypatch, availa
         return native
 
     monkeypatch.setattr(vision_tools, "_should_use_native_vision_fast_path", native_vision)
-    td = {"type": "function", "function": {"name": "browser_exec", "description": "Browser"}}
-    result = _rewrite_browser_exec(td, available)
+    td = {"type": "function", "function": {"name": "browser_exec", "description": _description_header()}}
+    result = _DYNAMIC_SCHEMA_REWRITERS["browser_exec"](td, available)
     if expected is None:
         assert result is None
     else:
         assert result is not None
         assert ("vision_analyze" in result["function"]["description"]) is expected
-    assert policies == ([False] if {"terminal", "vision_analyze"} <= available else [])
+    # The header probes the cache once. The session rewriter uses that snapshot.
+    assert policies == [False]

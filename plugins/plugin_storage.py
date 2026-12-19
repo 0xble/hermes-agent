@@ -26,14 +26,12 @@ def _validate_name(name: str) -> str:
 
 def plugin_data_dir(name: str) -> Path:
     """Return (and create) ``<hermes home>/plugin-data/<name>/``; resolves ``get_hermes_home()`` on
-    every call so it follows the active profile — don't cache across profile switches."""
-    from hermes_constants import get_hermes_home
-    from agent.incognito_private_dir import private_path_for_current_session
-    private_root = private_path_for_current_session()
-    root = (private_root / "plugin-data" if private_root is not None
-            else get_hermes_home() / "plugin-data") / _validate_name(name)
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    every call so it follows the active profile — don't cache across profile switches.
+
+    Raises ``FileNotFoundError`` when the active named profile was deleted or renamed (a session
+    still bound to it) instead of recreating that profile's home."""
+    from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+    return mkdir_under_hermes_home(get_hermes_home() / "plugin-data" / _validate_name(name))
 
 
 def plugin_db(name: str, filename: str = "data.db") -> sqlite3.Connection:

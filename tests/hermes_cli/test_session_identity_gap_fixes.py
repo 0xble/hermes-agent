@@ -6,26 +6,27 @@ from unittest import mock
 from hermes_cli import config as hermes_config
 from hermes_cli import kanban_db
 from hermes_cli.kanban_db_graph import persisted_session_id
-from tools.environments.local import strip_session_context_env
+from terminal_backends.local import strip_session_context_env
 
 
 def test_persisted_session_id_never_raises_on_unexpected_error(monkeypatch):
     """An unexpected failure opening state.db must not abort kanban create."""
-    import hermes_state
+    import persistence_assembly
 
     def boom(*args, **kwargs):
         raise ValueError("unexpected state.db failure")
 
-    monkeypatch.setattr(hermes_state, "SessionDB", boom)
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", boom)
     assert persisted_session_id("sess-1") is None
 
 
 def test_persisted_session_id_never_raises_on_unexpected_read_error(monkeypatch):
-    import hermes_state
+    import persistence_assembly
 
     fake = mock.MagicMock()
-    fake.get_session.side_effect = OSError("disk went away")
-    monkeypatch.setattr(hermes_state, "SessionDB", lambda *a, **k: fake)
+    fake.__enter__.return_value = fake
+    fake.sessions.get.side_effect = OSError("disk went away")
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", lambda *a, **k: fake)
     assert persisted_session_id("sess-1") is None
 
 

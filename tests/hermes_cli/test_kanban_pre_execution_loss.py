@@ -23,7 +23,7 @@ board = managed_loss_tests.board
 
 def _attempt(board, *, admitted):
     tid = 't_budget'
-    run_id = board.running(tid, owner=admitted, admission=('terminal', 'unknown'))
+    run_id = board.running(tid, owner=admitted, admission=('unknown', None))
     # One more charged attempt would trip the breaker.
     board.conn.execute('UPDATE tasks SET consecutive_failures=? WHERE id=?',
                        (kbd.DEFAULT_FAILURE_LIMIT - 1, tid))
@@ -82,6 +82,7 @@ def test_lost_managed_attempt_retry_budget(board, monkeypatch, phase):
         stdin=SimpleNamespace(buffer=io.BytesIO(), fileno=Mock(return_value=0)),
         stdout=Mock(), stderr=Mock()))
     monkeypatch.setattr(managed_worker, 'logger', Mock())
+    monkeypatch.setattr(managed_worker, '_claim_stdin_control', lambda: object())
     monkeypatch.setattr(managed_worker, 'hello', dict)
     monkeypatch.setattr(managed_worker, 'read_frame', lambda _: {})
     monkeypatch.setattr(managed_worker, 'validate_bootstrap', lambda frame: frame)
@@ -115,6 +116,8 @@ def test_owner_stall_requires_proof_of_no_admission(board, monkeypatch, admitted
     code = asyncio.run(kanban_worker_client.run(params, db))
     assert code == KANBAN_OWNER_SILENT_EXIT_CODE
     # The lost RPC reply doesn't tell the client whether the owner committed the admission.
+    if admitted:
+        _settle_lost_reply(board, params)
     _book_exit(board, params, code, infrastructure=not admitted)
 
 
@@ -144,6 +147,22 @@ def _diagnostic_kinds(board, tid):
     return [d.kind for d in kd.compute_task_diagnostics(row, events, runs, config={'crash_threshold': 1})]
 
 
+def _settle_lost_reply(board, params, *, failures=kbd.DEFAULT_FAILURE_LIMIT - 1):
+    """An unresolved receipt still protects against duplicate execution; once the owner settles it, the loss is a
+    charged failure, not a free startup retry."""
+    from tests.fakes.runtime_owner import begin_runtime_epoch
+
+    board.tick()
+    assert board.run(params['run_id'])['outcome'] is None
+    task = board.state(params['task_id'])
+    assert (task['status'], task['consecutive_failures']) == ('running', failures)
+    unknown, = board.store.admissions.list(session_id='sess-1')
+    assert unknown.status == 'unknown'
+    epoch = begin_runtime_epoch(board.store, instance_id='settled-after-lost-reply')
+    board.store.admissions.resolve_unknown(epoch=epoch, admission_id=unknown.admission_id,
+                                           generation=unknown.generation, require_unknown=True)
+
+
 @pytest.mark.parametrize('infrastructure', [True, False], ids=['infrastructure-loss', 'proven-crash'])
 def test_infrastructure_loss_stays_out_of_crash_diagnostics(board, monkeypatch, infrastructure):
     params, db = _attempt(board, admitted=not infrastructure)
@@ -161,6 +180,8 @@ def test_infrastructure_loss_stays_out_of_crash_diagnostics(board, monkeypatch, 
     monkeypatch.setattr(gateway_client, 'connect_gateway', silent_owner)
     code = asyncio.run(kanban_worker_client.run(params, db))
     assert code == KANBAN_OWNER_SILENT_EXIT_CODE
+    if not infrastructure:
+        _settle_lost_reply(board, params, failures=0)
     tid = params['task_id']
     pid = board.state(tid)['worker_pid']
     log = kb.worker_log_path(tid)

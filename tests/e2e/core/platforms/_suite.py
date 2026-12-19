@@ -71,7 +71,6 @@ def run_scenario(name: str, request: pytest.FixtureRequest, tmp_path: Path,
         rig.known = None
 
 class _RestartableRig(C.Rig):
-    private_parent: Path | None = None
 
     def restart(self) -> None:
         self.gw.stop()
@@ -113,12 +112,9 @@ def rig_fixtures(driver_cls: type) -> tuple[Any, Any]:
         llm = FakeLLMServer(director)
         llm.start()
         cfg = C.merge(drv.gateway_config(), extra_cfg)
-        cfg = C.merge(cfg, {"incognito": {"private_dir": str(factory.mktemp(f"{drv.name[:2]}{label}-private"))}})
         gw = GatewayUnderTest(_short_root(factory, f"{drv.name[:2]}{label}"), llm_base_url=llm.base_url,
                               config=cfg, env={**drv.gateway_env(), **extra_env}, ready=drv.connected)
-        private_parent = Path(cfg["incognito"]["private_dir"])
         rig = _RestartableRig(gw=gw, drv=drv, director=director, llm=llm)
-        rig.private_parent = private_parent
         try:
             gw.start()
         except BaseException:

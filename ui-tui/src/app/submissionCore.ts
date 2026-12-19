@@ -6,6 +6,7 @@ import type { QueueItem } from '../hooks/useQueue.js'
 import { t } from '../i18n/runtime.js'
 import { stageImagePath } from '../lib/imageAttachments.js'
 import { pendingInputOwner, savePendingInput } from '../lib/pendingInputs.js'
+import { markSessionPersisted } from '../lib/programResume.js'
 import type { Msg } from '../types.js'
 
 import { takePastes } from './pasteStore.js'
@@ -14,6 +15,7 @@ import { retireCanonicalControls } from './slash/canonicalSessionControls.js'
 import { captureDestination, isCurrentDestination, type SubmissionDestination } from './submissionDestination.js'
 import { turnController } from './turnController.js'
 import { getUiState, patchUiState } from './uiStore.js'
+import { describeRpcError } from './userMessages.js'
 
 const SESSION_BUSY_RE = /session busy|waiting for model response/i
 
@@ -286,9 +288,19 @@ function refreshExecutionStatus({ deps, focused, owner, sid }: AdmissionContext)
     })
     .catch((error: Error) => {
       if (focused()) {
-        deps.sys(t('canonical.submit.executionUnconfirmed', error.message))
+        deps.sys(t('canonical.submit.executionUnconfirmed', describeRpcError(error)))
       }
     })
+}
+
+// tui_gateway answers an inline turn's prompt.submit `streaming` only after it saved the session row
+// (methods_prompt.py _persist_session_row_for_submit): the TUI's proof that `--resume` finds it. Not proof:
+// an isolated compute-host turn (its child writes the row later), a queued prompt, a shared gateway's
+// admission receipt (no row attestation); those sessions report the bare launch until a resume shows history.
+function markSubmitPersisted(storedSid: null | string | undefined, r: null | PromptSubmitResponse | undefined): void {
+  if (r?.status === 'streaming' && !r.turn_isolation) {
+    markSessionPersisted(storedSid)
+  }
 }
 
 async function submitLegacy(
@@ -296,7 +308,8 @@ async function submitLegacy(
   sid: string,
   submitText: string,
   deps: SubmitPromptDeps,
-  focused: () => boolean
+  focused: () => boolean,
+  storedSid: null | string | undefined
 ): Promise<boolean> {
   if (focused()) {
     deps.sys(t('canonical.submit.legacyDelivery'))
@@ -318,6 +331,7 @@ async function submitLegacy(
     )
 
     item.settle?.(accepted)
+    markSubmitPersisted(storedSid, r)
 
     if (focused()) {
       if (r?.voice_stopped) {
@@ -332,7 +346,7 @@ async function submitLegacy(
     item.settle?.(false)
 
     if (focused()) {
-      deps.sys(t('canonical.submit.legacyUnconfirmedWith', error instanceof Error ? error.message : String(error)))
+      deps.sys(t('canonical.submit.legacyUnconfirmedWith', describeRpcError(error)))
       patchUiState({ status: t('canonical.submit.statusDeliveryUnconfirmed') })
     }
     return false
@@ -477,6 +491,8 @@ export function submitPrompt(
           return true
         }
 
+        markSubmitPersisted(destination.storedSid, r)
+
         if (item) {
           return settleAdmissionReply(item, r, { deps, destination, focused, owner, sid })
         }
@@ -490,7 +506,7 @@ export function submitPrompt(
         const preAdmissionRefusal = e.code === 4094 || (e.code === 4000 && /submission_id/.test(e.message ?? ''))
 
         if (item && preAdmissionRefusal && !deps.gw.isCanonical && !item.attachments?.length) {
-          return submitLegacy(item, sid, submitText, deps, focused)
+          return submitLegacy(item, sid, submitText, deps, focused, destination.storedSid)
         }
 
         if (item?.controlMethod && isUndeliveredCorrectionRefusal(e)) {
@@ -501,7 +517,7 @@ export function submitPrompt(
           item.settle?.(false)
 
           if (focused()) {
-            deps.sys(t('canonical.submit.inputRetained', e.message))
+            deps.sys(t('canonical.submit.inputRetained', describeRpcError(e)))
             patchUiState({ status: t('canonical.submit.statusAdmissionUnconfirmed') })
           }
 
@@ -529,7 +545,7 @@ export function submitPrompt(
           return false
         }
 
-        deps.sys(`error: ${e.message}`)
+        deps.sys(`error: ${describeRpcError(e)}`)
         patchUiState({ busy: false, status: 'ready' })
         return false
       })
@@ -566,7 +582,7 @@ export function submitPrompt(
           opts.queueItem?.settle?.(false)
 
           if (focused()) {
-            deps.sys(t('canonical.submit.imageNotSubmitted', error.message))
+            deps.sys(t('canonical.submit.imageNotSubmitted', describeRpcError(error)))
 
             if (ownsTurn()) {
               patchUiState({ busy: false, status: t('canonical.submit.statusImageNotSubmitted') })

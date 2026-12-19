@@ -50,7 +50,7 @@ if sys.argv[1] == 'gateway':
     import gateway.config
     import agent.auxiliary_client
 elif sys.argv[1] == 'request-metadata':
-    for name in ('agent.gemini_native_adapter',
+    for name in ('agent.gemini_urls', 'agent.gemini_model_family',
                  'hermes_cli.model_catalog', 'hermes_cli.models',
                  'hermes_cli.doctor_connectivity', 'hermes_cli.models_pricing',
                  'hermes_cli.models_local', 'hermes_cli.models_reasoning_caps',
@@ -123,18 +123,30 @@ def _capture_sync_requests(monkeypatch, module, payload):
 
 
 def _check_native_gemini(monkeypatch, module, expected):
-    observed = _capture_sync_requests(monkeypatch, module, {
-        "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
-    })
-    assert module.probe_gemini_tier("probe-key") == "paid"
-    assert observed[-1]["x-goog-api-client"] == expected
-    with module.GeminiNativeClient(api_key="probe-key") as client:
-        client.chat.completions.create(model="header-probe", messages=[{"role": "user", "content": "hi"}])
-    assert observed[-1]["user-agent"] == f"{expected} (gemini-native)"
-    assert observed[-1]["x-goog-api-client"] == expected
-    with module.GeminiNativeClient(api_key="probe-key", default_headers={"User-Agent": "configured"}) as client:
-        client.chat.completions.create(model="header-probe", messages=[{"role": "user", "content": "hi"}])
-    assert observed[-1]["user-agent"] == "configured"
+    from hermes_cli import doctor_connectivity, models
+
+    root = module.normalize_gemini_base_url("https://generativelanguage.googleapis.com")
+    assert module.is_native_gemini_base_url(root)
+    monkeypatch.delenv("GEMINI_BASE_URL", raising=False)
+    _, url, headers = doctor_connectivity._apikey_request("probe-key", "GEMINI_BASE_URL", root + "/models")
+    assert url == root + "/models"
+    assert headers["User-Agent"] == "hermes-cli/2099.1.1"
+    assert headers["x-goog-api-key"] == "probe-key" and "Authorization" not in headers
+
+    observed = []
+
+    def open_google(request, **kwargs):
+        observed.append({k.lower(): v for k, v in request.header_items()})
+        return io.BytesIO(json.dumps({"data": [{"id": "header-probe"}]}).encode())
+
+    monkeypatch.setattr(models, "_urlopen_model_catalog_request", open_google)
+    for override in (None, "configured"):
+        custom = {"User-Agent": override} if override else None
+        assert models.probe_api_models("probe-key", root, request_headers=custom)["models"] == ["header-probe"]
+        assert observed[-1]["x-goog-api-client"] == expected
+        assert observed[-1]["user-agent"] == (override or "hermes-cli/2099.1.1")
+    assert models.probe_api_models("probe-key", "https://catalog.invalid/v1")["models"] == ["header-probe"]
+    assert "x-goog-api-client" not in observed[-1]
 
 
 def _check_manifest(monkeypatch, module, expected):
@@ -143,10 +155,13 @@ def _check_manifest(monkeypatch, module, expected):
 
     def open_manifest(request, **kwargs):
         observed.append({k.lower(): v for k, v in request.header_items()})
-        return io.BytesIO(json.dumps(payload).encode())
+        response = io.BytesIO(json.dumps(payload).encode())
+        response.headers = {"ETag": '"catalog-version"'}
+        return response
 
     monkeypatch.setattr(module.urllib.request, "urlopen", open_manifest)
-    assert module._fetch_manifest("https://catalog.invalid/manifest", timeout=1) == payload
+    url = "https://catalog.invalid/manifest"
+    assert module._fetch_manifest(url, timeout=1) == module.Changed(payload, '"catalog-version"', url)
     assert observed[0]["user-agent"] == expected
     assert observed[0]["accept"] == "application/json"
 
@@ -283,7 +298,7 @@ def _check_perplexity(monkeypatch, module, expected):
 
 
 _REQUEST_CONSUMERS = {
-    "native-gemini": ("agent.gemini_native_adapter", "hermes-agent", _check_native_gemini),
+    "native-gemini": ("agent.gemini_urls", "hermes-agent", _check_native_gemini),
     "manifest": ("hermes_cli.model_catalog", "hermes-cli", _check_manifest),
     "cli-catalogs": ("hermes_cli.models", "hermes-cli", _check_cli_catalogs),
     "telegram-onboarding": ("hermes_cli.web_server_messaging", "HermesDashboard", _check_telegram_onboarding),

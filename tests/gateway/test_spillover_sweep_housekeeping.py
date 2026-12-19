@@ -32,7 +32,7 @@ class _TickBudgetStopEvent(threading.Event):
 
 
 def test_gateway_drains_deliveries_during_retention_sweep(monkeypatch):
-    import tools.tool_result_storage as trs
+    import tools.results as trs
     from agent.provider_media import MEDIA_CACHE_MAX_AGE_HOURS
     from gateway.run_delivery_queue_watch import DRAIN_LABEL
     from gateway import runtime_ownership
@@ -74,7 +74,7 @@ def test_shutdown_interrupts_active_reference_scan(monkeypatch, tmp_path):
     import os
     import sqlite3
 
-    import tools.tool_result_storage as trs
+    import tools.results as trs
     from gateway import runtime_ownership
     from gateway.run_housekeeping_disk import housekeeping_spillover_cache
     from gateway.state_db_maintenance import StateDbMaintenancePass
@@ -104,7 +104,7 @@ def test_shutdown_interrupts_active_reference_scan(monkeypatch, tmp_path):
 
     monkeypatch.setattr(runtime_ownership, "process_ownership", runtime_ownership.ProfileOwnership())
     monkeypatch.setattr(sqlite_safe_read, "connect_tracked", connect)
-    monkeypatch.setattr(trs, "get_spillover_dir", lambda: spill)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(trs, "_spillover_retention_hours", lambda: 24)
     worker = StateDbMaintenancePass("Spillover cache cleanup", housekeeping_spillover_cache, stop)
     worker()
@@ -117,12 +117,13 @@ def test_shutdown_interrupts_active_reference_scan(monkeypatch, tmp_path):
 def test_stop_after_reference_check_preserves_expired_archive(monkeypatch, tmp_path):
     import os
     import pytest
-    import tools.tool_result_storage as trs
+    import tools.results as trs
     from gateway.run_housekeeping_disk import housekeeping_spillover_cache
     from hermes_state_prune_budget import PruneBudgetExpired, prune_cancel
 
     stop = threading.Event()
-    archive = tmp_path / "old.txt"
+    archive = tmp_path / "cache" / "spillover" / "old.txt"
+    archive.parent.mkdir(parents=True)
     archive.write_text("expired")
     os.utime(archive, (0, 0))
 
@@ -130,7 +131,7 @@ def test_stop_after_reference_check_preserves_expired_archive(monkeypatch, tmp_p
         stop.set()
         return set()
 
-    monkeypatch.setattr(trs, "get_spillover_dir", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(trs, "_spillover_retention_hours", lambda: 24)
     monkeypatch.setattr(trs, "referenced_spillover_names", unreferenced)
     with prune_cancel(stop), pytest.raises(PruneBudgetExpired):

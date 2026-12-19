@@ -24,6 +24,7 @@ step 3 (that is the point of a rehearsal), so pass a disposable copy.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -68,6 +69,21 @@ def _ro(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
 
+def _metadata_snapshot(c: sqlite3.Connection) -> dict:
+    # A single profile can hold tens of GB of text. Keep one digest per
+    # key and only the version strings needed to validate an FTS migration.
+    meta = {}
+    for key, value in c.execute("SELECT key, value FROM state_meta"):
+        if key == "fts_storage_version" and value in ("2", "3"):
+            meta[key] = value
+        elif value is None:
+            meta[key] = None
+        else:
+            data = value if isinstance(value, bytes) else str(value).encode("utf-8")
+            meta[key] = (type(value).__name__, hashlib.sha256(data).hexdigest())
+    return meta
+
+
 def snapshot(path: Path) -> dict:
     with _ro(path) as c:
         tables = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
@@ -83,7 +99,7 @@ def snapshot(path: Path) -> dict:
             version = [r[0] for r in c.execute("SELECT version FROM schema_version")]
         except sqlite3.DatabaseError:
             version = []
-        meta = dict(c.execute("SELECT key, value FROM state_meta")) if "state_meta" in info else {}
+        meta = _metadata_snapshot(c) if "state_meta" in info else {}
         ddl = dict(c.execute("SELECT name, sql FROM sqlite_master WHERE name IN ('messages_fts', 'messages_fts_src')"))
         shadows = {r[1] for r in c.execute("PRAGMA table_list") if r[2] == "shadow"}
         return {"size": path.stat().st_size, "schema_version": version, "tables": info,

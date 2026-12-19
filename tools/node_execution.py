@@ -91,7 +91,7 @@ def node_handler(handler):
     def run(args, **kw):
         selected = None
         try:
-            from tools.terminal_scope import enforce_no_refusal
+            from terminal_backends.terminal_scope import enforce_no_refusal
             enforce_no_refusal()
             requested = args.get("node")
             if "node" in args and (not isinstance(requested, str) or not requested.strip()):
@@ -102,7 +102,7 @@ def node_handler(handler):
             if selected.platform not in {"macos", "linux"}:
                 raise NodeError("Named terminal/file execution currently requires a macos or linux SSH target")
             from hermes_constants import get_hermes_home
-            from tools.approval import get_current_session_key
+            from approval.gate import get_current_session_key
             from tools.terminal_tool import resolve_task_overrides
             raw = kw.get("task_id") or "default"
             overrides = resolve_task_overrides(raw)
@@ -125,7 +125,7 @@ def node_handler(handler):
                         result = handler(args, **kw)
                     finally:
                         try:
-                            from tools.terminal_tool_lifecycle import get_active_env
+                            from terminal_backends.lifecycle import get_active_env
                             record_result_environment(get_active_env(execution.key) or UnavailableResultEnvironment(selected))
                         finally:
                             _execution.reset(token)

@@ -8,6 +8,16 @@ The cross-surface prompt-prefix journey runs in its own file so the default 300-
 
 Contract tests: `tests/e2e/core/history/test_prefix_stability.py`, `tests/e2e/core/history/test_prefix_stability_surface_switch.py`.
 
+## Portable release checks
+
+Use the pinned release as the reference for upstream Node warnings during a sync. The first parent also contains fork changes, so it cannot identify which diagnostics the release already emitted. Outside a release sync the normal comparison still applies.
+
+The Linux release checks require Git and OpenSSH. Use the same pinned Node image and Debian packages for the merge batch and nightly run. A minimal container with a systemctl executable but no bus must be able to start a local conversation without contacting a service manager. Keep probing when a user or system bus is available.
+
+The upstream boundary check counts optional interfaces in addition to imports. Inspect new sites, remove speculative retries and record remaining integration points in the PR before updating the counts. A callback raising TypeError must never cause a second delivery.
+
+Contract tests: `tests/hermes_cli/test_gateway.py`, `tests/e2e/core/upgrade/test_fresh_process_entrypoints.py`, `tests/scripts/test_boundary_lint.py`.
+
 ## Reset cleanup fixture scope
 
 The reset resource-cleanup probe has a cached agent but no persisted old
@@ -193,36 +203,15 @@ nightly coverage from a focused run.
 
 ## Required behavior
 
-The current CI interface is owned by [repository-ci-contract.md](repository-ci-contract.md);
-this unit keeps the reliability rules that every profile must still satisfy. Two profiles
-carry different evidence and must not be confused:
+The [repository CI contract](repository-ci-contract.md) defines what runs on
+a PR, a merge batch and nightly. A successful local lane only covers that lane.
+Use [portable CI](portable-ci.md) to reproduce specific checks.
 
-- **Two-step queue.** A PR push runs the quick lane (repository guards, static and Node gate, prompt-surface
-  diff), aggregated as `pr-checks`, which admits the PR to the Mergify queue together with
-  `landing/reviewed-gated`. Mergify batches queued PRs (dynamic batches of 1 to 5, 2 batches checked
-  speculatively at once) on a draft `mergify/merge-queue/*` PR, and only that batch head runs the full
-  gate, every Python and e2e shard included, aggregated as the required `qualification` check. Mergify then fast-forwards main to the exact
-  qualified SHA. Branch protection requires `qualification` without strict up-to-date. While the base has no
-  `.mergify.yml`, an ordinary ready PR qualifies directly, which is how the queue configuration itself landed.
-- **PR gate** (`./bin/ci gate <sha>`, run by `.github/workflows/gate.yml`, aggregated as the
-  required `qualification` check): static policies, the focused Python files listed in
-  `GATE_PYTHON_FILES` in `scripts/ci/portable.py`, and the bounded Node checks. It is
-  deliberately partial. A gate pass is not complete-suite evidence.
-- **Complete profile** (`./bin/ci nightly <sha>`, `.github/workflows/nightly.yml`, and the
-  local `./bin/ci full`): the canonical `tests` tree through the isolated
-  `scripts/run_tests.sh` harness plus all nine nonrelease Node checks, E2E, docs, Rust and
-  container lint. Claims of complete coverage need this profile, not the gate.
-
-The hosted static job runs `python -m scripts.code_health --base
-"$(git merge-base origin/main HEAD)" --head HEAD` as a blocking step in a small
-`uv run --no-project` environment with checkout-pinned Python and Ruff (no full
-application install). The repository-owned `static` lane runs the same ratchet
-with its checkout Python.
-This compares committed PR changes with their merge-base, preserving existing
-findings while rejecting new blocking patterns (including BLE001) and per-unit
-cap growth. Global Ruff selection is unchanged. `qualification` already requires
-the static job; no new required check or branch-protection setting is needed.
-The git-guard wrapper delegates to `./bin/ci`; its lane list is not authoritative.
+The static lane runs `python -m scripts.code_health` once against the merge
+base of `origin/main` and `HEAD`, using the checkout's pinned Python and Ruff.
+The hosted job first fetches that tree in bulk with the helper from the trusted
+base. New blocking findings, including BLE001 and per-unit cap growth, fail the
+lane. Existing findings keep their baseline.
 
 Upstream's `ca682666b8c` later wired code health into `lint.yml`. The fork had
 already removed that workflow in `d77a654d860`; subsequent upstream integrations
@@ -475,6 +464,18 @@ must fail rather than narrow coverage silently.
 Historical: before the gate/nightly split, a standalone runner published a required
 `local-ci/full` check that ran the complete profile on every PR, including all nine Node
 checks. That check is no longer required; `qualification` replaced it.
+
+## Supply chain scan on release syncs
+
+The `fork-ci-reliability` patch gives Git a bounded rename search of 10,000
+candidates when the scanner pairs removed and added paths. Git can otherwise
+skip similarity detection on a large sync and report unchanged lines from a
+renamed module as new. Keep the similarity threshold and the one-for-one
+line accounting. New lines and additional copies must still trigger the scan.
+Retire this adjustment when the released scanner handles edited moves above
+the runner's default limit. Reverting it restores Git's configured search limit.
+
+Contract tests: `tests/ci/test_repo_guard_checks.py`.
 
 ## Provenance and disposition
 
@@ -1034,7 +1035,7 @@ The `fork-ci-reliability` identity covers the real-process tests in
 can finish after a later test changes process-global `HERMES_HOME`.
 `_track_started` already copies the producer's context, but an environment-only
 home has no context-local binding to copy. A delayed `_publish_finished` can then
-write `processes.json` into the incognito refusal test's home despite neither
+write `processes.json` into a later test's home despite neither
 acquiring an environment nor spawning a process there. Hosted run 41755656382,
 attempt 1, exposed this race.
 
@@ -1042,8 +1043,7 @@ A module-local autouse fixture binds the existing temporary home with
 `set_hermes_home_override` as well as `HERMES_HOME`, so real reader callbacks keep
 their producer's home. An event-held real reader completion deterministically
 crosses a subsequent home change and must checkpoint only in its original home.
-The incognito no-acquire, no-spawn and no-checkpoint assertions stay intact. No
-production behavior, timeout, retry or checkpoint persistence is relaxed.
+Production behavior, timeouts, retries and checkpoint persistence stay unchanged.
 Upstream guidance was checked at `29a61cb7ab509cda0c376bf3860edb87210b0755`;
 [merged PR #140317](https://github.com/NousResearch/hermes-agent/pull/140317)
 is related origin, not a fix for callback test isolation. Retire this adaptation
@@ -1267,7 +1267,7 @@ so that test now slows only the head-selection reads it covers.
 loop thread fails at once. An off-loop call holds its worker until the loop runs
 callbacks it scheduled through `call_soon_threadsafe`, so a loop blocked behind the
 call fails after its patience and a merely slow runner passes. Held-writer tests
-put it on `SessionDB._execute_write` (`slow_writes`) and wait for a measured write
+put it on `StoreHolder._execute_write` (`slow_writes`) and wait for a measured write
 instead of sleeping a fixed stall window. The thread-tracker test decides by
 ordering: the worker in the rename waits for the loop's membership check. No
 production behavior changes. Do not convert a probe back to a tick bound or widen
@@ -1277,3 +1277,34 @@ Retire this when upstream adopts an equivalent progress-based probe for these te
 Roll back the commits carrying `Fork-Patch: fork-ci-reliability` for this change.
 
 Contract tests: `tests/gateway/test_owner_loop_claim_read.py`, `tests/gateway/test_owner_loop_cron_polling.py`, `tests/gateway/test_slack_thread_watermark_off_loop.py`, `tests/gateway/test_session_mutation_model_busy.py`, `tests/gateway/test_completion_delivery.py`, `tests/gateway/test_claim_reopen_off_loop.py`, `tests/gateway/test_mutation_prepare_off_loop.py`, `tests/gateway/test_owner_loop_writes_a2a_hosted_create.py`, `tests/gateway/test_owner_loop_writes_bot_chat_create.py`, `tests/gateway/test_owner_loop_writes_cron_create.py`, `tests/gateway/test_ingress_admission_off_loop.py`, `tests/gateway/test_session_bot_retry.py`, `tests/gateway/test_thread_tracker_mark_off_loop.py`
+
+## Windows holder pid and preflight venv write volume
+
+The `fork-ci-reliability` identity covers two test adaptations behind nightly
+failures that began after `99df548c80d` enabled the reply-anchor holder test on
+Windows (hosted jobs 153181543031, 154070327042, 153181543029, 154070327106).
+
+`tests/persistence_sqlite/core/test_reply_anchor_index.py` expected the offline-build refusal
+to name `Popen.pid`. On Windows a venv `python.exe` is a launcher that starts the
+real interpreter as a child, and the refusal correctly names that child, the
+process that holds `state.db`. The holder now prints `os.getpid()` and the refusal
+must name exactly that pid. A launcher-wrapped control reproduces the hosted
+mismatch with the old assertion and passes with the new one. The refusal,
+timeout-interrupt and offline-build assertions are unchanged, and no product
+holder scan changes.
+
+`tests/hermes_cli/test_release_extras_preflight.py` builds about 125 venvs. With
+`EnvBuilder` defaults each copies the interpreter, about 9.5 GB of writes per run
+on macOS, against about 2 MB with symlinks. In nightly shard 2 every file that
+overlapped it ran 4 to 28 times slower, and the shared-metrics flush worker in
+`tests/hermes_cli/test_relay_shared_metrics_runtime.py` missed its 10 s join
+deadline. The likely cause is write contention starving neighbouring SQLite
+commits. POSIX venvs now symlink the interpreter, while Windows keeps its
+launcher. The join deadline and its assertion are unchanged. Do not raise that
+deadline to pass.
+
+Retire the holder adaptation if the test stops running through a venv launcher.
+Revisit the venv setting if this file stops building real environments. Roll back
+the commits carrying `Fork-Patch: fork-ci-reliability` for this change together.
+
+Contract tests: `tests/persistence_sqlite/core/test_reply_anchor_index.py`, `tests/hermes_cli/test_release_extras_preflight.py`

@@ -26,9 +26,7 @@ class GatewayStartupSecretsMixin:
     @staticmethod
     def _transient_exit_streak_path():
         from hermes_cli.config import get_hermes_home
-
-        from gateway.gateway_slot import process_slot_filename
-        return get_hermes_home() / process_slot_filename(".transient_startup_exits")
+        return get_hermes_home() / ".transient_startup_exits"
 
     def _reset_transient_exit_streak(self) -> None:
         """A platform connected, so the backend recovered; forget the retry budget."""

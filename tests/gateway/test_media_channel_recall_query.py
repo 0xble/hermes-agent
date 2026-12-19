@@ -29,7 +29,7 @@ async def test_thread_media_content_survives_auto_recall(tmp_path, monkeypatch, 
     words = "What deadlines did we agree on?"
     path = tmp_path / ("voice.ogg" if kind == "voice" else "image.png")
     path.write_bytes(b"fixture")
-    monkeypatch.setattr("tools.transcription_tools.transcribe_audio", lambda *args: {
+    monkeypatch.setattr("speech.transcription.transcriber.transcribe_audio", lambda *args: {
         "success": True, "transcript": words,
     })
     monkeypatch.setattr("tools.vision_tools.vision_analyze_tool", AsyncMock(return_value=json.dumps({

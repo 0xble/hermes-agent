@@ -13,10 +13,10 @@ import pytest
 from agent.memory_manager import MemoryManager
 from agent.synthetic_prompt import auto_recall_query, human_prompt_text
 from agent.turn_context import _memory_turn_start_and_prefetch
-from hermes_cli.goals import CONTINUATION_PROMPT_TEMPLATE
+from hermes_cli.goals.manager import CONTINUATION_PROMPT_TEMPLATE
 from plugins.memory.hindsight.retention import filter_retain_messages
 from tools.delegation_resume import AUTO_RESUME_NOTICE_OPEN
-from tools.process_registry_notifications import PROCESS_NOTIFICATION_END, format_process_notification
+from agent.completion_notices.rendering import PROCESS_NOTIFICATION_END, format_process_notification
 
 HUMAN = "What did we decide about the deploy pipeline?"
 
@@ -40,7 +40,7 @@ def _goal_prompt() -> str:
 
 
 def _goal_prompt_after_wait() -> str:
-    from hermes_cli.goals import GOAL_WAIT_LIFTED_NOTE_OPEN
+    from hermes_cli.goals.manager import GOAL_WAIT_LIFTED_NOTE_OPEN
 
     return _goal_prompt() + "\n\n" + GOAL_WAIT_LIFTED_NOTE_OPEN + "pid 4242 has exited. Verify its result before continuing.]"
 
@@ -213,7 +213,7 @@ def _template_id(template: str) -> str:
 
 def test_review_repro_contract_continuation_nested_in_a_plain_goal_stays_generated():
     """Review of fb3e903: the contract matcher used to win first and end inside the outer goal."""
-    from hermes_cli.goals import CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE
+    from hermes_cli.goals.manager import CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE
 
     inner = CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(goal="inner", contract_block="- c") + "\nGENERATED PAYLOAD"
     outer = CONTINUATION_PROMPT_TEMPLATE.format(goal=inner)
@@ -619,16 +619,6 @@ def test_hindsight_discard_prefetch_drops_the_buffer_and_an_in_flight_worker():
     assert provider.prefetch("new topic") == ""
 
 
-def test_retaindb_discard_prefetch_drops_its_buffers():
-    from plugins.memory.retaindb import RetainDBMemoryProvider
-
-    retaindb = RetainDBMemoryProvider()
-    retaindb._context_result, retaindb._dialectic_result = "old context", "old synthesis"
-    retaindb._agent_model = {"memory_count": 1}
-    retaindb.discard_prefetch()
-    assert retaindb.prefetch("new topic") == ""
-
-
 def test_prefetch_generation_publishes_only_the_current_token():
     from agent.memory_provider import PrefetchGeneration
 
@@ -642,56 +632,6 @@ def test_prefetch_generation_publishes_only_the_current_token():
     with generation.publishing(second) as current:
         published.append((second, current))
     assert published == ["reset", (first, False), (second, True), (second, False)]
-
-
-def test_retaindb_discard_prefetch_drops_every_in_flight_worker():
-    """Review of fb3e903: a blocked ``_store`` fetch released after the discard republished."""
-    import threading
-    from unittest.mock import MagicMock
-
-    from plugins.memory.retaindb import RetainDBMemoryProvider
-
-    provider = RetainDBMemoryProvider()
-    provider._client = MagicMock()
-    started, release = threading.Barrier(4), threading.Event()
-
-    def blocked(value):
-        def fetch(*_args, **_kwargs):
-            started.wait(5)
-            release.wait(5)
-            return value
-        return fetch
-
-    provider._client.query_context.side_effect = blocked({"results": [{"content": "old topic memory"}]})
-    provider._client.get_profile.return_value = {}
-    provider._client.ask_user.side_effect = blocked({"answer": "old synthesis"})
-    provider._client.get_agent_model.side_effect = blocked({"memory_count": 1, "persona": "old persona"})
-
-    provider.queue_prefetch("old topic")
-    started.wait(5)  # all three workers are inside their fetch
-    provider.discard_prefetch()
-    release.set()
-    for thread in provider._prefetch_threads:
-        thread.join(timeout=5)
-    assert provider.prefetch("new topic") == ""
-
-
-def test_retaindb_current_batch_still_publishes():
-    from unittest.mock import MagicMock
-
-    from plugins.memory.retaindb import RetainDBMemoryProvider
-
-    provider = RetainDBMemoryProvider()
-    provider._client = MagicMock()
-    provider._client.query_context.return_value = {"results": [{"content": "fresh memory"}]}
-    provider._client.get_profile.return_value = {}
-    provider._client.ask_user.return_value = {"answer": "fresh synthesis"}
-    provider._client.get_agent_model.return_value = {"memory_count": 0}
-    provider.queue_prefetch("topic")
-    for thread in provider._prefetch_threads:
-        thread.join(timeout=5)
-    result = provider.prefetch("next")
-    assert "fresh memory" in result and "fresh synthesis" in result
 
 
 def test_queued_recall_still_waiting_behind_a_slow_sync_is_dropped_with_the_expired_buffer(clock):

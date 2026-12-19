@@ -76,7 +76,7 @@ executes dependency validation, so run catalog changes in a disposable,
 credentialless environment. The required runner already provides that isolation.
 
 Mutable installs stay in the current worktree: `.venv`, `node_modules`,
-`website/node_modules`, and the Cargo target under ignored `.ci/`. uv, npm,
+`apps/docs/node_modules`, and the Cargo target under ignored `.ci/`. uv, npm,
 and mise download caches are the exception on same-volume APFS hosts. They are
 content-addressed, so they live in one dedicated host directory outside the
 checkout and outside the disposable HOME. That directory is not `~/.cache/uv`.
@@ -250,12 +250,30 @@ preservation contracts. Reverting the patch restores normal-exit cleanup only.
 
 Docs generators run in a disposable copy of source, including uncommitted
 contributor edits. Parity compares file content and the complete added/deleted
-file set under `website/docs`, `website/sidebars.ts`, and `website/i18n`.
-The snapshot also runs links, diagram lint and the English build. Generated
+file set under `apps/docs/content` and `apps/docs/src/lib/navigation-data.ts`.
+The snapshot also runs links, diagram lint, type checking and the docs build. Generated
 skills dashboard data is built there, matching the old workflow's parity scope.
 No generator or build writes into the contributor's website source.
 
-The public fork runs ten hosted Linux Python/E2E shards on both PR and nightly. All ordinary files under `tests` (excluding integration/docker), plus PR-safe `tests/e2e`, are partitioned exactly once. `scripts/ci/python_shard_timings.json` records files taking at least five seconds in the first eight-shard trial ([run 36456796832](https://github.com/0xble/hermes-agent/actions/runs/36456796832)); shorter and newly added files get a size estimate of 0.7–4.9 seconds at 3 KB/s. Largest estimated duration first, then path and shard-index ties, makes assignment identical across independently provisioned jobs; the untracked runner `test_durations.json` never affects it. Refresh the checked-in table from a complete hosted run when file timings materially drift, rather than from a local runner cache. `scripts/run_tests.sh` still gives each file its own process and `--file-retries 0` in CI. Upgrade E2E retains the nightly-only upstream-tag fetch and 900-second per-file timeout; the SQLite torture chamber also stays nightly-only until its known FTS corruption and kill9 failures are fixed. Known-slow ordinary files listed in `FILE_TIMEOUTS` run as their own invocation under a committed larger bound (see [ci-slow-file-timeouts.md](ci-slow-file-timeouts.md)); every other file keeps the 300-second default. Static and bounded Node remain a separate gate job. The PR `qualification` depends on both it and the entire ten-shard matrix: twelve hosted jobs total. GitHub Free has 20 concurrent hosted jobs across the account, so two PR gates plus a nightly can queue; do not enlarge the PR matrix without measuring that contention. Nightly's qualification additionally depends on broad Linux, native macOS/Windows and desktop-core. Each Linux job uses the same pinned container with `--init`, installs its pinned tools as root, then runs the exact-SHA profile as the non-root `ci` user. Python shards checkout only the exact head at depth one; they need no ancestor or remote branch. Static/Node instead shallow-checks the head bloblessly and unshallows only its history plus `origin/main` (needed by attribution and history policy), avoiding checkout's all-branch full-clone fetch. Nightly's broad Linux job does the same for previous-release checks. This matrix executes full ordinary Linux Python and PR-safe E2E on every same-repository PR, not just the previous four focused Python files. Native, desktop-core, full Node, docs, Rust, container lint, upgrade and torture remain nightly-only.
+The [merge batch and nightly jobs](repository-ci-contract.md) split ordinary
+Linux Python and PR-safe E2E files across 10 shards. Each file runs once in a
+separate process with no retries. Integration and Docker tests are separate.
+
+[Measured durations](../scripts/ci/python_shard_timings.json) determine the
+order, with a size estimate for unmeasured files. The runner assigns the
+longest files first to the lightest shard, breaking ties by path and shard
+index. Refresh the table from complete hosted runs when timings drift. Local
+duration caches would give runners inconsistent partitions.
+
+The default limit per file is 300 seconds for ordinary tests and 900 seconds
+for upgrade E2E. [Slow files](ci-slow-file-timeouts.md) have individual
+limits in both suites. Nightly runs upgrade E2E, SQLite torture, native,
+desktop, full Node, docs, Rust and container lint checks.
+
+Linux jobs install pinned tools as root and run as the unprivileged `ci` user.
+Python shards need only the exact commit at depth 1. Static checks also fetch
+history for that commit and `origin/main` to verify attribution and compare
+the merge base. The broad nightly job also uses history for release checks.
 
 ## Tools and Linux image
 
@@ -315,7 +333,7 @@ required fork statuses. Linux success does not qualify macOS or Windows.
 | `js-tests.yml` | `node`: nine nonrelease workspace units plus behavioral runner tests. Signed desktop packaging remains a release lane. |
 | `installer-tests.yml` | Native Windows maintainer qualification under PowerShell 5.1 and 7, using the three existing installer scripts below. |
 | `rust-tests.yml` | `rust`: bootstrap installer `cargo test --locked --lib` on the actual host. Unix pipe-drain tests require a Unix host. Windows update self-tests remain native. |
-| `docs-site-checks.yml` | `docs`: metadata extraction, generation parity, links, diagrams, English Docusaurus build. |
+| `docs-site-checks.yml` | `docs`: metadata extraction, generation parity, links, diagrams, type checking, Next.js build. |
 | `history-check.yml` | `static`: full history and common ancestor with `origin/main`. |
 | `contributor-check.yml` | `static`: new nonmerge author emails since merge-base, contributor files and legacy author map, existing bot/vendor exemptions. No GNU grep dependency. |
 | `uv-lockfile-check.yml` | `static`: `uv lock --check`, plus setup's `uv sync --locked`. |
@@ -392,7 +410,7 @@ dispatch. Removing them does not turn the source gate into installation proof
 or authorize a release. Signed desktop packaging remains a separate release gate.
 
 Optional maintainer checks include `nix flake check --print-build-logs` and an OSV
-scan of `uv.lock`, root and website `package-lock.json`,
+scan of `uv.lock`, root and docs app `package-lock.json`,
 `plugins/platforms/photon/sidecar/package-lock.json`, and
 `scripts/whatsapp-bridge/package-lock.json`. Vulnerability findings are advisory
 review inputs, not a fabricated passing scan or an automatic dependency update.

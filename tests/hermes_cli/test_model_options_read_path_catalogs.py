@@ -34,10 +34,11 @@ def _picker_env(monkeypatch, tmp_path, *, hung=None, manifest_source="master"):
     release = threading.Event()
     live_calls: list[str] = []
 
-    def fake_manifest(url, timeout):
+    def fake_manifest(url, timeout, etag=""):
         if hung == manifest_source and url == f"http://{manifest_source}":
             release.wait(30)
-        return {"version": 1, "providers": {"nous": {"models": [{"id": "catalog-model"}]}}}
+        body = {"version": 1, "providers": {"nous": {"models": [{"id": "catalog-model"}]}}}
+        return model_catalog.Changed(body=body, etag="", url=url)
 
     monkeypatch.setattr(model_catalog, "_fetch_manifest", fake_manifest)
 

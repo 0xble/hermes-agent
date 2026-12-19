@@ -28,7 +28,7 @@ class TurnRunner:
         from gateway.run_turn_runner_clarify_delivery import (
             UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE,
         )
-        from tools.clarify_gateway import CANCELLED, SKIPPED
+        from approval.clarify_gateway import CANCELLED, SKIPPED
         if _finite_viewer_turn():
             # `chat -q` / `-z`: the viewer detaches on the first prompt, so nobody can answer.
             # Answer headless at once, as main's `_single_query_clarify_callback` did in process.
@@ -74,7 +74,7 @@ class TurnRunner:
         from gateway.run_turn_runner_clarify_delivery import (
             UNDELIVERED_NO_SURFACE, _clarify_send_then_wait, text_fallback_coro,
         )
-        from tools import clarify_gateway as clarify_mod
+        from approval import clarify_gateway as clarify_mod
         import uuid
         ctx = self._ctx
         if not ctx._status_adapter:

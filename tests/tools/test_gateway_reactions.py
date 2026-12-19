@@ -71,7 +71,7 @@ def test_gateway_reaction_error_does_not_acknowledge(monkeypatch):
 
 
 def test_gateway_reaction_requirements_do_not_leak_to_desktop(monkeypatch):
-    from toolsets import session_disabled_toolsets
+    from tools.toolsets import session_disabled_toolsets
 
     monkeypatch.setattr(reactions.desktop_ui, "user_enabled", lambda *a, **kw: False)
     assert registry.is_toolset_available("reactions")

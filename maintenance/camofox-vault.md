@@ -4,6 +4,7 @@ Load this unit when changing named Camofox browser accounts, vault login classif
 the browser vault fill tool, or the 1Password backends.
 
 - Fork patch identity: `vault-origin-aliases`.
+- Fork patch identity: `camofox-vault`. Protected fills bind the task's selected private browser before inspecting the page and refuse if that selection changes before the write. A stale Camofox page asks for fresh navigation and never replays the fill on another tab.
 
 ## Native Browser Extraction Boundary
 
@@ -45,7 +46,7 @@ profile-scoped credentials and guarded URL/CDP bindings use the same session.
 Do not restore retired `browser_tool_*` routing consumers during a sync.
 Contract tests: `tests/tools/test_browser_use_cli.py`
   `tests/tools/test_browser_use_harness.py`
-  `tests/tools/test_browser_real_profile.py`.
+  `tests/browser/test_browser_real_profile.py`.
 Retire this integration identity when upstream's harness preserves the same
 profile, routing, consent and vault boundaries without the fork bridge.
 
@@ -95,6 +96,10 @@ profile, routing, consent and vault boundaries without the fork bridge.
 - Vault fills support 1Password Connect and secret-safe Camofox login fills: TOTP codes are minted from Connect
   one-time-password fields, automatic 2FA is announced only when a code can really be minted, an unusable OTP field
   never hides a usable one, and upstream multi-origin metadata is preserved for Connect.
+- Report the fields left empty after the page readback. A missing requested identifier
+  makes a login partial. Explicit password-only fills can succeed with a named empty
+  identifier. Keep the returned field names free of values. The regression is
+  `tests/tools/test_browser_vault_login_missing_fields.py`.
 - Login forms inside open shadow roots (web-component inputs) are discovered and filled.
 - Service-account `op item get` passes `--vault`; the Connect read path stays ahead of the
   CLI selector.
@@ -348,8 +353,8 @@ Unsupported broader answers leave gateway requests pending and decline in the
 CLI, never recording or granting a broader authorization. The keyed acceptance
 path must not reuse the unkeyed one-shot response filter.
 
-Contract tests: `tests/tools/test_mcp_trust_approval_scope.py`,
-  `tests/gateway/test_mcp_consent_scope.py`, `tests/tools/test_mcp_trust_gating.py`.
+Contract tests: `tests/tools/mcp/test_mcp_trust_approval_scope.py`,
+  `tests/gateway/test_mcp_consent_scope.py`, `tests/tools/mcp/test_mcp_trust_gating.py`.
 
 `scripts/run_tests.sh` on `tests/tools/test_browser_camofox_accounts.py`,
 `tests/agent/test_vault_connect.py`, `tests/agent/test_vault_backends.py`,
@@ -363,7 +368,7 @@ first-429 stop and cross-process cooldown),
 `tests/tools/test_browser_vault.py`, `tests/tools/test_browser_vault_manager_card.py`,
 `tests/tools/test_browser_vault_remember.py`, and
 `tests/tools/test_vault_shadow_dom_live.py` (real headless Chrome), and for card consent
-`tests/gateway/test_mcp_consent_scope.py` and `tests/tools/test_mcp_trust_gating.py`. Check for synthetic
+`tests/gateway/test_mcp_consent_scope.py` and `tests/tools/mcp/test_mcp_trust_gating.py`. Check for synthetic
 `198.18.0.0/15` DNS answers before attributing a browser fixture failure to a regression.
 
 Direct typing classifies textbox, spinbutton, combobox and select roles through

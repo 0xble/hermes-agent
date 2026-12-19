@@ -55,7 +55,7 @@ def test_profile_stop_completes_when_it_reaches_an_adopted_managed_worker():
     worker = ManagedWorker(SimpleNamespace())
     authority = _settlement_window_authority(worker)
     assert stop_authority_turns(authority, in_process=True) == 1
-    assert _queued_controls(worker) == [{'type': 'stop'}]
+    assert _queued_controls(worker) == [{'type': 'stop', 'source': 'system'}]
     assert worker.stop_cause == 'Profile stopping'
     assert authority.pending_stops == {}
 

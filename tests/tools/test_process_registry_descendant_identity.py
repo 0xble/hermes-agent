@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 @pytest.mark.platforms("posix")
@@ -54,10 +54,10 @@ def test_bounded_kill_validates_descendant_identity_before_signaling(
     # fingerprints, without depending on whichever process owns host PID 200.
     monkeypatch.setattr(ProcessRegistry, "_is_host_pid_alive", staticmethod(lambda _pid: True))
     monkeypatch.setattr(ProcessRegistry, "_safe_host_start_time", staticmethod(start_time))
-    monkeypatch.setattr("tools.process_registry.os.getpgid", lambda pid: pid)
-    monkeypatch.setattr("tools.process_registry.os.getpgrp", lambda: 999)
-    with patch("tools.process_registry.os.kill") as kill, \
-         patch("tools.process_registry.os.killpg", side_effect=signal_group) as killpg:
+    monkeypatch.setattr("terminal_backends.process_registry.os.getpgid", lambda pid: pid)
+    monkeypatch.setattr("terminal_backends.process_registry.os.getpgrp", lambda: 999)
+    with patch("terminal_backends.process_registry.os.kill") as kill, \
+         patch("terminal_backends.process_registry.os.killpg", side_effect=signal_group) as killpg:
         assert registry.kill_all(deadline=time.monotonic() + 2.0) == 1
     assert child_probes > matching_child_probes
     assert [call.args for call in killpg.call_args_list if call.args[0] == 200] == (

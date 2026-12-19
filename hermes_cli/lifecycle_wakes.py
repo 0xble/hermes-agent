@@ -49,13 +49,13 @@ def record_stall(*, session_key: str, session_id: str, section: str, message: st
                 existing = {}
             if now - float(existing.get("created_at") or 0) < REWAKE_AFTER_SECONDS:
                 return False
-        db.set_meta(key, json.dumps({
+        conn.set(key, json.dumps({
             "key": key, "session_key": session_key, "session_id": session_id, "section": section,
             "message": str(message), "created_at": now, "settled": None,
-        }, ensure_ascii=False), cursor=conn)
+        }, ensure_ascii=False))
         return True
 
-    return bool(db._execute_write(write))
+    return bool(db.state_meta.transaction(write))
 
 
 def pending() -> list[dict[str, Any]]:
@@ -64,7 +64,7 @@ def pending() -> list[dict[str, Any]]:
     if db is None:
         return []
     out, stale, now = [], [], time.time()
-    for key, raw in db.list_meta_prefix(_PREFIX):
+    for key, raw in [(_e.key, _e.value) for _e in db.state_meta.list_prefix(_PREFIX)]:
         try:
             record = json.loads(raw)
         except (TypeError, ValueError):
@@ -76,7 +76,7 @@ def pending() -> list[dict[str, Any]]:
             continue
         out.append(record)
     if stale:
-        db._execute_write(lambda conn: conn.executemany(
+        db.state_meta.transaction(lambda conn: conn.executemany(
             "DELETE FROM state_meta WHERE key = ?", [(key,) for key in stale]))
     return out
 
@@ -93,10 +93,10 @@ def settle(key: str, outcome: str) -> Optional[dict[str, Any]]:
             return None
         record = json.loads(row[0])
         record["settled"] = outcome
-        db.set_meta(key, json.dumps(record, ensure_ascii=False), cursor=conn)
+        conn.set(key, json.dumps(record, ensure_ascii=False))
         return record
 
-    return db._execute_write(write)
+    return db.state_meta.transaction(write)
 
 
 def is_undeliverable(record: dict[str, Any]) -> bool:

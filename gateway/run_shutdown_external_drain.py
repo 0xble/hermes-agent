@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from gateway.zero_cut_handover_drain import handover_owns_external_drain
 
 logger = logging.getLogger("gateway.run")
 
@@ -27,9 +26,6 @@ class GatewayShutdownExternalDrainMixin:
     def _exit_external_drain(self) -> None:
         """Cancel external drain without resurrecting a stopping gateway."""
         if not self._external_drain_active:
-            return
-        if handover_owns_external_drain(self):
-            # The handover owns shared quiescence until it fails or becomes a real shutdown.
             return
         self._external_drain_active = False
         if self._draining or not self._running:

@@ -22,12 +22,16 @@ def restart_macos_launchd_gateways(
             failed_or_stale_units.append("launchd (listing failed)")
             return
     from hermes_cli.update_cmd_posix_pause import already_restarted, is_left_pending
-    from hermes_cli.update_cmd_fleet_handover import restart_invoking_gateway
     current_label = get_launchd_label()
     resumed = already_restarted()["labels"]  # paused for the update, restarted on the new code
-    protected_handover_labels = restart_invoking_gateway(
-        restarted_services, failed_or_stale_units, current_label, resumed, acknowledged_label,
-        self_restart_pending=self_restart_pending)
+    if acknowledged_label == current_label:
+        # The release transaction already booted this exact label and the new gateway acknowledged its loaded root.
+        restarted_services.append(acknowledged_label)
+    elif current_label not in resumed:
+        restarted, failed = fleet._restart_launchd_gateway_after_update(
+            supervision_verify=True, self_restart_pending=self_restart_pending)
+        restarted_services.extend(restarted)
+        failed_or_stale_units.extend(failed)
 
     derived_labels = launchd_gateway_labels_for_install()
     # Units labelled before the profile-name suffix scheme (ai.hermes.gateway-<hash>) are invisible
@@ -48,7 +52,7 @@ def restart_macos_launchd_gateways(
         print(f"  ↻ legacy-labelled units of this install join the restart: {', '.join(legacy_labels)}")
     from hermes_cli.update_fleet_scope import launchd_label_skip_notice
     for label in derived_labels + legacy_labels:
-        if label == current_label or label in resumed or label in protected_handover_labels:
+        if label == current_label or label in resumed:
             continue
         # Labels are account-global: root B's default profile derives the same bare label root A
         # installed. A plist pinning a foreign HERMES_HOME, or launching another checkout, is another

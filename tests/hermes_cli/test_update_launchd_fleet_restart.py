@@ -827,6 +827,12 @@ class TestLegacyLaunchdLabelsForInstall:
         _write_launchd_plist(agents, "ai.hermes.gateway-5db8084b", argv=[venv_python], hermes_home=tmp_path / "other-root" / "profiles" / "gopod")
         _write_launchd_plist(agents, "ai.hermes.gateway-nohome", argv=[venv_python])  # no pinned home: unattributable
         _write_launchd_plist(agents, "ai.hermes.gateway-broken", raw="not a plist at all")
+        # The old secondary plist can still pin this installation. Never restart it as a legacy gateway.
+        import plistlib
+        secondary = _write_launchd_plist(agents, "ai.hermes.gateway.b", argv=[venv_python], hermes_home=root)
+        data = plistlib.loads(secondary.read_bytes())
+        data["EnvironmentVariables"]["HERMES_GATEWAY_SLOT"] = "b"
+        secondary.write_bytes(plistlib.dumps(data))
         assert gw.legacy_launchd_labels_for_install(exclude={"ai.hermes.gateway-gopod", "ai.hermes.gateway"}) == [
             "ai.hermes.gateway-1a2b3c4d", "ai.hermes.gateway-398559f7",
         ]

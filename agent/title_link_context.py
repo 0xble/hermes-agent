@@ -89,7 +89,7 @@ def link_fetch_refusal(url: str) -> Optional[str]:
         return "scheme"
     if parts.username or parts.password:
         return "embedded credentials"
-    from tools.url_safety import sensitive_query_param_name
+    from utils.url_safety import sensitive_query_param_name
     if sensitive_query_param_name(url):
         return "credential-named query parameter"
     for segment in unquote(parts.path).split("/"):
@@ -111,7 +111,7 @@ def _allowed(url: str) -> bool:
     if check_website_access(url) is not None:
         logger.debug("Title link context skipped (website policy): %s", _redact(url))
         return False
-    from tools.url_safety import is_safe_url
+    from utils.url_safety import is_safe_url
     if not is_safe_url(url, allow_private=False):
         logger.debug("Title link context skipped (non-public address): %s", _redact(url))
         return False
@@ -226,7 +226,7 @@ def fetch_link_metadata(url: str, *, budget: float = LINK_FETCH_BUDGET_SECONDS, 
     """
     try:
         import httpx
-        from tools.url_safety import create_ssrf_safe_client, normalize_url_for_request
+        from utils.url_safety import create_ssrf_safe_client, normalize_url_for_request
     except Exception:
         logger.debug("Title link context unavailable (httpx or url_safety import failed)", exc_info=True)
         return None

@@ -222,9 +222,12 @@ def test_retired_handover_keys_are_ignored(homes):
         "  forward_only_handover:\n"
         "    enabled: false\n"
         "  overlap_handover:\n"
-        "    enabled: false\n",
+        "    enabled: false\n"
+        "  zero_cut_handover:\n"
+        "    enabled: true\n",
         encoding="utf-8",
     )
     config = load_gateway_config()
     assert not hasattr(config, "forward_only_handover_enabled")
     assert not hasattr(config, "overlap_handover_enabled")
+    assert not hasattr(config, "zero_cut_handover_enabled")

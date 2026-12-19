@@ -26,7 +26,7 @@ lock. Otherwise the cached exception acquires and retains each caller's frames.
 Existing waiters keep their worker reference, and a replacement worker is never
 cleared. The original exception and fail-open behavior are unchanged.
 
-Proof: `scripts/run_tests.sh tests/hermes_state/test_darwin_scan_bounds.py tests/hermes_state/test_state_db_darwin_fd_scan_hang.py tests/hermes_state/test_deleted_wal_generation_guard.py tests/hermes_state/test_session_db_read_conn_pool.py`.
+Proof: `scripts/run_tests.sh tests/persistence_sqlite/core/test_darwin_scan_bounds.py tests/persistence_sqlite/core/test_state_db_darwin_fd_scan_hang.py tests/persistence_sqlite/core/test_deleted_wal_generation_guard.py tests/hermes_state/test_session_db_read_conn_pool.py`.
 The tests cover one worker under concurrent blocked probes, recovery, a newly
 retired self-held sidecar during cooldown, native descriptor identity, WAL
 preservation through normal process exit, and caller-frame release after scan
@@ -37,4 +37,4 @@ when a selected released upstream version preserves bounded worker count and
 in-process detection during a blocked foreign scan. Revert the commit carrying
 `Fork-Patch: state-db-bounded-holder-scan` to restore per-open enumeration.
 
-Contract tests: `tests/hermes_state/test_darwin_scan_bounds.py`, `tests/hermes_state/test_state_db_darwin_fd_scan_hang.py`, `tests/hermes_state/test_deleted_wal_generation_guard.py`.
+Contract tests: `tests/persistence_sqlite/core/test_darwin_scan_bounds.py`, `tests/persistence_sqlite/core/test_state_db_darwin_fd_scan_hang.py`, `tests/persistence_sqlite/core/test_deleted_wal_generation_guard.py`.

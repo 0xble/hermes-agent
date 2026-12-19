@@ -36,6 +36,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, List, Optional, Tuple
+from agent.subagents.auto_resume import waiting_on_resume
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ class RetrySweepDeferred(list):
 
 def _ad():
     """Late import: the ledger connection helpers live with the async registry."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
 
     return async_delegation
 
@@ -125,7 +126,6 @@ def _batch_recovery_candidates(record: dict[str, Any]) -> list[dict[str, Any]]:
     result = record.get("result") or {}
     recorded = {entry.get("task_index"): entry for entry in result.get("results") or []
                 if isinstance(entry, dict) and isinstance(entry.get("task_index"), int)}
-    from tools.delegate_tool_auto_resume import waiting_on_resume
     candidates = []
     for index in indexes:
         entry = recorded.get(index) or {}
@@ -284,7 +284,6 @@ def _eligibility(record: dict[str, Any]) -> Optional[str]:
     # Successes and ambiguous/multi-child evidence must never be replayed.
     if results and not _unfinished_scalar_result(task, results):
         return INELIGIBLE_PARTIAL
-    from tools.delegate_tool_auto_resume import waiting_on_resume
     if waiting_on_resume((results or [record["result"]])[0]):
         # The child's stop promised an automatic resume, and the scheduler (not this one-shot claim) continues it,
         # under a new id once it starts. A recovery brief here would dispatch a duplicate beside that run.
@@ -420,7 +419,7 @@ AUTO_RESUME_NOTICE_OPEN = "[IMPORTANT: An interrupted single-task background del
 
 def build_auto_resume_notice(record: dict[str, Any]) -> str:
     """Build a bounded parent instruction; never include task context or credentials."""
-    from tools.process_registry_notifications import PROCESS_NOTIFICATION_END
+    from agent.completion_notices.rendering import PROCESS_NOTIFICATION_END
     delegation_id = str(record.get("delegation_id") or "")
     return (
         AUTO_RESUME_NOTICE_OPEN + "is eligible for conservative recovery. "
@@ -817,9 +816,8 @@ def classify_outcome(record: dict[str, Any]) -> tuple[str, str]:
     if not (record["parent_session_id"] or record["origin_session_id"]):
         return RETRY_NONE, "stateless origin"  # cron/one-shot: no chat owns a recovery
     results = _child_results(record)
-    from tools.delegate_tool_auto_resume import waiting_on_resume
     if all(waiting_on_resume(r) for r in results or [record["result"]]):
-        # Every child's stop promised an automatic resume (delegate_tool_auto_resume). The scheduler owes the parent
+        # Every child's stop promised an automatic resume (agent.subagents.auto_resume). The scheduler owes the parent
         # one report per promised child, the resumed run's result or one give-up failure (its own ledger row), whether
         # the promise lapses, is turned off or never starts. That is the one recovery: a retry notice here would make
         # the parent re-dispatch the same work beside it.
@@ -1536,6 +1534,13 @@ def _when(ts: Optional[float]) -> str:
     return time.strftime("%H:%M", time.localtime(ts)) if ts else "soon"
 
 
+def retry_will_run(plan: Optional[dict[str, Any]]) -> bool:
+    """True when Hermes itself will rerun this work, so the failure needs no report to the user. A cut
+    by a trusted restart is only offered to the parent (``retry_note``), never rerun automatically."""
+    return bool(plan and plan["retry_state"] == RETRY_SCHEDULED
+                and not (plan.get("cut_reason") and is_trusted_restart_cut(plan.get("cut_reason"))))
+
+
 def retry_note(plan: Optional[dict[str, Any]]) -> str:
     """One line for the completion notice so the parent does not dispatch a duplicate (R5)."""
     if not plan:
@@ -1556,7 +1561,7 @@ def retry_note(plan: Optional[dict[str, Any]]) -> str:
 
 def build_retry_notice(record: dict[str, Any]) -> str:
     from agent.promise_stop import FOLLOWUP_TIMING_FALLBACK
-    from tools.process_registry_notifications import PROCESS_NOTIFICATION_END
+    from agent.completion_notices.rendering import PROCESS_NOTIFICATION_END
     did = record["delegation_id"]
     attempt = record["retry_attempt"] + 1
     reprompt = record["retry_notices"] >= 1

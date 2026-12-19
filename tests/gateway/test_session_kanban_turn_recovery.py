@@ -40,7 +40,9 @@ class _Agent:
         self.api_mode = "chat_completions"
         self.provider = "custom:openai-proxy"
         self.base_url = "https://proxy.example.test/v1"
-        self.classes.append(apply_turn_request_class(self, {})["extra_headers"][HEADER])
+        # The shared agent also runs in steer tests without an ambient proxy route.
+        with _proxy_config():
+            self.classes.append(apply_turn_request_class(self, {})["extra_headers"][HEADER])
         return self.results.pop(0)
 
 
@@ -105,21 +107,6 @@ def test_request_class_for_kanban_goal_turns_does_not_leak(tmp_path, monkeypatch
     assert bound_turn_origin() == "unknown"
 
 
-def test_goal_judge_outage_is_a_transient_requeue_not_a_clean_exit(tmp_path, monkeypatch):
-    path, context, frame = _claimed_frame(tmp_path, monkeypatch, goal_mode=True)
-    monkeypatch.setattr("hermes_cli.goals.run_kanban_goal_loop", lambda **kw: {
-        "outcome": "stopped", "reason": "judge transport failure", "turns": 1,
-    })
-    agent = _Agent([{"completed": True, "final_response": "the next run can complete this"}])
-
-    with _proxy_config():
-        result = session_kanban.run_worker_turns(agent, frame, [])
-
-    assert result["failed"] is True
-    assert result["failure_reason"] == "judge_unavailable"
-    assert session_kanban.worker_exit_code(path, context) == kb.KANBAN_RATE_LIMIT_EXIT_CODE
-
-
 def test_operator_prompt_on_a_live_card_session_stays_interactive(tmp_path, monkeypatch):
     # An attached operator's prompt reaches the worker with the same frozen opt-in, but no
     # dispatcher marker: a person is waiting on it, so it must not be paced as background.
@@ -151,10 +138,10 @@ def test_a_goal_continuation_that_fails_to_save_records_the_storage_failure(tmp_
     effects must still reach the attempt's result, not the first turn's clean exit."""
     import pytest
     from agent.runtime_session_store import WorkerPersistenceError
-    from hermes_cli import goals
+    from hermes_cli.goals import kanban_loop
 
     path, context, frame = _claimed_frame(tmp_path, monkeypatch, goal_mode=True)
-    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "more", False, False, False))
+    monkeypatch.setattr(kanban_loop, "judge_goal", lambda *a, **k: ("continue", "more", False, False, False))
     agent = _Agent([{"completed": True, "final_response": "first"}])
     first = agent.run_conversation
 

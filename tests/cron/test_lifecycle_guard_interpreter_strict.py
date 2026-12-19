@@ -27,6 +27,21 @@ def test_direct_script_references_are_strict(tmp_path, shebang):
     assert refusal is not None and str(blocked) in refusal
 
 
+def test_interpreter_data_read_does_not_excuse_an_execution(tmp_path):
+    target = tmp_path / "report"
+    target.write_text("# pad\n" * 200_000)
+    tool = tmp_path / "tool"
+    tool.write_text(f'#!/usr/bin/env python3\nopen("{target}").read()\n')
+    tool.chmod(0o755)
+    assert scan_gateway_lifecycle(str(tool)) == (False, None)
+
+    tool.write_text(f"#!/usr/bin/env python3\nbash {target}\n")
+    assert scan_gateway_lifecycle(str(tool))[0] is True
+    target.chmod(0o755)
+    tool.write_text(f'#!/usr/bin/env python3\nimport os\nos.system("{target}")\n')
+    assert scan_gateway_lifecycle(str(tool))[0] is True
+
+
 @pytest.mark.parametrize("shell_name", ["tcsh", "csh"])
 def test_interpreter_named_python3_by_shell_symlink_is_strict(tmp_path_factory, shell_name):
     root = tmp_path_factory.mktemp("lg")

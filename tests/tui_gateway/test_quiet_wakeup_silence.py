@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 import tui_gateway.server as srv
 from hermes_cli.cli_chat_turn_mixin import CLIChatTurnMixin
 from hermes_cli.heartbeat import HEARTBEAT_PROMPT_TEMPLATE
-from hermes_cli.goals import CONTINUATION_PROMPT_TEMPLATE, GOAL_GATE_FAILED_PREFIX
+from hermes_cli.goals.manager import CONTINUATION_PROMPT_TEMPLATE, GOAL_GATE_FAILED_PREFIX
 from hermes_cli.loops import WAKEUP_PROMPT_TEMPLATE, WAKEUP_PROMPT_WITH_UNTIL_TEMPLATE, is_quiet_wakeup_prompt
 
 LOOP_WAKEUP = WAKEUP_PROMPT_TEMPLATE.format(tick=2, cadence=" · every 5m", prompt="check the queue")
@@ -239,13 +239,15 @@ def _cli_streaming_tts_turn(monkeypatch, *, quiet, chunks):
     import threading
     from cli import _ChatTurn
     from tools import tts_tool
-    import tools.tts_tool_speaker as tts_speaker
+    from speech.synthesis import speaker as tts_speaker
 
     monkeypatch.setattr(tts_tool, "_import_sounddevice", lambda: None)
     monkeypatch.setattr(tts_tool, "check_tts_requirements", lambda: True)
     monkeypatch.setattr(tts_speaker, "stream_tts_to_speaker", lambda *a, **k: None)
     stub = _RenderStub(quiet=quiet)
     stub._voice_mode, stub._voice_tts, stub.streaming_enabled = False, True, True
+    stub._voice_realtime_supervisor_active = lambda: False
+    stub._voice_report_tts_failure = lambda *_a, **_kw: None
     stub._voice_tts_done, stub._voice_last_tts_text = threading.Event(), ""
     stub._prompt_start_time = None
     stub._flush_stream = lambda: None

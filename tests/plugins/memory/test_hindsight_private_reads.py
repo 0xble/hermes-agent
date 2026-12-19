@@ -395,7 +395,7 @@ def test_queued_private_prefetch_never_takes_the_public_route_after_off(provider
     assert provider.prefetch("next public turn") == ""
 
 
-def test_public_retains_survive_entering_incognito(provider):
+def test_pending_retains_survive_switch_to_read_only(provider):
     """Queued and buffered public turns still reach Hindsight; private turns never do."""
     release = threading.Event()
     public = _RecordingPublicClient(hold=release)

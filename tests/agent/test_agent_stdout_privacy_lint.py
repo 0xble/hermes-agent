@@ -32,9 +32,11 @@ ALLOWED = {
     ('agent/agent_init.py', '_init_moa_client'): ('startup, non-quiet only: preset name', frozenset({
         "f'🤖 AI Agent initialized with MoA preset: {agent",
     })),
-    ('agent/agent_init.py', '_init_openai_client'): ('startup, non-quiet only: model and base URL', frozenset({
-        "f'🔗 Using custom base URL: {base_url}'",
+    ('agent/agent_init.py', '_init_openai_client'): ('startup, non-quiet only: preset name', frozenset({
         "f'🤖 AI Agent initialized with MoA preset: {agent",
+    })),
+    ('agent/agent_init.py', '_construct_openai_client'): ('startup, non-quiet only: model and base URL', frozenset({
+        "f'🔗 Using custom base URL: {base_url}'",
         "f'🤖 AI Agent initialized with model: {agent.mode",
     })),
     ('agent/agent_init.py', '_load_tools'): ('startup, non-quiet only: tool and toolset names', frozenset({
@@ -43,7 +45,7 @@ ALLOWED = {
         'f"   ✅ Enabled toolsets: {\', \'.join(enabled_tool',
         'f"   ❌ Disabled toolsets: {\', \'.join(disabled_to',
         'f"🛠️  Loaded {len(agent.tools)} tools: {\', \'.joi',
-        "f'💾 Prompt caching: ENABLED ({source}, {agent._c",
+        "f'💾 Prompt caching: ENABLED ({source}, {ttl} TTL",
     })),
     ('agent/agent_init.py', '_print_key_banner'): ('startup, non-quiet only: masked credential label', frozenset({
         "'⚠️  Warning: API key appears invalid or missing",

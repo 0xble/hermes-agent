@@ -17,8 +17,8 @@ from unittest.mock import patch
 import pytest
 
 from gateway.platforms.event import MessageEvent, MessageType
-from hermes_cli import goals
-from hermes_cli.goals import GoalManager
+from hermes_cli.goals import manager as goals
+from hermes_cli.goals.manager import GoalManager
 from tests.gateway.test_goal_continuation_silence import _runner_with_goal
 from tests.gateway.test_goal_continuation_drain import hermes_home as _hermes_home_fixture
 hermes_home = _hermes_home_fixture
@@ -118,7 +118,7 @@ async def test_same_reason_after_wait_lift_and_reload_is_not_reposted(hermes_hom
             # A new interpreter must retain the same identity after restart.
             await asyncio.to_thread(subprocess.run,
                 [sys.executable, "-c",
-                 "import sys; from hermes_cli.goals import GoalManager; "
+                 "import sys; from hermes_cli.goals.manager import GoalManager; "
                  "m=GoalManager(sys.argv[1]); assert not m.is_parked(); "
                  "assert m.state.last_continuation_notice_key == sys.argv[2]",
                  entry.session_id, original_key],
@@ -222,7 +222,7 @@ async def test_silent_continue_repark_keeps_notice_identity_after_db_reload(herm
         # Prove the durable identity in an actual fresh interpreter too.
         await asyncio.to_thread(subprocess.run,
             [sys.executable, "-c",
-             "import sys; from hermes_cli.goals import GoalManager; "
+             "import sys; from hermes_cli.goals.manager import GoalManager; "
              "m=GoalManager(sys.argv[1]); assert m.is_parked(); "
              "assert m.state.last_wait_notice_key == sys.argv[2]",
              entry.session_id, original_key], check=True, capture_output=True, text=True,

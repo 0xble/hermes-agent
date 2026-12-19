@@ -73,9 +73,7 @@ async def test_restart_marker_from_secondary_session_notifies_via_its_own_bot(tm
     assert r.adapters[Platform.TELEGRAM].sent == []
 
 
-@pytest.mark.asyncio
-async def test_loop_wakeup_from_secondary_route_fires_through_its_own_bot(monkeypatch):
-    from agent import estop
+def _stub_routed_loop(monkeypatch):
     from hermes_cli import loops
 
     fired = []
@@ -89,7 +87,7 @@ async def test_loop_wakeup_from_secondary_route_fires_through_its_own_bot(monkey
         def is_due(self, now):
             return True
 
-        def fire_tick(self, run_generation=0, *, can_claim=None):
+        def fire_tick(self, run_generation=0, *, can_claim=None, queued=False):
             # Mirrors LoopManager.fire_tick: admission claims only while the gateway still owns the run.
             if can_claim is not None and not can_claim():
                 return None
@@ -104,8 +102,18 @@ async def test_loop_wakeup_from_secondary_route_fires_through_its_own_bot(monkey
     # The fake manager stores no loop row; this test covers bot routing, not the tick fence.
     from hermes_cli import session_controls
     monkeypatch.setattr(session_controls, "loop_wake_is_current", lambda *_a, **_k: True)
+    return fired
+
+
+@pytest.mark.asyncio
+async def test_loop_wakeup_from_secondary_route_fires_through_its_own_bot(monkeypatch):
+    from agent import estop
+
+    fired = _stub_routed_loop(monkeypatch)
     r = _runner()
+    r.config.multiplex_profiles = True  # secondary profiles are served only by a multiplexing gateway
     r._running = True
+    r._is_user_authorized_for_source = lambda source: True  # the loop's sender is still allowed
     route = {"platform": "telegram", "chat_id": "42", "chat_type": "dm", "user_id": "42", "profile": "sec"}
     state = SimpleNamespace(awaiting_response=False, next_due_at=0, route=route, interval_seconds=60.0)
 
@@ -125,6 +133,39 @@ async def test_loop_wakeup_from_secondary_route_fires_through_its_own_bot(monkey
     assert r.adapters[Platform.TELEGRAM].handled == []
     assert fired == [1]  # resume: the held tick fires once; the bot-less route never claims one
 
+
+
+@pytest.mark.asyncio
+async def test_routed_loop_wakeup_answers_through_the_bot_that_received_the_chat(monkeypatch, tmp_path):
+    """A shared (primary) bot routed this chat into ``sec``, which owns a bot of its own: the restored
+    source names the receiving bot, so the wakeup goes through it, not ``sec``'s (the authority
+    refuses an admission whose adapter differs from the route's)."""
+    from gateway.session_identity import restore_identity
+
+    _stub_routed_loop(monkeypatch)
+    from gateway.profile_routing import parse_profile_routes
+
+    r = _runner()
+    r.config.multiplex_profiles = True
+    r.config.profile_routes = parse_profile_routes(
+        [{"name": "to-sec", "platform": "telegram", "chat_id": "42", "profile": "sec"}])  # the default bot's route
+    r._running = True
+    r._is_user_authorized_for_source = lambda source: True
+    r._resolve_profile_home_for_source = lambda source: tmp_path / "sec"
+
+    def restored(fields):
+        source = SessionSource(platform=Platform.TELEGRAM, chat_id=fields["chat_id"], chat_type="dm",
+                               user_id=fields["user_id"], profile="sec")
+        restore_identity(source, runner=r, transport_profile="default")  # persisted at ingress
+        return source
+
+    r._build_process_event_source = restored
+    route = {"platform": "telegram", "chat_id": "42", "chat_type": "dm", "user_id": "42", "profile": "sec"}
+    await r._loop_wakeup_fire_one("sid", SimpleNamespace(awaiting_response=False, next_due_at=0, route=route, interval_seconds=60.0),
+                                  1e12, set())
+
+    assert r.adapters[Platform.TELEGRAM].handled == ["tick"]
+    assert r._profile_adapters["sec"][Platform.TELEGRAM].handled == []
 
 def _home_config(platform: Platform, chat_id: str, *, notify: bool = True) -> GatewayConfig:
     return GatewayConfig(platforms={platform: PlatformConfig(

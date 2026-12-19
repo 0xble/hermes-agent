@@ -30,8 +30,7 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
 
     # Bust the goal-module DB cache so it re-resolves HERMES_HOME.
-    from hermes_cli import goals
-
+    from hermes_cli.goals import manager as goals
     goals._DB_CACHE.clear()
     yield home
     goals._DB_CACHE.clear()
@@ -223,7 +222,7 @@ def test_successful_goal_turn_accepts_only_valid_completion_outcomes(
 # ── command.dispatch /goal ────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("configured,expected", [(0, 0), (7, 7), (-1, 20), ("invalid", 20), (None, 20)])
+@pytest.mark.parametrize("configured,expected", [(0, 0), (7, 7), (-1, 250), ("invalid", 250), (None, 250)])
 def test_goal_budget_flows_through_command_and_prompt_manager(
     server, session, hermes_home, configured, expected,
 ):
@@ -254,7 +253,7 @@ def _exhaust_budget(session_key: str, goal_text: str = "finish the benchmark"):
     mgr = GoalManager(session_key)
     mgr.set(goal_text, max_turns=1)
     with patch(
-        "hermes_cli.goals.judge_goal",
+        "hermes_cli.goals.manager.judge_goal",
         return_value=("continue", "needs more steps", False, None, False),
     ):
         decision = mgr.evaluate_after_turn("worked a bit")
@@ -589,7 +588,7 @@ def _blocked_goal(session_key: str):
     mgr = GoalManager(session_key)
     mgr.set("run both agent sessions end to end")
     with patch(
-        "hermes_cli.goals.judge_goal",
+        "hermes_cli.goals.manager.judge_goal",
         return_value=("blocked", "the irreversible no-delete constraint would be breached", False, None, False),
     ):
         decision = mgr.evaluate_after_turn("Can I use your login for the tests?")
@@ -625,7 +624,7 @@ def test_user_message_after_blocked_pause_continues_the_goal(server, turn_env, m
 
     verdicts = iter([("continue", "session B still pending", False, None, False),
                      ("done", "both sessions verified", False, None, False)])
-    monkeypatch.setattr("hermes_cli.goals.judge_goal", lambda *a, **k: next(verdicts))
+    monkeypatch.setattr("hermes_cli.goals.manager.judge_goal", lambda *a, **k: next(verdicts))
     agent = types.SimpleNamespace(
         session_id=session_key, run_conversation=run_conversation, clear_interrupt=lambda: None)
     session = _turn_session(agent, session_key)
@@ -675,7 +674,7 @@ def test_recovery_is_not_conditional_on_a_successful_reply(
     session["profile_home"] = str(secondary)
     with server._session_profile_runtime_scope(session):
         _blocked_goal(session_key)
-    monkeypatch.setattr("hermes_cli.goals.judge_goal",
+    monkeypatch.setattr("hermes_cli.goals.manager.judge_goal",
                         lambda *a, **k: pytest.fail("failed or user-paused turns must not be judged"))
 
     server._run_prompt_submit("rid", "sid", session, "I fixed it, continue.", user_turn=True)
@@ -704,7 +703,7 @@ def test_synthetic_turn_does_not_reactivate_a_blocked_goal(server, turn_env, mon
         return {"final_response": "noted the background result"}
 
     monkeypatch.setattr(
-        "hermes_cli.goals.judge_goal",
+        "hermes_cli.goals.manager.judge_goal",
         lambda *a, **k: pytest.fail("a paused goal must not be judged"))
     agent = types.SimpleNamespace(
         session_id=session_key, run_conversation=run_conversation, clear_interrupt=lambda: None)
@@ -764,7 +763,7 @@ def test_prompt_submit_rpc_marks_turn_as_user_turn(server, session, monkeypatch)
 @pytest.mark.parametrize("isolated", [False, True])
 @pytest.mark.parametrize("origin", ["hidden", "relay"])
 def test_queued_non_user_does_not_become_a_user_answer(server, session, monkeypatch, isolated, origin):
-    from tools.bot_relay import DeliveryAuthor
+    from bots.relay import DeliveryAuthor
 
     sid, _, record = session
     record["running"] = True
@@ -797,12 +796,9 @@ def test_queued_non_user_does_not_become_a_user_answer(server, session, monkeypa
 def test_goal_draft_uses_session_profile_without_blocking_rpc_reader(
     server, session, monkeypatch, tmp_path, method,
 ):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from hermes_constants import get_hermes_home
-    import hermes_state
 
-    # Restore call-time profile resolution; conftest pins this constant to one DB.
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     sid, key, record = session
     secondary = tmp_path / "secondary"
     secondary.mkdir()
@@ -823,7 +819,7 @@ def test_goal_draft_uses_session_profile_without_blocking_rpc_reader(
             replied.set()
         return True
 
-    monkeypatch.setattr(goals, "draft_contract", draft)
+    monkeypatch.setattr("hermes_cli.goals.draft_contract", draft)
     transport = types.SimpleNamespace(write=write)
     params = {"session_id": sid, "name": "goal", "arg": "draft profile objective"}
     if method == "slash.exec":
@@ -872,14 +868,16 @@ def test_isolated_submit_keeps_preview_separate_from_user_provenance(server, ses
 def test_user_turn_completes_over_a_corrupt_goal_row(server, turn_env, monkeypatch):
     """Regression for the PR #551 review: an unreadable goal row errored every TUI user turn."""
     session_key = "goal-corrupt-row"
-    goals._get_session_db().set_meta(f"goal:{session_key}", "{corrupt")
+    store = goals._get_session_db()
+    assert store is not None
+    store.state_meta.set(f"goal:{session_key}", "{corrupt")
     seen = []
 
     def run_conversation(message, **_kwargs):
         seen.append(message)
         return {"final_response": "Answered."}
 
-    monkeypatch.setattr("hermes_cli.goals.judge_goal", lambda *a, **k: pytest.fail("never judged"))
+    monkeypatch.setattr("hermes_cli.goals.manager.judge_goal", lambda *a, **k: pytest.fail("never judged"))
     agent = types.SimpleNamespace(
         session_id=session_key, run_conversation=run_conversation, clear_interrupt=lambda: None)
 
@@ -888,4 +886,4 @@ def test_user_turn_completes_over_a_corrupt_goal_row(server, turn_env, monkeypat
     assert seen == ["hello"]
     assert not [event for event, _sid, _payload in turn_env if event == "error"]
     assert any(event == "message.complete" for event, _sid, _payload in turn_env)
-    assert goals._get_session_db().get_meta(f"goal:{session_key}") == "{corrupt"
+    assert store.state_meta.get(f"goal:{session_key}") == "{corrupt"

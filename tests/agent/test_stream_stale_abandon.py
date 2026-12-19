@@ -277,13 +277,36 @@ def test_abandon_joins_the_worker_for_relay_teardown_like_stop(wedged, monkeypat
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-@pytest.mark.parametrize("stale,cap", [("inf", "1"), ("0.3", "0.3")], ids=["stale_off", "cap_at_stale"])
-def test_wedged_worker_under_the_lifetime_cap_is_abandoned_once(wedged, monkeypatch, tmp_path, caplog, stale, cap):
+@pytest.mark.parametrize("stale,cap,slow_notice", [
+    pytest.param("inf", "1", False, id="stale_off"),
+    pytest.param("0.3", "0.3", False, id="cap_at_stale"),
+    pytest.param("0.3", "0.3", True, id="slow_reconnect_notice"),
+])
+def test_wedged_worker_under_the_lifetime_cap_is_abandoned_once(
+    wedged, monkeypatch, tmp_path, caplog, stale, cap, slow_notice,
+):
     """agent.stream_max_lifetime kills that cannot unwind the worker get the same give-up as
     stale kills: with the stale detector off, the cap alone must still end the turn. With the
     cap at the stale timeout both checks fire on the same tick; one silent window is one kill,
     and the call is abandoned once, with the stale error (no chunk ever arrived)."""
     from agent.stream_max_lifetime import StreamLifetimeExceeded
+
+    if slow_notice:
+        # Advancing both clocks while a reconnect notice is being displayed must
+        # not charge the same poll twice, even if a full timeout has passed.
+        import time
+        from agent import stream_max_lifetime
+
+        offset = 0.0
+        clock = SimpleNamespace(time=lambda: time.time() + offset)
+
+        def notice(*args, **kwargs):
+            nonlocal offset
+            offset += 1.0
+
+        monkeypatch.setattr(monitor, "time", clock)
+        monkeypatch.setattr(stream_max_lifetime, "time", clock)
+        monkeypatch.setattr(wedged, "_emit_diagnostic_wait", notice)
 
     monkeypatch.setenv("HERMES_STREAM_STALE_TIMEOUT", stale)
     (tmp_path / "config.yaml").write_text(f"agent:\n  stream_max_lifetime: {cap}\n")

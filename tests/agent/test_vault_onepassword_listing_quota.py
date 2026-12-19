@@ -113,8 +113,11 @@ def _fill(handle, origin):
             patch.object(browser_vault_tool, "_current_page_origin", return_value=origin), \
             patch.object(browser_vault_tool, "_eval_js",
                          return_value={"success": True, "result": json.dumps(controls)}), \
-            patch.object(browser_vault_tool, "_eval_js_secret",
-                         return_value={"success": True, "result": json.dumps({"filled": 1})}):
+            patch.object(browser_vault_tool, "_eval_js_secret", side_effect=lambda _t, expression: {
+                # The write, then the read-back that proves the page kept every targeted field.
+                "success": True, "result": json.dumps(
+                    {"landed": expression.count('"index"'), "reverted": 0, "missing": []}
+                    if "reverted" in expression else {"filled": 1})}):
         return json.loads(browser_vault_tool.browser_vault_fill(handle, task_id="quota"))
 
 

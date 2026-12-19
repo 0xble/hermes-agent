@@ -225,12 +225,13 @@ def test_replay_drops_persistence_metadata_when_content_is_rewritten():
 
 def test_timestamp_replay_persists_original_content_and_row_metadata(tmp_path):
     from agent.message_metadata import REPLAY_PERSISTED_CONTENT
-    from hermes_state import SessionDB
     from gateway.run import _build_gateway_agent_history
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session("s", "gateway")
+        seed_session(db, "s", "gateway")
         stored = [{
             "role": "user", "content": "follow up", "message_uid": "u1", "_db_row_snapshot": "snap1",
             "_db_persisted": True, "platform_message_id": "plat-9", "display_kind": "user_text",
@@ -242,11 +243,12 @@ def test_timestamp_replay_persists_original_content_and_row_metadata(tmp_path):
         assert replayed[0]["platform_message_id"] == "plat-9"
         assert replayed[0]["display_kind"] == "user_text"
         assert replayed[0]["_db_persisted"] is True
-        from agent.session_persistence import _db_flush_row
+        from agent.session_persistence import _db_flush_row, _new_message
         flush_row = _db_flush_row(object(), replayed[0], False)
         assert flush_row["content"] == "follow up"
-        db.append_messages_batch("s", replayed)
-        persisted = db.get_messages_as_conversation("s")[0]
+        # The agent's flush writes the replayed row through the same projection.
+        db.messages.append_batch("s", [_new_message(flush_row)])
+        persisted = db.messages.read_conversation("s")[0].as_openai_message()
         assert persisted["content"] == "follow up"
         assert persisted["message_id"] == "plat-9"
         assert persisted["display_kind"] == "user_text"

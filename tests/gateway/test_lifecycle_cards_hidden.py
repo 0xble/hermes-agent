@@ -8,6 +8,7 @@ import hermes_bootstrap
 
 from agent.inline_tool_executors import _goal_receipt_text
 from tests.gateway.test_goal_notices_config import runner_and_source
+from tests.fixtures.storage_seed import ensure_session
 
 
 @pytest.fixture
@@ -23,7 +24,7 @@ def hidden_home(tmp_path, monkeypatch):
     assert notice_level("goals") == notice_level("loops") == "hidden"
     goals._DB_CACHE.clear()
     db = goals._get_session_db()
-    db.create_session("target", "telegram", profile_name="default", chat_id="target",
+    ensure_session(db, "target", "telegram", profile_name="default", chat_id="target",
                       chat_type="private", session_key="agent:main:telegram:dm:target")
     yield tmp_path
     goals._DB_CACHE.clear()

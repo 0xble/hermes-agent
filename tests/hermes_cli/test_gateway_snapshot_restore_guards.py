@@ -42,6 +42,7 @@ def _corrupt_manifest(sid):
     ("restore-error", _restore_error, "manual", "fixture restore refused"),
     ("supervised", None, "systemd", "stop its systemd unit"),
     ("satellite-not-reserved", lambda sid: True, "manual", "is not served again yet: host operation is still pending"),
+    ("satellite-rejoined", lambda sid: True, "manual", "Restored state from"),
     ("invalid-id", lambda sid: False, "manual", "Snapshot not found: ../outside"),
     ("other-pid-paused", None, "manual", "Gateway refused the snapshot maintenance handoff"),
     ("satellite-unserve-error", None, "manual", "nothing was restored. Park the profile with `hermes -p state"),
@@ -98,6 +99,12 @@ def test_restore_reply_follows_the_restore_not_the_rejoin(tmp_path, monkeypatch,
     monkeypatch.setattr("hermes_cli.profiles_remove.wait_profile_unowned", lambda home: True)
     monkeypatch.setattr("hermes_cli.backup.restore_quick_snapshot",
                         restore or (lambda sid: pytest.fail("restore ran without the identified owner's handoff")))
+    if case == "satellite-rejoined":
+        def attach(session_id):
+            assert session_id == "kept"
+            assert not marker.exists()
+            return {"stored_session_id": session_id, "messages": []}
+        monkeypatch.setattr(store, "attach", attach)
 
     target = "../outside" if case == "invalid-id" else snapshot
     CLICommandsMixin._snapshot_restore(cli, ["/snapshot", "restore", target])
@@ -107,6 +114,10 @@ def test_restore_reply_follows_the_restore_not_the_rejoin(tmp_path, monkeypatch,
     if case in {"supervised", "invalid-id", "remote"}:
         assert not paused and not old.final  # refused before tearing down the viewer
         assert store.connection is old  # a remote chat keeps its connection too
+    elif case == "satellite-rejoined":
+        assert "not served again" not in out and "Reconnecting to the gateway failed" not in out
+        assert store.connection is not old and store.connection.launch_api_key == "launch-only-key"
+        assert cli.session_id == "kept" and cli.agent is None
     else:
         assert "Reconnecting to the gateway failed: permission_denied" in out
         assert store.connection is not old and store.connection.launch_api_key == "launch-only-key"

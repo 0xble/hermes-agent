@@ -4,7 +4,7 @@ Patch identity: `web-extract-direct`.
 
 ## Required behavior
 
-After the existing secret-URL, SSRF, provider-resolution and website-policy gates, fetch plain files directly with redirect-hop and connect-time SSRF checks, a 15-second timeout and 5 MB cap. Serve Hermes docs from `website/docs` without escaping that root. Preserve provider fallback, cache isolation, batch ordering, truncation and `web.extract_direct: false`.
+After the existing secret-URL, SSRF, provider-resolution and website-policy gates, fetch plain files directly with redirect-hop and connect-time SSRF checks, a 15-second timeout and 5 MB cap. Serve Hermes docs from `apps/docs/content/en` without escaping that root. Preserve provider fallback, cache isolation, batch ordering, truncation and `web.extract_direct: false`.
 
 ## Provenance and divergence
 

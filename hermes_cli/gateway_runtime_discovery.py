@@ -15,6 +15,7 @@ from typing import Literal
 import time
 
 
+
 class DiscoveryError(ValueError):
     def __init__(self, reason: str, detail: str | None = None, fix: str | None = None):
         # The stable code callers match on stays in ``reason``; ``detail`` is what the user reads,
@@ -153,7 +154,7 @@ def connect_private(home: Path, timeout: float) -> socket.socket:
     The path is validated by lstat first, but connect() follows a symlink swapped in afterwards,
     so the listening process itself is authenticated. Platforms without a peer-credential API
     (neither SO_PEERCRED nor getpeereid) fall back to the path checks alone."""
-    path = _socket_path(home)
+    path = resolve_private_socket_path(home)
     peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         peer.settimeout(timeout)
@@ -167,13 +168,28 @@ def connect_private(home: Path, timeout: float) -> socket.socket:
         raise
 
 
-def _socket_path(home: Path) -> Path:
+def resolve_private_socket_path(home: Path) -> Path:
+    """Validated control socket for ``home``; direct socket or validated pointer fallback."""
     home = Path(home).expanduser().resolve()
     _private_node(home, kind="directory", home=True)
     direct = home / "gateway.sock"
     if os.path.lexists(direct):
-        _private_node(direct, kind="socket")
+        try:
+            _private_node(direct, kind="socket")
+        except DiscoveryError as exc:
+            if exc.reason != "unsafe_control_permissions":
+                raise
+            # A mount can leave an owned, unprivate inode that cannot be removed.
+            # Only the fully validated private pointer may replace that path.
+            try:
+                return _pointer_socket_path(home)
+            except (OSError, ValueError):
+                raise exc from None
         return direct
+    return _pointer_socket_path(home)
+
+
+def _pointer_socket_path(home: Path) -> Path:
     pointer = home / "gateway.sock.path"
     # Reject non-regular metadata before a FIFO can wait for a writer.
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK  # windows-footgun: ok — POSIX socket discovery only
@@ -192,12 +208,11 @@ def _socket_path(home: Path) -> Path:
     # The owner may have a different TMPDIR (notably launchd/native apps).
     # Authenticate its private pointer and profile-specific socket name, not our
     # process-local temporary-root preference. The flat filename is the normal
-    # slot-aware fallback; the nested shape is the squat-proof escape path.
+    # fallback; the nested shape is the squat-proof escape path.
     home_hash = _home_hash(home)
-    nested_names = {f"hermes-gw-{home_hash}"}
-    flat_names = {f"hermes-gw-{home_hash}.sock"}
-    nested_fallback = target.name == "control.sock" and target.parent.name in nested_names
-    flat_fallback = target.name in flat_names
+    nested_fallback = (target.name == "control.sock"
+                       and target.parent.name == f"hermes-gw-{home_hash}")
+    flat_fallback = target.name == f"hermes-gw-{home_hash}.sock"
     if not (nested_fallback or flat_fallback):
         raise DiscoveryError("invalid_control_pointer")
     _private_node(target.parent, kind="directory")
@@ -251,17 +266,21 @@ def _identify_response(data: bytes) -> dict:
     return response["result"]
 
 
-def _private_lock(lock: Path) -> None:
+def _private_lock(lock: Path, *, repair: bool | None = None) -> None:
     """Validate ``gateway.lock``; narrow an upgraded same-owner lock to 0600 first.
 
     Main created the inode with ``open(path, "a+")`` under the umask (0644), and lock inodes are
     never replaced, so without this an upgraded home reads ``inaccessible`` forever and nothing
     auto-starts its owner. Only the mode is touched, only on a regular single-link inode this user
-    owns, through a NOFOLLOW descriptor; a foreign or non-regular node still raises."""
+    owns, through a NOFOLLOW descriptor; a foreign or non-regular node still raises. Without *repair*
+    (``gateway_lock_repair.decided``: the request's held decision, else the one for the lock's home)
+    nothing is narrowed: it raises."""
+    from hermes_cli.gateway_lock_repair import decided
+    repair = decided(lock.parent, repair)
     try:
         _private_node(lock, kind="file")
     except DiscoveryError as exc:
-        if exc.reason != "unsafe_control_permissions":
+        if exc.reason != "unsafe_control_permissions" or not repair:
             raise
         from gateway.runtime_ownership import tighten_lock_mode
         fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # windows-footgun: ok — POSIX lock only
@@ -272,13 +291,16 @@ def _private_lock(lock: Path) -> None:
         _private_node(lock, kind="file")
 
 
-def missing_owner_state(home: Path) -> Literal["starting", "absent", "inaccessible"]:
-    """A reservation before PID/control publication already excludes a new owner."""
+def missing_owner_state(home: Path, *, repair: bool | None = None) -> Literal["starting", "absent", "inaccessible"]:
+    """A reservation before PID/control publication already excludes a new owner. *repair*: as for
+    :func:`_private_lock`, decided for *home* when not passed."""
     from gateway.status import _is_gateway_runtime_lock_active_strict
+    from hermes_cli.gateway_lock_repair import decided
+    repair = decided(home, repair)
     lock = home / "gateway.lock"
     try:
         if os.name != "nt":
-            _private_lock(lock)
+            _private_lock(lock, repair=repair)
         return "starting" if _is_gateway_runtime_lock_active_strict(lock) else "absent"
     except FileNotFoundError:
         return "absent"

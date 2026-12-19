@@ -9,7 +9,7 @@ from gateway.run import start_gateway
 from gateway.run_turn_progress import GatewayTurnProgressMixin
 from gateway.session_execution import GatewaySessionAgentMixin
 from gateway.run_turn_runner import TurnRunner
-from tools.process_registry_notifications import (
+from agent.completion_notices.rendering import (
     HEARTBEAT_OUTPUT_CHARS,
     heartbeat_output_tail,
     join_heartbeat_outputs,

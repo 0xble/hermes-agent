@@ -45,7 +45,7 @@ def _has_persisted_pool(pool_keys):
 def _endpoint(requested):
     from agent.bedrock_adapter import is_bedrock_openai_base_url
     from agent.credential_pool import custom_provider_pool_key_candidates
-    from agent.gemini_native_adapter import is_native_gemini_base_url
+    from agent.gemini_urls import is_native_gemini_base_url
     from agent.secret_scope import load_env_file
     from hermes_cli.auth import has_usable_secret
     from hermes_cli.config import is_provider_enabled, load_config_readonly

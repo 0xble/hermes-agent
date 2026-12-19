@@ -25,7 +25,6 @@ from gateway.platforms.base import (
     current_outbound_class,
     outbound_class,
 )
-from plugins.platforms.telegram.daily_quota import DailyQuota
 
 
 @pytest.fixture(autouse=True)
@@ -82,7 +81,7 @@ async def _until(predicate, timeout=5.0):
 
 @pytest.mark.asyncio
 async def test_deferred_sweep_replays_final_under_a_clean_outbound_class(tmp_path):
-    """A sweep created by a notice must not shed a persisted final reply."""
+    """A sweep created by a notice must preserve the final delivery class."""
     store = Outbox(tmp_path)
     row = store.enqueue(
         "final-turn",
@@ -92,31 +91,23 @@ async def test_deferred_sweep_replays_final_under_a_clean_outbound_class(tmp_pat
     assert store.begin_send(row)
     assert store.receipt(row, message_id=None, success=False, uncertain=False, retry_after=0.0)
 
-    class BudgetAdapter(_Adapter):
+    class ReplayAdapter(_Adapter):
         platform = "telegram"
 
         def __init__(self):
             super().__init__()
             self.labels: list[str | None] = []
-            quota_dir = tmp_path / "quota"
-            quota_dir.mkdir()
-            self.daily = DailyQuota(soft_ceiling=10, profile_dir=quota_dir)
-            for _ in range(10):
-                self.daily.record("c", "sendMessage")
 
         async def send(self, chat_id, content, **kwargs):
             label = current_outbound_class()
             self.labels.append(label)
-            if self.daily.sheds(chat_id, label):
-                return SendResult(success=False, error="daily_budget_shed")
             return await super().send(chat_id, content, **kwargs)
 
-    adapter = BudgetAdapter()
+    adapter = ReplayAdapter()
     with outbound_class(OUTBOUND_NOTICE):
         await _schedule_retry(store, adapter)
     await _until(lambda: not outbox._SWEEPS)
 
-    assert adapter.daily.messages("c") == 10  # the replay must still be under quota pressure
     assert adapter.labels == [OUTBOUND_FINAL]
     assert adapter.sends == ["final"]
     assert store.pending() == []
@@ -164,6 +155,32 @@ async def test_rows_sharing_a_deadline_wake_one_sweep_one_pass(tmp_path, monkeyp
 
     await recover(store, adapter, startup=False)  # a later pass does not repeat them
     assert len([r for r in caplog.records if "Held ambiguous" in r.getMessage()]) == len(held)
+
+
+@pytest.mark.asyncio
+async def test_recovery_holds_no_transaction_and_closes_the_wal_on_cancel(tmp_path):
+    store = Outbox(tmp_path)
+    _defer(store, "first", 0.0)
+    sending = asyncio.Event()
+
+    class Blocking(_Adapter):
+        async def send(self, chat_id, content, **_kwargs):
+            sending.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(recover(store, Blocking(), startup=False))
+    wal = store.path.with_name(store.path.name + "-wal")
+    try:
+        await asyncio.wait_for(sending.wait(), 5)
+        assert wal.exists()
+        # A concurrent writer can still commit while the transport is blocked.
+        await asyncio.to_thread(_defer, store, "second", 0.0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not wal.exists()
+    assert [row.turn_id for row in store.pending()] == ["turn-second"]
 
 
 @pytest.mark.asyncio
@@ -324,30 +341,3 @@ def test_rows_without_a_persisted_class_still_match_their_resend(tmp_path):
     assert store.held_payload("t", "send", resend)
     assert store.held_payload("t", "send", {**legacy, "_outbound_class": OUTBOUND_NOTICE})
     assert not store.held_payload("t", "send", {**resend, "content": "other"})
-
-
-@pytest.mark.asyncio
-async def test_private_and_public_stores_for_one_home_keep_separate_sweeps(tmp_path, monkeypatch):
-    """A private RAM outbox shares the public path as its namespace only; a deferral in one
-    store must never occupy, or strand replies behind, the other store's sweep slot."""
-    from agent.incognito import incognito_scope
-    from gateway.incognito import discard_private_topic, transition_scope
-
-    parked = asyncio.Event()
-
-    async def park(store, adapter, profile, key, wake):
-        await parked.wait()
-
-    monkeypatch.setattr(outbox, "_deferred_sweep", park)
-    public = Outbox(tmp_path)
-    with transition_scope("private-topic"), incognito_scope(True, "private-topic"):
-        private = Outbox(tmp_path, private=True)
-    adapter = _Adapter()
-    try:
-        assert public.path == private.path and public.identity != private.identity
-        await _schedule_retry(public, adapter)
-        await _schedule_retry(private, adapter)
-        assert len(outbox._SWEEPS) == 2
-    finally:
-        parked.set()
-        discard_private_topic("private-topic")

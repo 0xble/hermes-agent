@@ -14,8 +14,9 @@ import contextlib
 import io
 from pathlib import Path
 
-from hermes_state import SessionDB
 from run_agent import AIAgent
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def _config(**prune_keys) -> dict:
@@ -44,7 +45,7 @@ def _make_agent(monkeypatch, tmp_path: Path, **prune_keys):
     monkeypatch.setattr(config_mod, "load_config", lambda: _config(**prune_keys))
 
     monkeypatch.setattr(config_mod, "load_config_readonly", lambda: _config(**prune_keys))
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     with contextlib.redirect_stdout(io.StringIO()):
         agent = AIAgent(
             base_url="https://chatgpt.com/backend-api/codex",
@@ -55,7 +56,7 @@ def _make_agent(monkeypatch, tmp_path: Path, **prune_keys):
             disabled_toolsets=[],
             quiet_mode=True,
             skip_memory=True,
-            session_db=db,
+            persistence=db,
             session_id="proactive-prune-config-test",
         )
     return agent
@@ -76,9 +77,7 @@ class TestProactivePruneConfig:
 
     def test_default_agent_prunes_old_result_but_protects_recent_tail(self, monkeypatch, tmp_path):
         agent = _make_agent(monkeypatch, tmp_path)
-        agent.context_compressor._session_db.create_session(
-            agent.context_compressor._session_id, source="test",
-        )
+        seed_session(agent.context_compressor._session_db, agent.context_compressor._session_id, "test")
         old_call_id = "old-call"
         messages = [
             {"role": "system", "content": "system"},
@@ -98,6 +97,13 @@ class TestProactivePruneConfig:
             {"role": "user", "content": f"recent-{idx}"}
             for idx in range(agent.context_compressor.protect_last_n + 3)
         ]
+        # Later user messages alone do not prove the model saw the tool result.
+        unread = messages + tail
+        kept, count = agent.context_compressor.prune_tool_results_only(unread, current_tokens=48_001)
+        assert count == 0 and kept is unread
+        assert kept[3]["content"] == "O" * 30_000
+
+        messages.append({"role": "assistant", "content": "Read the old result."})
         messages.extend(tail)
 
         result, pruned = agent.context_compressor.prune_tool_results_only(
@@ -108,6 +114,8 @@ class TestProactivePruneConfig:
         assert result is not messages
         old_result = next(m for m in result if m.get("tool_call_id") == old_call_id)
         assert len(old_result["content"]) < 30_000
+        archive = Path(old_result["content"].rsplit("full result: ", 1)[1]).expanduser()
+        assert archive.read_bytes() == b"O" * 30_000
         assert [m["content"] for m in result[-agent.context_compressor.protect_last_n:]] == [
             m["content"] for m in tail[-agent.context_compressor.protect_last_n:]
         ]
@@ -130,7 +138,3 @@ class TestProactivePruneConfig:
         # back to the shipped default, never coerce to 1 token.
         agent = _make_agent(monkeypatch, tmp_path, proactive_prune_tokens=True)
         assert agent.context_compressor.proactive_prune_tokens == 48_000
-
-
-
-

@@ -17,16 +17,24 @@ presentation metadata. Do not reread historical user metadata to validate that
 identity. Reactions and model-only membership remain authoritative on the read
 path, not cached in a fold plan.
 
+Removed steers keep a separate identity based on the sidecar text. During
+compaction, page only those rows through the same bounded payload reader.
+The partial index `idx_messages_removed_steer` keeps the lookup independent
+of unrelated archived messages. Opening the store builds it after column repair.
+
 ## Evidence And Verification
 
-`tests/hermes_state/test_archive_compact_off_writer_lock.py` covers metadata-key
+`tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py` covers metadata-key
 invariance, visible metadata and membership, unchanged-row SQL traces, stale and
 unseen rows, planned/full-fold equivalence and the no-WAL fallback. The former
 metadata-recomputation test asserted an incorrect premise and is replaced with
 these semantic and resource assertions. `test_compaction_write_metrics.py`
 checks existing amplification counters and bounded display subphase timings.
 
-Reproduce the real SQLite comparison with the repository's test Python:
+The 3 display-fold comparisons below measure the earlier mixin implementation.
+Run their commands from [the complete historical checkout](https://github.com/0xble/hermes-agent/tree/7f72c289f09790920610b600bf82c706bd47af72) with its test Python.
+They load both the benchmark code and the old database API from that revision.
+The current store's tests and insert benchmark are described under [Compaction Insert Boundaries](#compaction-insert-boundaries).
 
 ```sh
 python scripts/bench_display_fold.py --baseline c972a26e2057aa1cb082c1b2213b83c4529b6f06 --output "$TMPDIR/display-fold.json"
@@ -45,13 +53,13 @@ this workload. Clone elimination is not implemented.
 
 ## Incremental Display-Fold Contract
 
-Both watermark and named-coverage compaction preserve the existing canonical identity and smallest surviving row-id order. The fold population remains `active = 1 OR compacted = 1`, including model-only rows and excluding removed rewind rows. The newest active representative and paged display projections are unchanged. `hermes_state_display_fold.py` owns affected-group enumeration and the existing planned/full fold.
+Both watermark and named-coverage compaction preserve the existing canonical identity and smallest surviving row-id order. The fold population remains `active = 1 OR compacted = 1`, including model-only rows and excluding removed rewind rows. The newest active representative and paged display projections are unchanged. `persistence/sqlite/conversation/_store/display_fold.py` owns affected-group enumeration and the existing planned/full fold.
 
 The off-lock snapshot records each visible row's stored identity, canonical identity and order, canonical-to-stored aliases, and every group needing identity or order repair. Unrelated legacy drift is not skipped.
 
 Before the reader snapshot, briefly hold the existing process writer guard and capture the writer connection object, `total_changes`, and `PRAGMA main.data_version`. After `BEGIN IMMEDIATE`, before any callback mutation, compare all 3 signals on the acquired writer. This rejects same-connection writes, rolled-back writes counted by SQLite, other-connection commits, visibility/order/metadata changes, and connection replacement. Capturing before the snapshot is essential. A write between capture and snapshot is a conservative rejection, never evidence of freshness.
 
-For a fresh attempt, seed the closure with repair groups, canonical and stored preimages of rows leaving the population, actual inserted rows and clones, and every remaining NULL-identity or NULL-order row. Query `idx_messages_display_identity` by session and `display_identity IN (...)`, with at most 500 identities per query. Validate each fetched row against the snapshot and recompute unseen or changed payloads. Expand through newly discovered canonical groups, their stored aliases, and foreign/colliding aliases until closed. Reuse the existing fold on selected rows in id order. No schema, index, identity-function or projection change is involved.
+For a fresh attempt, seed the closure with repair groups, canonical and stored preimages of rows leaving the population, actual inserted rows and clones, and every remaining NULL-identity or NULL-order row. Query `idx_messages_display_identity` by session and `display_identity IN (...)`, with at most 500 identities per query. Validate each fetched row against the snapshot and recompute unseen or changed payloads. Expand through newly discovered canonical groups, their stored aliases, and foreign/colliding aliases until closed. Reuse the existing fold on selected rows in id order. The visible-row identity function and projection stay unchanged.
 
 Stored-alias expansion is load-bearing. A canonical repair key enters `repair_keys`, but an index lookup for that key alone cannot find rows stored only under distinct, non-NULL aliases. For example, 2 rows with the same recomputed identity, different stored aliases, and `display_order = 99` need `plan.aliases` to enqueue both stored identities. Without that expansion, neither the new-row scan nor the NULL-backfill scan finds them, and the incremental fold leaves the group unrepaired. `test_alias_only_repair_requires_stored_alias_expansion` compares this group with the full-fold oracle and includes an alias-expansion-disabled negative control.
 
@@ -69,7 +77,7 @@ Existing attempt-local metrics emit `display_incremental=1` or `display_fallback
 
 The 3 invariant tests in `test_display_fold_incremental.py` compare randomized archives with the full-fold oracle, exercise real snapshot/writer interleavings, and bound indexed work as unrelated history grows. Coverage includes both archive paths, split generations, colliding aliases across groups and sessions, order-only drift, NULLs, oldest-member removal, gap clones, handoff normalization, stable tool identities, paging, unavailable guards, missing indexes, connection replacement and a real writer retry after the first fold rolls back. The full-index diagnostic test explicitly selects fallback so both diagnostic paths retain coverage.
 
-Reproduce measurements through the repository test environment and `semaphore`:
+Run this measurement from the same historical checkout with its test environment and `semaphore`.
 
 ```sh
 python scripts/bench_display_fold_incremental.py --base 9cc95ec4b933e877c58e15357b194e7b016b1506 --output "$TMPDIR/display-fold-incremental.json"
@@ -125,7 +133,7 @@ Live, after #799 shipped (13:29-13:48), every slow compaction hold took `display
 
 [PR #853](https://github.com/0xble/hermes-agent/pull/853) applies the same handoff boundary to affected-group indexes, NULL backfill, stale-payload decode and repair UPDATEs. Keep both the row and byte budget: a row-only page caused the existing large-payload display-read memory regression to fail, so a bounded id/byte-count query chooses the payload prefix before payloads are fetched. An oversized row must still make progress alone, without JSON expansion. Do not replace the existing memory regression with a looser threshold.
 
-`tests/hermes_state/test_display_fold_writer_steps.py` checks page-level SQLite result stepping, batched repair writes, exact full-fold equivalence, both archive paths, and oversized/sparse/unordered selections. Retain `test_legacy_page_retains_only_bounded_payloads` in `test_get_messages_include_compacted.py` and the exact-type tests in `test_display_fold_one_step.py`.
+`tests/persistence_sqlite/core/test_display_fold_writer_steps.py` checks page-level SQLite result stepping, batched repair writes, exact full-fold equivalence, both archive paths, and oversized/sparse/unordered selections. Retain `test_legacy_page_retains_only_bounded_payloads` in `test_get_messages_include_compacted.py` and the exact-type tests in `test_display_fold_one_step.py`.
 
 `python scripts/bench_display_writer_hold.py --baseline 82cfb861e2b6487c7b92f0fef4b3d7780a599572 --rows 400 --rounds 100 --output "$TMPDIR/display-writer-hold.json"` measures real archive/FTS/commit hold time with 1 CPU-bound thread, alternating baseline/candidate pairs. Every sample is checked against the stored fold and a full-payload oracle. The output retains samples, source hash, environment, p50 and nearest-rank p99. This is a synthetic contention test, not live or cold-cache p99 for a large store. The PR records measured results and their runner provenance.
 
@@ -139,8 +147,8 @@ Each page reads the actual inserted ids and logical message ids through the exis
 
 `insert_incl_fts` includes preparation, SQL plus trigger work, checkpoint pruning, and stored-row snapshot hashing. Its nested phases now separate these costs as `insert_prepare`, `insert_sql_fts`, `insert_checkpoints`, and `insert_snapshots`. Snapshot hashing feeds the unchanged framed bytes to BLAKE2b in chunks of 2,047 bytes, matching the display-identity hash boundary. The digest is byte-identical, without a large-buffer hashlib GIL release at every long field. A low callback CPU time alone does not distinguish I/O wait from GIL reacquisition.
 
-`tests/hermes_state/test_compaction_insert_batches.py` drives both archive paths and checks a deterministic insert-step budget, 999-variable compatibility, row and byte budgets, AUTOINCREMENT gaps, caller snapshots, synchronous FTS integrity, and rollback. Upstream v0.23.1 retires the native CJK tokenizer and third index. The contract continues to exercise both retained search indexes, all insert budgets and atomic rollback. `tests/agent/test_transcript_snapshot_hash_steps.py` checks digest equivalence and hash-update sizes across the 2,048-byte boundary, Unicode, BLOBs, numeric values, and surrogate text.
+`tests/persistence_sqlite/core/test_compaction_insert_batches.py` drives both archive paths and checks a deterministic insert-step budget, 999-variable compatibility, row and byte budgets, AUTOINCREMENT gaps, caller snapshots, synchronous FTS integrity, and rollback. Upstream v0.23.1 retires the native CJK tokenizer and third index. The contract continues to exercise both retained search indexes, all insert budgets and atomic rollback. `tests/agent/test_transcript_snapshot_hash_steps.py` checks digest equivalence and hash-update sizes across the 2,048-byte boundary, Unicode, BLOBs, numeric values, and surrogate text.
 
-`scripts/bench_compaction_insert.py` compares the base inserter and snapshot hash with batch-only, hash-only, and combined variants. It alternates variants on the same synthetic 400-row scratch store, compacts 201 rows per sample, performs 1 warmup and 5 measured rounds, and measures both idle execution and contention from 1 CPU-bound thread. Every sample must have identical stored rows and correct MATCH results and integrity checks for all 3 FTS tables. This tests scheduling amplification, not cold-cache behavior or the absolute hold bound of the live 73 GB store. If the combined variant leaves the loaded insert phase and hold cost unchanged, the scheduling hypothesis is falsified for this workload.
+`scripts/bench_compaction_insert.py` compares the base inserter and snapshot hash with batch-only, hash-only, and combined variants. It alternates variants on the same synthetic 400-row scratch store, compacts 201 rows per sample, performs 1 warmup and 5 measured rounds, and measures both idle execution and contention from 1 CPU-bound thread. Every sample must have identical stored rows and correct MATCH results and integrity checks for both retained FTS tables. This measures scheduling amplification under a synthetic workload. Cold-cache behavior and live writer hold times require separate measurements. If the combined variant leaves the loaded insert phase and hold cost unchanged, the scheduling hypothesis is falsified for this workload.
 
-Contract tests: `tests/hermes_state/test_archive_compact_off_writer_lock.py`, `tests/hermes_state/test_display_fold_writer_steps.py`, `tests/hermes_state/test_compaction_insert_batches.py`, `tests/agent/test_transcript_snapshot_hash_steps.py`.
+Contract tests: `tests/persistence_sqlite/conversation_store/test_steer_sidecar_display_identity.py`, `tests/persistence_sqlite/core/test_display_fold_incremental.py`, `tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py`, `tests/persistence_sqlite/core/test_display_fold_writer_steps.py`, `tests/persistence_sqlite/core/test_compaction_insert_batches.py`, `tests/agent/test_transcript_snapshot_hash_steps.py`.

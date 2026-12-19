@@ -10,7 +10,7 @@ from typing import Any, Optional
 from urllib.parse import unquote, urljoin, urlsplit
 
 from tools import website_policy
-from tools.url_safety import async_is_safe_url, create_ssrf_safe_async_client
+from utils.url_safety import async_is_safe_url, create_ssrf_safe_async_client
 
 _MAX_BYTES = 5 * 1024 * 1024
 _TIMEOUT_SECONDS = 15
@@ -53,7 +53,7 @@ def _local_docs(url: str) -> Optional[dict[str, Any]]:
         return None
     # Any path or filesystem error (odd names, permissions, loops) is a miss: the provider still runs.
     try:
-        docs = (Path(__file__).resolve().parent.parent / "website" / "docs").resolve()
+        docs = (Path(__file__).resolve().parent.parent / "apps" / "docs" / "content" / "en").resolve()
         stem = docs / relative
         candidates = ([stem] if stem.suffix.lower() in {".md", ".mdx"} else
                       [stem.with_suffix(".md"), stem.with_suffix(".mdx"), stem / "index.md", stem / "index.mdx"])

@@ -13,8 +13,10 @@ from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
 from gateway.turn_context import TurnContext
 from plugins.platforms.telegram.adapter import TelegramAdapter
-from tools import approval, approval_context, approval_prompt
-from tools.approval_gateway_wait import _ApprovalEntry, _await_gateway_decision
+import approval.gate as approval
+import approval.context as approval_context
+import approval.prompt as approval_prompt
+from approval.gateway_wait import _ApprovalEntry, _await_gateway_decision
 
 
 @pytest.mark.parametrize("one_shot", [True, False], ids=["mcp", "terminal"])

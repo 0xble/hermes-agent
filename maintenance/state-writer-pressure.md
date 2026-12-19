@@ -4,7 +4,9 @@ Fork patch identity: `state-writer-pressure`.
 
 ## Required behavior
 
-Prefix reads of `state_meta` (`SessionDB.list_meta_prefix`, the ACP idle sweep, hosted-room bindings and viewer-close rearm) use a key range from `hermes_state_keys.prefix_range`, served by the primary-key index. A `LIKE 'prefix%'` cannot use that index, because LIKE is case-insensitive and the column is BINARY. On 2026-12-03, with about 390,000 state_meta rows, every outbox and heartbeat check scanned the whole table. Those scans filled the 8-connection read pool, overflow reads ran on the writer connection, and writes waited about 8 s. Proof: `tests/test_state_meta_prefix_index.py`.
+Internal `state_meta` lookups use an exact key range and the binary primary-key index. The public `state_meta.list_prefix` API folds ASCII case, treats wildcard characters literally and returns rows in insertion order. It uses `idx_state_meta_prefix_nocase` for the prefix and orders matches by `rowid`. Both paths must avoid scanning the table. The extra index is additive and can remain in place after rollback.
+
+The original full scans on a store with about 390,000 rows filled the 8-connection read pool. Overflow reads then used the writer connection and writes waited about 8 s. `tests/test_state_meta_prefix_index.py` checks both query plans.
 
 - A write that waited at least `WRITER_PRESSURE_WAIT_S` (10 s) for the in-process state.db writer
   marks the writer convoyed, whether it acquired the mutex or timed out.
@@ -15,7 +17,7 @@ Prefix reads of `state_meta` (`SessionDB.list_meta_prefix`, the ACP idle sweep, 
 - The periodic PASSIVE checkpoint no longer drops its turn when another maintenance pass (an FTS
   merge, which runs for seconds on a large store) holds the maintenance connection. The holder runs
   the deferred checkpoint when it releases the connection.
-- A checkpoint that leaves `hermes_state_wal.CHECKPOINT_LAG_WARN_PAGES` (262144, about 1 GiB at 4 KiB pages) frames
+- A checkpoint that leaves `persistence.sqlite._holder._CHECKPOINT_LAG_WARN_PAGES` (262144, about 1 GiB at 4 KiB pages) frames
   behind logs one WARNING per minute with the read pool and search slots. PASSIVE can leave frames
   behind under an open read snapshot or concurrent writes. Pool occupancy alone does not prove a pin.
 - Gateway hot paths that run on the event loop or per worker stay in-process and cheap, because
@@ -44,11 +46,11 @@ event-loop status writes spent 34 of the loop's 73 samples in the profile lookup
   more (`member[<operation>]=` wall, `_cpu=` thread CPU) and the garbage-collector pause inside the hold
   (`gc_pause=`, shown from 50 ms). Held seconds with near-zero CPU mean the holder was starved of the GIL,
   not busy. On 2026-12-11 two holds of 56 s and 149.8 s ran at 0.2 s CPU, and neither member nor
-  collector time was logged. Proof: `tests/hermes_state/test_write_hold_attribution.py`.
+  collector time was logged. Proof: `tests/persistence_sqlite/core/test_write_hold_attribution.py`.
 
 ## Verification
 
 Contract tests: `tests/hermes_cli/test_writer_pressure.py`,
-  `tests/hermes_state/test_write_hold_attribution.py`,
+  `tests/persistence_sqlite/core/test_write_hold_attribution.py`,
   `tests/monitoring/test_gateway_health_transitions.py`,
   `tests/hermes_cli/test_kanban_core_functionality.py::test_pid_alive_detects_macos_zombie_in_process`.

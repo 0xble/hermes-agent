@@ -10,11 +10,8 @@ card. Everything else names the gate holding it.
 
 from __future__ import annotations
 
-import logging
 import time
 from typing import Any, Optional
-
-logger = logging.getLogger(__name__)
 
 ADMISSION_REASONS = (
     "eligible",
@@ -24,6 +21,7 @@ ADMISSION_REASONS = (
     "spawn_budget",
     "memory_pressure",
     "writer_pressure",
+    "host_load",
     "profile_cap",
     "cooldown",
     "guarded",
@@ -32,14 +30,6 @@ ADMISSION_REASONS = (
 )
 
 _COOLDOWN_GUARDS = ("infrastructure_cooldown", "rate_limit_cooldown")
-
-
-def _cfg_int(kanban_cfg: dict, key: str) -> Optional[int]:
-    try:
-        value = int(kanban_cfg.get(key) or 0)
-    except (TypeError, ValueError):
-        return None
-    return value if value >= 1 else None
 
 
 def _cooldown_until(conn, task_id: str) -> Optional[int]:
@@ -106,6 +96,9 @@ def ready_admission(
         hold = ("board_cap", "waiting on board cap ({}/{} running)".format(*result.board_cap))
     elif result.writer_pressure:
         hold = ("writer_pressure", "waiting on state.db writer pressure")
+    elif result.load_hold is not None:
+        load5, cpus, limit = result.load_hold
+        hold = ("host_load", f"waiting on host load ({load5:.1f} > {limit:.1f} on {cpus} CPUs)")
     elif not may_spawn:
         hold = ("memory_pressure", f"waiting on {result.memory_pressure or 'host'} memory pressure")
 
@@ -177,23 +170,7 @@ def configured_ready_admission(conn, *, board: Optional[str] = None) -> dict[str
     """:func:`ready_admission` with the caps the dispatcher reads from config."""
     from hermes_cli import kanban_db_dispatch as kbd
 
-    try:
-        from hermes_cli.config import load_config_readonly
-
-        cfg = load_config_readonly() or {}
-        kanban_cfg = cfg.get("kanban") if isinstance(cfg, dict) else None
-        kanban_cfg = kanban_cfg if isinstance(kanban_cfg, dict) else {}
-    except (ImportError, OSError, ValueError):
-        logger.warning("kanban config unreadable, using dispatcher defaults", exc_info=True)
-        kanban_cfg = {}
-    return ready_admission(
-        conn,
-        board=board,
-        max_spawn=_cfg_int(kanban_cfg, "max_spawn"),
-        max_in_progress=kbd.resolve_max_in_progress(kbd.configured_max_in_progress()),
-        max_in_progress_per_profile=_cfg_int(kanban_cfg, "max_in_progress_per_profile"),
-        default_assignee=(kanban_cfg.get("default_assignee") or "").strip() or None,
-    )
+    return ready_admission(conn, board=board, **kbd.resolve_dispatch_caps())
 
 
 def oldest_eligible(admission: dict[str, dict], ready_since: dict[str, int]) -> Optional[str]:

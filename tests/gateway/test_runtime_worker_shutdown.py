@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.waiting import async_wait_until
+
 from gateway import run_runtime
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.session_authorities import SessionAuthorities
@@ -62,7 +64,8 @@ async def test_profile_timeout_keeps_authority_until_physical_worker_exits(tmp_p
     agent = SimpleNamespace(hard_interrupt=lambda message: stopped.set())
     live = SimpleNamespace(task=task, route='beta-route', event_stream=SimpleNamespace(execution={'execution_generation': 2}))
     authority = SimpleNamespace(sessions={'s': live}, profile_id=str(beta), pending_stops={}, adopted={},
-        waiters={}, native_waiters=set(), agent=lambda ref: agent, _turn_workers={1: (SimpleNamespace(worker_done=done), [agent])})
+        waiters={}, native_waiters=set(), admission_raw={}, agent=lambda ref: agent,
+        _turn_workers={1: (SimpleNamespace(worker_done=done), [agent])})
     registry.add(beta, authority, name='beta')
     runner = SimpleNamespace(session_authorities=registry, session_runtime_descriptor={},
                              session_ticket_store=SimpleNamespace(profile_ids=registry.profile_ids()))
@@ -127,13 +130,14 @@ async def test_unserve_keeps_ownership_without_aborting_the_reconcile(tmp_path, 
     released, closed = [], []
     monkeypatch.setattr(run_runtime, 'unserve_profile_runtime', unserve)
     monkeypatch.setattr(run_runtime, 'release_profile_home', lambda runner, home: released.append(home))
-    monkeypatch.setattr('hermes_state_registry.close_all_under', lambda home: closed.append(home))
+    monkeypatch.setattr('persistence_assembly.close_stores_under', lambda home: closed.append(home))
     runner = SimpleNamespace(session_authorities=object(), _profile_failed_platforms={}, _profile_adapters={},
         _served_profile_homes={'stuck': stuck, 'gone': gone}, _served_profile_signatures={}, _agent_cache={},
         _evict_cached_agent=lambda key: None, served_profile_names=lambda: sorted(runner._served_profile_homes),
         _live_resource_claims=lambda active: {}, _record_served_profiles=lambda active, homes: None)
     monkeypatch.setattr('hermes_cli.profiles.profiles_to_serve', lambda **kwargs: [])
-    runner._unserve_profile = GatewayProfileReconcileMixin._unserve_profile.__get__(runner)
+    for method in ("_unserve_profile", "_apply_profile_diff", "_open_profile_receipts", "_close_profile_receipts"):
+        setattr(runner, method, getattr(GatewayProfileReconcileMixin, method).__get__(runner))
     result = await GatewayProfileReconcileMixin._apply_profile_changes(
         runner, {}, [], ['stuck', 'gone'], [], reason='watcher')
     assert result['removed'] == ['stuck', 'gone']
@@ -177,7 +181,7 @@ async def test_side_agent_is_owner_work_until_its_thread_unwinds(monkeypatch):
     import contextlib
     from gateway import session_tui_side
     from gateway.session_contract import SessionRef
-    from gateway.session_runtime_workers import join_authority_work, uncounted_runtime_work
+    from gateway.session_runtime_workers import join_authority_work, persist_work_count, uncounted_runtime_work
 
     started, release, persisted, interrupts = threading.Event(), threading.Event(), [], []
     def run_conversation(**_):
@@ -193,18 +197,19 @@ async def test_side_agent_is_owner_work_until_its_thread_unwinds(monkeypatch):
     monkeypatch.setattr(session_tui_side, '_admit', lambda *_: (None, None, 'task', 'bg_x'))
     monkeypatch.setattr(session_tui_side, '_side_scope', lambda *_: contextlib.nullcontext())
     monkeypatch.setattr(session_tui_side, '_side_agent', lambda *_: agent)
+    persist_work_count(authority)  # an earlier end's publish window is open: the start must not wait for it
     try:
         await session_tui_side.background(SimpleNamespace(authority=authority), SessionRef('p', 's'), {})
         assert await asyncio.to_thread(started.wait, 5)
         thread = next(t for t in threading.enumerate() if t.name == 'side-agent-bg_x')
-        assert uncounted_runtime_work(runner) == 1 and persisted == [1]
+        assert uncounted_runtime_work(runner) == 1 and persisted == [0, 1]
         with pytest.raises(TimeoutError):  # retirement keeps ownership while it runs
             await join_authority_work(authority, .2)
         assert set(interrupts) == {'Profile runtime is stopping'}  # the /bg agent, once built
         release.set()
         await join_authority_work(authority, 5)
         await asyncio.to_thread(thread.join, 5)
-        await asyncio.sleep(0)  # the thread's recount runs on the owner loop
+        await async_wait_until(lambda: persisted[-1] == 0)
         assert uncounted_runtime_work(runner) == 0 and persisted[-1] == 0
     finally:
         release.set()
@@ -235,7 +240,7 @@ async def test_side_agent_thread_killed_by_a_base_exception_releases_owner_work(
     session_tui_side._spawn(authority, SessionRef('p', 's'), 'bg_abort', 'background.complete', body)
     assert await asyncio.to_thread(started.wait, 5)
     await asyncio.to_thread(threads[0].join, 5)
-    await asyncio.sleep(0)  # the thread's recount runs on the owner loop
+    await async_wait_until(lambda: not persisted or persisted[-1] == 0)
     assert not threads[0].is_alive() and failures == [exit_type]
     assert uncounted_runtime_work(runner) == 0 and (not persisted or persisted[-1] == 0)
     await join_authority_work(authority, 0)
@@ -313,3 +318,81 @@ def test_shutdown_interrupt_reaches_counted_side_agents():
                              _interrupt_deferred_agent_workers=lambda reason: 0)
     GatewayShutdownMixin._interrupt_running_agents(runner, 'Gateway shutting down')
     assert interrupts == ['Gateway shutting down']
+
+
+@pytest.mark.asyncio
+async def test_work_count_survives_a_session_published_while_counting():
+    """Regression for #8065: a route published mid-count raised out of the slot release."""
+    from gateway.session_runtime_workers import uncounted_runtime_work
+
+    release = asyncio.Event()
+    task = asyncio.create_task(release.wait())
+    sessions = {}
+
+    class Publishing:
+        route = 'delivering-route'
+
+        @property
+        def task(self):
+            sessions.setdefault('published', SimpleNamespace(task=task, route='new-route'))
+            return task
+
+    sessions['delivering'] = Publishing()
+    authority = SimpleNamespace(sessions=sessions, _managed_workers={})
+    runner = SimpleNamespace(session_authority=authority, _running_agents={})
+    try:
+        assert uncounted_runtime_work(runner) == 1
+        assert uncounted_runtime_work(runner) == 2
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_work_units_survive_a_session_published_while_listing():
+    """The status listing walks the same live session map as the count (#8065)."""
+    from gateway.session_runtime_workers import uncounted_runtime_work_units
+
+    release = asyncio.Event()
+    task = asyncio.create_task(release.wait())
+    sessions = {}
+
+    class Publishing:
+        route = 'delivering-route'
+        task = None
+
+        @property
+        def event_stream(self):
+            sessions.setdefault('published', SimpleNamespace(
+                task=task, route='new-route',
+                event_stream=SimpleNamespace(execution={'execution_generation': 1})))
+            return SimpleNamespace(execution={'execution_generation': 1})
+
+    Publishing.task = task
+    sessions['delivering'] = Publishing()
+    authority = SimpleNamespace(sessions=sessions, _managed_workers={})
+    runner = SimpleNamespace(session_authority=authority, _running_agents={})
+    try:
+        assert [u['session'] for u in uncounted_runtime_work_units(runner)] == ['delivering']
+        assert {u['session'] for u in uncounted_runtime_work_units(runner)} == {'delivering', 'published'}
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_running_agent_items_survive_a_session_created_while_listing():
+    """The cache cap and turn-boundary count list running turns while sessions are created (#8065)."""
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    sessions = runner._sessions_map()
+
+    class Creating:
+        @property
+        def turn(self):
+            sessions.setdefault('created', SimpleNamespace(turn=SimpleNamespace(agent='new-agent')))
+            return SimpleNamespace(agent='agent')
+
+    sessions['running'] = Creating()
+    assert runner._running_agent_items() == [('running', 'agent')]
+    assert dict(runner._running_agent_items()) == {'running': 'agent', 'created': 'new-agent'}

@@ -2,7 +2,7 @@
 
 import pytest
 
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 
 @pytest.mark.parametrize("surface", ["goal", "contract", "subgoals", "contract_subgoals"])

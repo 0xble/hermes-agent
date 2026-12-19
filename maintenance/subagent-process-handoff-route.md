@@ -43,8 +43,8 @@ checkpointed route of a background process.
 
 ## Entry Points
 
-`tools/terminal_tool_background.py::handoff_process` validates the live spawn tree and
-performs the transfer. `tools/process_registry.py::_handoff_process` is the dispatch
+`tools/process_registry_handoff.py::handoff_process` validates the live spawn tree and
+performs the transfer. `tools/process_manage_tool.py::_handoff_process` is the dispatch
 shim. `ProcessRegistry.transfer_ownership` owns the locked field moves, pending-watcher
 updates and the checkpoint write. `gateway/run_notifications_ownership.py::_follow_process_route`
 is the watcher's route adoption.
