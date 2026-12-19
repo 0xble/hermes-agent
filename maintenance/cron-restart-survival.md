@@ -137,6 +137,15 @@ failed/refused reads reset the streak. A saved admission receipt or worker resul
 aged into a never-committed failure. The failure records the exact grace/count fence, retires
 the journal and lifts only the pause it caused, allowing the next scheduled occurrence.
 
+An owner that answers a submit with `storage_unavailable` (state.db's writer held past its
+write patience, such as an hourly settled-result compaction holding the writer for 90+ seconds)
+refused the request before admitting it. The firer resubmits the same job/request id after
+`STORAGE_RETRY_DELAYS` (2, 5, 10 and 20 seconds). If every attempt is refused and the owner's
+`recover` read still reports `missing`, the fire carries the not-started flag, so the scheduler
+restores the occurrence as a pending slot instead of booking a failed run. Manual fires have no
+occurrence to restore and still fail visibly. Contract tests:
+`tests/cron/test_cron_submit_storage_refusal.py`.
+
 This is the bounded-age fallback, not a hard epoch fence: existing journals do not bind a
 submit to the owner's epoch, and observing a current epoch separately cannot prove which
 owner received that frame. `cron.submit` is idempotent under the original job/request id;

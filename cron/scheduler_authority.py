@@ -13,6 +13,20 @@ MISSING_SUBMIT_READS = 2
 # Job flag (like ``_session_store_unavailable``): no body can have started, either
 # before submit or behind the detached attach gate. The firer may restore the occurrence.
 NOT_STARTED_FLAG = '_gateway_not_started'
+# Pauses between resubmits the owner refused because state.db's writer stayed busy past its
+# write patience. Submit is an exact retry of one request id, so a resubmit never doubles a fire.
+STORAGE_RETRY_DELAYS = (2, 5, 10, 20)
+
+
+def _storage_refusal(exc):
+    """The owner refused a submit only because its store was transiently busy or unavailable."""
+    from hermes_cli.gateway_client import GatewayRPCError
+    if isinstance(exc, GatewayRPCError):
+        return str(exc) == 'storage_unavailable'
+    import sqlite3
+    from persistence.core.errors import StoreUnavailable, TransientStoreError
+    # An in-process owner raises the store error itself; the RPC layer would answer 5001.
+    return isinstance(exc, (sqlite3.OperationalError, TransientStoreError, StoreUnavailable))
 
 
 class CronExecutionUnknown(RuntimeError):
@@ -131,12 +145,21 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         # write (file and directory) waits in a worker, and still completes before the next step.
         await asyncio.to_thread(write_journal)
 
+    async def submit(call):
+        for delay in (*STORAGE_RETRY_DELAYS, None):
+            try:
+                return await call('submit', params)
+            except Exception as exc:
+                if delay is None or not _storage_refusal(exc):
+                    raise
+                await asyncio.sleep(delay)
+
     async def observe(call):
         nonlocal attempted
         attempted = True
         await save()
         try:
-            receipt = await call('submit', params)
+            receipt = await submit(call)
         except Exception as exc:
             from hermes_cli.gateway_client import GatewayRPCError
             # A returned owner exception is definite; a transport disconnect is not. Even an
@@ -149,6 +172,10 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                     record['refusal'] = result
                     record['job'] = dict(job)
                     await save()
+                    if _storage_refusal(exc):
+                        # Refused for a busy store and never admitted: no body ran, so the
+                        # scheduler restores this occurrence instead of booking a failed run.
+                        job[NOT_STARTED_FLAG] = True
                     return tuple(result)
                 if state['status'] not in {'queued', 'started', 'terminal'}:
                     raise
