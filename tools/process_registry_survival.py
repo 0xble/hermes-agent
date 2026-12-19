@@ -14,7 +14,7 @@ import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from tools.process_registry import ProcessSession
+    from terminal_backends.process_registry import ProcessSession
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +65,7 @@ class ProcessSurvivalMixin:
         dispatch and exactly-once delivery. ``restart_safe=False`` (persist_on_release)
         keeps the ordinary dispatch and delivery and borrows only the file-backed I/O, so
         a job outliving its gateway never writes into that gateway's closed pipe."""
-        from tools import process_registry as registry
+        from terminal_backends import process_registry as registry
 
         if registry._IS_WINDOWS:
             raise ValueError("survive_restart is not supported on Windows")
@@ -145,7 +145,7 @@ class ProcessSurvivalMixin:
         if run_dir is None:
             return
         try:
-            from tools import process_registry as registry
+            from terminal_backends import process_registry as registry
             expected_parent = registry.get_hermes_home() / "process-runs"
             if run_dir.parent.resolve() != expected_parent.resolve() or run_dir.name != session.id:
                 return
@@ -431,7 +431,7 @@ class ProcessSurvivalMixin:
 
     def _prune_delivered_survivor_runs(self) -> None:
         """Bound delivered artifacts even if their registry died before TTL pruning."""
-        from tools import process_registry as registry
+        from terminal_backends import process_registry as registry
         run_root = registry.get_hermes_home() / "process-runs"
         # This sweep also runs under the registry lock during spawn/drain. Bound its
         # directory IO per profile, not per session, without delaying another profile.
@@ -509,7 +509,7 @@ class ProcessSurvivalMixin:
         if fate == "reused":
             self._close_reused_detached(session)
             return True
-        from tools.process_registry import _stop_systemd_unit
+        from terminal_backends.process_registry import _stop_systemd_unit
         if session.systemd_unit and not _stop_systemd_unit(session.systemd_unit):
             return True  # Keep ownership/checkpoint and retry; never lose a live scope.
         self._read_survivor_log(session, final=True)

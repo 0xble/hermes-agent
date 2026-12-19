@@ -8,7 +8,7 @@ import pytest_asyncio
 import hermes_yaml as yaml
 
 from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
-from hermes_state_runtime import list_session_admissions
+from gateway.session_authority import admission_row
 from tests.waiting import async_wait_until
 
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
@@ -77,7 +77,7 @@ async def topic_gateway(monkeypatch):
                              return_exceptions=True)
         while pending := mutation_tasks(authority):
             await asyncio.gather(*pending, return_exceptions=True)
-        authority.db.close()
+        authority.persistence.close()
 
 
 def _inject(ctx, text, origin=TOPIC, correlation_id=None):
@@ -86,7 +86,8 @@ def _inject(ctx, text, origin=TOPIC, correlation_id=None):
 
 
 def _rows(authority, session_id):
-    return list_session_admissions(authority.db, session_id=session_id, pending_only=False)
+    return [admission_row(row) for row in authority.persistence.admissions.list(
+        session_id=session_id, pending_only=False)]
 
 
 @pytest.mark.asyncio
@@ -117,7 +118,7 @@ async def test_relay_note_opens_a_sessionless_topic_without_posting_into_it(topi
 
 @pytest.mark.asyncio
 async def test_a_second_relay_note_joins_the_woken_topic(topic_gateway):
-    runner, _adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
+    _runner, _adapter, _authority, relay, _desk, _source, _sent, turns = topic_gateway
     first = await asyncio.to_thread(_inject, relay, "first", correlation_id="r1")
     await async_wait_until(lambda: len(turns) == 1, timeout=20, what="first note")
     second = await asyncio.to_thread(_inject, relay, "second", correlation_id="r2")
@@ -153,7 +154,7 @@ async def test_a_human_turn_after_the_wake_keeps_its_own_proof(topic_gateway):
     {**TOPIC, "chat_id": "99"},                  # a chat the allowlist does not admit
 ])
 async def test_other_origins_stay_refused(topic_gateway, origin):
-    runner, _adapter, authority, relay, _desk, _source, sent, turns = topic_gateway
+    _runner, _adapter, _authority, relay, _desk, _source, sent, turns = topic_gateway
     result = await asyncio.to_thread(_inject, relay, "x", origin=origin, correlation_id="r1")
     assert not result.accepted
     assert turns == [] and sent == []
@@ -170,7 +171,7 @@ async def test_other_plugins_still_cannot_open_a_topic(topic_gateway):
 
 @pytest.mark.asyncio
 async def test_relay_topic_wake_needs_an_admission_handle(topic_gateway):
-    runner, _adapter, _authority, relay, _desk, source, _sent, turns = topic_gateway
+    runner, _adapter, _authority, relay, _desk, source, _sent, _turns = topic_gateway
     assert await asyncio.to_thread(relay.inject_message, "x", origin=TOPIC) is False
     assert runner.session_store.lookup_by_session_key(runner.session_store._generate_session_key(source)) is None
 
@@ -178,7 +179,7 @@ async def test_relay_topic_wake_needs_an_admission_handle(topic_gateway):
 @pytest.mark.asyncio
 async def test_a_keyed_note_after_the_wake_reaches_the_woken_session(topic_gateway):
     """After the wake, relay resolves the topic to the new session and the plugin injects by key."""
-    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    _runner, _adapter, authority, relay, _desk, _source, _sent, turns = topic_gateway
     first = await asyncio.to_thread(_inject, relay, "first", correlation_id="r1")
     await async_wait_until(lambda: len(turns) == 1, timeout=20, what="first note")
 
@@ -190,4 +191,5 @@ async def test_a_keyed_note_after_the_wake_reaches_the_woken_session(topic_gatew
     await async_wait_until(lambda: len(turns) == 2, timeout=20, what="keyed note")
     assert turns[1].text == "keyed" and turns[1].internal is True
     rows = _rows(authority, authority.logical_owner(first.session_id))
+    assert len(rows) == 2
     assert all("provenance" not in row["payload"]["native_text_v1"] for row in rows)

@@ -98,9 +98,11 @@ class _AuxCallHooks:
     """Fires the pre/post pair for one provider attempt; the base payload is built once."""
 
     def __init__(
-        self, *, aux_task: str, metadata: dict[str, Any], client: Any, kwargs: dict[str, Any],
-        provider: str, model: str, api_mode: str, streaming: bool,
+        self, *, aux_task: str, metadata: dict[str, Any], base_url: str, kwargs: dict[str, Any],
+        provider: str, model: str, api_mode: str, streaming: bool, client: Any = None,
     ) -> None:
+        self._client = client  # private classification context, never a hook payload field
+        self._classification_provider = metadata.get("classification_provider") or provider
         self.streaming = streaming
         self.kwargs = kwargs
         self.started_at = time.time()
@@ -112,7 +114,7 @@ class _AuxCallHooks:
             api_call_count=int(metadata.get("retry_count") or 0) + 1,
             model=model,
             provider=provider,
-            base_url=str(getattr(client, "base_url", "") or ""),
+            base_url=base_url,
             api_mode=api_mode,
             streaming=streaming,
             started_at=self.started_at,
@@ -158,6 +160,7 @@ class _AuxCallHooks:
             self.base, ended_at=ended_at, api_duration=max(0.0, ended_at - self.started_at),
             error=None if error is None else f"{type(error).__name__}: {error}"[:2000],
             error_type=None if error is None else type(error).__name__,
+            **_attempt_outcome(error, self.base, self._client, self._classification_provider),
         )
         post_hook = _has_hook(POST_AUXILIARY_CALL)
         # A streamed response is handed back unconsumed (the MoA facade owns reassembly), so
@@ -193,6 +196,50 @@ class _AuxCallHooks:
             _fire(POST_AUXILIARY_CALL, **payload)
 
 
+def _attempt_outcome(error: Optional[BaseException], base: dict[str, Any], client: Any,
+                     provider: str) -> dict[str, str]:
+    """Closed ``outcome`` + ``error_class`` for one attempt, from the aux classifier (never raises)."""
+    if error is None:
+        return {"outcome": "success", "error_class": "none"}
+    from agent import auxiliary_call_outcome
+
+    if auxiliary_call_outcome.is_cancellation(error):
+        return {"outcome": "cancelled", "error_class": "none"}
+    model = str(base.get("model") or "")
+    from agent.auxiliary_client import _RELAY_AUX_CALL_CONTEXT, _classify_failure
+
+    context = _RELAY_AUX_CALL_CONTEXT.get()
+    if (client is not None and context and context.get("request_id") == base.get("api_request_id")
+            and context.get("attempt_count") == base.get("api_call_count")
+            and not isinstance(getattr(error, auxiliary_call_outcome.PROVIDER_ERROR_ATTR, None), dict)):
+        try:
+            failure = _classify_failure(error, provider, client, model, base.get("base_url"))
+            return {"outcome": "failed", "error_class": failure.verdict.reason.value}
+        except Exception:
+            logger.debug("Auxiliary attempt classification unavailable", exc_info=True)
+            return {"outcome": "failed", "error_class": "unknown"}
+    return {"outcome": "failed", "error_class": auxiliary_call_outcome.error_class(
+        error, provider=provider, model=model)}
+
+
+def _note_attempt_route(base_url: str) -> None:
+    """Record the endpoint class of the attempt going out on the auxiliary logical call: the last
+    attempt's class (after retries and fallback) is the one its route row reports. Class only."""
+    try:
+        from agent.auxiliary_client import _RELAY_AUX_CALL_CONTEXT
+        from hermes_cli.observability.shared_metrics.route import provider_kind, route_class
+
+        context = _RELAY_AUX_CALL_CONTEXT.get()
+        if context is not None:
+            context["local_model"] = provider_kind(context.get("provider"), base_url, "shipped") == "local"
+        if context is not None and base_url:
+            context["route_class"] = route_class(base_url)
+        elif context is not None:  # no endpoint known: the row reads ``unknown``, not a stale class
+            context.pop("route_class", None)
+    except Exception:
+        logger.debug("auxiliary route class unavailable", exc_info=True)
+
+
 def _has_hook(name: str) -> bool:
     try:
         from hermes_cli.lifecycle import has_hook
@@ -222,11 +269,13 @@ def _fire(name: str, **payload: Any) -> None:
 def start_aux_call_hooks(**kw: Any) -> Optional[_AuxCallHooks]:
     """Fire ``pre_auxiliary_call`` for one attempt; the handle for :func:`finish_aux_call_hooks`,
     or None when nothing subscribes. For callers that drive the provider call themselves."""
-    if not (_has_hook(PRE_AUXILIARY_CALL) or _has_hook(POST_AUXILIARY_CALL) or
-            _request_usage_ledger_enabled()):
-        return None
     try:
-        hooks = _AuxCallHooks(**kw)
+        base_url = str(getattr(kw.get("client"), "base_url", "") or "")
+        _note_attempt_route(base_url)  # even with no hook subscribed
+        if not (_has_hook(PRE_AUXILIARY_CALL) or _has_hook(POST_AUXILIARY_CALL) or
+                _request_usage_ledger_enabled()):
+            return None
+        hooks = _AuxCallHooks(base_url=base_url, **kw)
         hooks.pre()
     except Exception:
         logger.warning("pre_auxiliary_call payload build failed; continuing", exc_info=True)
@@ -250,9 +299,11 @@ def finish_aux_call_hooks(
 def run_with_aux_hooks(
     call: Callable[[], Any], *, aux_task: str, metadata: dict[str, Any], client: Any,
     kwargs: dict[str, Any], provider: str, model: str, api_mode: str, streaming: bool = False,
+    normalized: Optional[Callable[[Any], Any]] = None,
 ) -> Any:
     """Run one synchronous provider attempt between ``pre_auxiliary_call`` and
-    ``post_auxiliary_call``; the exception (if any) is reported in ``post`` and re-raised."""
+    ``post_auxiliary_call``; the exception (if any) is reported in ``post`` and re-raised.
+    ``normalized(response)``, when given, builds the hooks' normalized view only when a hook listens."""
     hooks = start_aux_call_hooks(aux_task=aux_task, metadata=metadata, client=client, kwargs=kwargs,
                            provider=provider, model=model, api_mode=api_mode, streaming=streaming)
     try:
@@ -260,7 +311,10 @@ def run_with_aux_hooks(
     except BaseException as exc:
         finish_aux_call_hooks(hooks, error=exc)
         raise
-    finish_aux_call_hooks(hooks, response=response)
+    if hooks is not None and normalized is not None:
+        finish_aux_call_hooks(hooks, response, normalized=normalized(response))
+    else:
+        finish_aux_call_hooks(hooks, response=response)
     return response
 
 

@@ -29,6 +29,10 @@ def _raw_config_cache_hit(path_key: str, cache_key: tuple[Any, ...]) -> Optional
     return None
 
 
+def _raw_config_cache_last(path_key: str) -> Optional[dict[str, Any]]:
+    """Last successfully parsed raw mapping regardless of signature."""
+    cached = _RAW_CONFIG_CACHE.get(path_key)
+    return cached[-1] if cached is not None and isinstance(cached[-1], dict) else None
 
 
 def _raw_config_cache_hit_if_readable(

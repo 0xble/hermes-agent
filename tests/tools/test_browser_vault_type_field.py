@@ -94,7 +94,7 @@ def _run(field, ref, *, decision="accept", reply=None, error=None, tree=TREE, pa
          patch.object(camofox, "_request", side_effect=fake_request), \
          patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
          patch("tools.browser_vault_type_field.time.monotonic", return_value=now) if now is not None else patch("tools.browser_vault_type_field.time.monotonic", wraps=time.monotonic), \
-         patch("tools.approval_prompt.request_elicitation_consent",
+         patch("approval.prompt.request_elicitation_consent",
                side_effect=lambda message, *a, **k: prompts.append(message) or decision):
         raw = browser_vault_type_field("mg:card", field, ref)
     return raw, prompts, calls

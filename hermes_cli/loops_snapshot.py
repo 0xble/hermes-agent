@@ -40,7 +40,7 @@ def _read_loop(session_id: str, db: Any, cursor: Any = None) -> LoopState | None
             ).fetchone()
             raw = row[0] if row else None
         else:
-            raw = db.get_meta(_meta_key(session_id))
+            raw = db.state_meta.get(_meta_key(session_id))
         return LoopState.from_json(raw) if raw else None
     except Exception as exc:
         if cursor is not None:
@@ -112,7 +112,7 @@ def _release_superseded_tick(manager: Any, original: LoopState, db: Any) -> Opti
         return
     expected = winner.to_json()
     updated = LoopState.from_json(expected)
-    updated.awaiting_response = False
+    updated.release_tick()
     updated.current_delay = updated.interval_seconds if updated.mode == "interval" else updated.current_delay
     cap = manager._cap_stop(updated)
     if cap is None:

@@ -14,7 +14,6 @@ import os
 from pathlib import Path
 import stat
 import threading
-import weakref
 import time
 from hermes_dir_acl import make_user_dir
 
@@ -147,11 +146,10 @@ def _still_names(path: Path, fd: int) -> bool:
         return False
 
 
-#: Every ``ProfileOwnership`` alive in this process: the gateway's ``process_ownership``, an
-#: ``exclusive_maintenance`` reservation (its own instance, possibly entered on another thread) and
-#: any embedded owner. :func:`foreign_runtime_owner` asks them before probing a lock, because a flock
-#: probe from this process would report its own reservation as held.
-_live_ownerships: weakref.WeakSet[ProfileOwnership] = weakref.WeakSet()
+# The older secondary service used a separate lock. Reserve both as a unit,
+# including during maintenance, so even a concurrent old binary cannot start
+# while a new gateway or a rollback transaction owns this home.
+RUNTIME_LOCK_NAMES = ('gateway.lock', 'gateway.b.lock')
 
 # Homes whose gateway.lock a ProfileOwnership in THIS process holds right now, with the pid that
 # took it. A forked child answers False here, but it shares the flock's open file description and
@@ -169,11 +167,8 @@ def held_by_this_process(home: Path) -> bool:
 
 
 class ProfileOwnership:
-    def __init__(self, *, all_slots: bool = False):
-        _live_ownerships.add(self)
-        self._all_slots = all_slots
+    def __init__(self):
         self._handles: dict[Path, ExitStack] = {}
-        self._slots: dict[Path, tuple[str, ...]] = {}
         self._writers: list[threading.Thread] = []
         self._mutex = threading.RLock()
 
@@ -185,11 +180,7 @@ class ProfileOwnership:
     def reserve(self, homes, *, purpose: str | None = None) -> None:
         """``purpose`` marks a maintenance reservation in the lock record, so a contender can tell
         a short maintenance holder from a gateway runtime owner (:func:`live_runtime_owner`)."""
-        from gateway.gateway_slot import SLOT_ACTIVE, SLOT_STANDBY, effective_gateway_slot, slot_filename
         from gateway.status import _try_acquire_file_lock, _release_file_lock, _build_pid_record
-        # Runtime startup owns its own slot. Shared-state maintenance must exclude both.
-        slots = (SLOT_ACTIVE, SLOT_STANDBY) if self._all_slots else (effective_gateway_slot(),)
-        lock_names = tuple(slot_filename('gateway.lock', slot) for slot in slots)
         with self._mutex:
             added = []
             try:
@@ -198,7 +189,7 @@ class ProfileOwnership:
                         continue
                     make_user_dir(home, mode=0o700, parents=True, exist_ok=True)
                     with ExitStack() as locks:
-                        for lock_name in lock_names:
+                        for lock_name in RUNTIME_LOCK_NAMES:
                             path = home / lock_name
                             fd = _open_lock(path)
                             handle = locks.enter_context(os.fdopen(fd, 'r+', encoding='utf-8'))  # windows-footgun: ok — write-only
@@ -216,17 +207,11 @@ class ProfileOwnership:
                         self._handles[home] = locks.pop_all()
                         with _held_here_mutex:
                             _held_here[home] = os.getpid()
-                        self._slots[home] = slots
                     added.append(home)
             except BaseException:
                 for home in reversed(added):
                     self.release(home)
                 raise
-
-    def slots(self, home: Path) -> tuple[str, ...]:
-        """The runtime slots whose ``gateway.lock`` this reservation holds for *home*."""
-        with self._mutex:
-            return self._slots.get(canonical_home(home), ())
 
     def owns(self, home: Path) -> bool:
         with self._mutex:
@@ -235,7 +220,6 @@ class ProfileOwnership:
     def release(self, home: Path) -> None:
         with self._mutex:
             locks = self._handles.pop(canonical_home(home), None)
-            self._slots.pop(canonical_home(home), None)
             if locks is not None:
                 with _held_here_mutex:
                     _held_here.pop(canonical_home(home), None)
@@ -263,45 +247,18 @@ class ProfileOwnership:
 process_ownership = ProfileOwnership()
 
 
-def held_in_process(home: Path) -> bool:
-    """True when any reservation in this process holds *home*'s runtime lock."""
-    return bool(slots_held_in_process(home))
-
-
-def slots_held_in_process(home: Path) -> frozenset[str]:
-    """The slots of *home* whose runtime lock some reservation in this process holds."""
-    home = canonical_home(home)
-    return frozenset(slot for owner in list(_live_ownerships) for slot in owner.slots(home))
-
-
-def _sibling_is_standby(home: Path, slot: str) -> bool:
-    """The gateway holding *slot* answers its own status as an unpromoted zero-cut standby, which
-    begins no epoch. Any failure to ask is not standby: unknown ownership never grants the store."""
-    from gateway.control_socket import query_gateway_control
-    status = query_gateway_control(home, "status", slot=slot, timeout=0.5)
-    return bool(status) and status.get("standby") is True
-
-
-def foreign_runtime_owner(home: Path, *, successor: bool = False) -> bool:
-    """True when ANOTHER process holds a runtime lock of *home* that this caller may not begin under.
-
-    Each slot whose lock this process does not hold is probed, including the sibling of a slot it
-    does hold: a slot-b process that booted active beside a serving slot a must not take a's epoch.
-    A sibling that answers as an unpromoted standby begins no epoch, so it does not block. The one
-    other allowance is ``successor``, which only a zero-cut promotion passes: its predecessor still
-    holds slot a while it finishes its in-flight turns. This is a foreign-owner refusal, not
-    permission to write: assert_runtime_epoch_owner separately requires an exact-home reservation.
+def foreign_runtime_owner(home: Path) -> bool:
+    """Refuse a foreign owner of either lock. Only a local reservation holds both.
+    assert_runtime_epoch_owner separately requires exact-home write authority.
     """
-    from gateway.gateway_slot import SLOT_ACTIVE, SLOT_STANDBY, slot_lock_held
+    from gateway.status import is_gateway_runtime_lock_active
     home = canonical_home(home)
-    mine = slots_held_in_process(home)
-    for slot in (SLOT_ACTIVE, SLOT_STANDBY):
-        if slot in mine or not slot_lock_held(home, slot):
-            continue
-        if mine and (successor or _sibling_is_standby(home, slot)):
-            continue
-        return True
-    return False
+    if held_by_this_process(home):
+        return False
+    try:
+        return any(is_gateway_runtime_lock_active(home / name) for name in RUNTIME_LOCK_NAMES)
+    except OSError:
+        return True  # unknown ownership never authorizes an epoch change
 
 
 _maintenance = threading.local()
@@ -403,7 +360,7 @@ def reserve_waiting_out_transient_holders(ownership, homes, *, wait_s: float,
     *cancel* set (a worker thread's caller gave up) ends the wait at once and releases a grant
     that landed meanwhile, raising :class:`ReservationCancelled`: the caller may already have run
     its ownership cleanup, so nobody would ever release a home taken after it."""
-    from hermes_state_reconcile import BROWSE_RECONCILE_PURPOSE
+    from persistence.core.admin import BROWSE_RECONCILE_PURPOSE
     cancel = threading.Event() if cancel is None else cancel
     deadline = time.monotonic() + wait_s
     logged = False
@@ -449,7 +406,7 @@ def live_runtime_owner(home: Path) -> int | None:
 
 @contextmanager
 def exclusive_maintenance(homes, *, purpose: str | None = None):
-    """Reserve every runtime slot before touching a home's managed state.
+    """Reserve the entire home before touching a home's managed state.
 
     This is not an owner-presence check: the reservation remains held through
     publication, excluding startup even before its PID/control socket exists.
@@ -459,7 +416,7 @@ def exclusive_maintenance(homes, *, purpose: str | None = None):
     """
     state = getattr(_maintenance, 'state', None)
     outermost = state is None or state[0] != os.getpid()
-    owner = state[1] if state is not None and not outermost else ProfileOwnership(all_slots=True)
+    owner = state[1] if state is not None and not outermost else ProfileOwnership()
     previous = set(owner.homes)
     try:
         owner.reserve(homes, purpose=purpose)

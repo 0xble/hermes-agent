@@ -53,7 +53,7 @@ async def probe(peer):
     from gateway.session import SessionSource
     from tests.fakes.runtime_owner import initialize_session_authority
     from hermes_cli import web_server
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     class Adapter(BasePlatformAdapter):
         async def connect(self, **kwargs):

@@ -7,6 +7,7 @@ Load when changing `scripts/_setup_guard.sh`, the stale-environment fallback in
 ## Required behavior
 
 Fork patch identity: `run-tests-live-home-guard`.
+Historical identity: `test-runner-live-home-guard` (the same unit, not a separate policy).
 
 When the checkout test environment is missing or stale, `scripts/run_tests.sh`
 refuses to re-exec `run-in-hermes-env` (and therefore refuses `setup-hermes.sh`
@@ -16,6 +17,8 @@ the same `hermes_require_safe_setup` check before invoking setup, so direct
 `scripts/_setup_guard.sh` owns marker checks and refusal. Its read-only Python
 bridge, `scripts/setup_guard.py`, calls the actual runtime path owners.
 Sourcing that library changes no shell options and performs no writes.
+Read-only tool-store selection runs first so admission checks the selected
+destination, not a store the picker has already redirected away from.
 A home is live when any of these hold on the home itself or on a root it resolves to. The profiles parent
 is lexical. When the lexical and canonical roots differ, either live root counts:
 

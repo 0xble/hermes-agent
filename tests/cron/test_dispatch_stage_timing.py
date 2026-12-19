@@ -162,7 +162,7 @@ def test_failed_diagnostic_handler_does_not_change_claims_or_dispatch(trace_home
 
 
 def test_worker_launch_bounds_secret_hydration_and_spawn(trace_home, tmp_path, monkeypatch, caplog):
-    from tools import process_registry
+    from gateway import systemd_scope
 
     job = jobs.create_job(prompt="PRIVATE_JOB_PROMPT", schedule="* * * * *", deliver="local")
     row = executions.create_execution(job["id"], source="builtin")
@@ -172,14 +172,14 @@ def test_worker_launch_bounds_secret_hydration_and_spawn(trace_home, tmp_path, m
     monkeypatch.setattr(scheduler, "load_config_readonly", dict)
     monkeypatch.setattr(scheduler.immutable_releases, "worker_launch_spec",
                         lambda root, env: (sys.executable, tmp_path, env))
-    monkeypatch.setattr(process_registry, "restart_safe_gateway_child_argv",
+    monkeypatch.setattr(systemd_scope, "restart_safe_gateway_child_argv",
                         lambda argv, **kw: SimpleNamespace(argv=argv, mode="detached"))
-    monkeypatch.setattr(process_registry, "systemd_user_bus_env", lambda env: env)
+    monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", lambda env: env)
     monkeypatch.setattr("agent.secret_scope.is_multiplex_active", lambda: False)
     monkeypatch.setattr("cron.scheduler_provider.routed_profile_fire", lambda: False)
-    monkeypatch.setattr("tools.environments.local.build_subprocess_env",
+    monkeypatch.setattr("terminal_backends.local.build_subprocess_env",
                         lambda **kw: {"PRIVATE_ENV_KEY": "PRIVATE_ENV_VALUE"})
-    monkeypatch.setattr("tools.environments.local.strip_launch_profile_env", lambda env: env)
+    monkeypatch.setattr("terminal_backends.local.strip_launch_profile_env", lambda env: env)
     monkeypatch.setattr(scheduler, "_record_external_cron_worker", lambda *args, **kw: None)
     monkeypatch.setattr(scheduler, "_wait_for_external_cron_worker", lambda *args, **kw: True)
 
@@ -229,7 +229,7 @@ def test_worker_launch_bounds_secret_hydration_and_spawn(trace_home, tmp_path, m
 def test_detached_worker_env_carries_job_priority_not_inherited(
         trace_home, tmp_path, monkeypatch, priority, expected):
     """HERMES_WORK_PRIORITY is set from the job, never inherited."""
-    from tools import process_registry
+    from gateway import systemd_scope
 
     job = jobs.create_job(prompt="p", schedule="* * * * *", deliver="local",
                           **({"priority": priority} if priority else {}))
@@ -239,14 +239,14 @@ def test_detached_worker_env_carries_job_priority_not_inherited(
     monkeypatch.setattr(scheduler, "load_config_readonly", dict)
     monkeypatch.setattr(scheduler.immutable_releases, "worker_launch_spec",
                         lambda root, env: (sys.executable, tmp_path, env))
-    monkeypatch.setattr(process_registry, "restart_safe_gateway_child_argv",
+    monkeypatch.setattr(systemd_scope, "restart_safe_gateway_child_argv",
                         lambda argv, **kw: SimpleNamespace(argv=argv, mode="detached"))
-    monkeypatch.setattr(process_registry, "systemd_user_bus_env", lambda env: env)
+    monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", lambda env: env)
     monkeypatch.setattr("agent.secret_scope.is_multiplex_active", lambda: False)
     monkeypatch.setattr("cron.scheduler_provider.routed_profile_fire", lambda: False)
-    monkeypatch.setattr("tools.environments.local.build_subprocess_env", lambda **kw: {
+    monkeypatch.setattr("terminal_backends.local.build_subprocess_env", lambda **kw: {
         "HERMES_WORK_PRIORITY": "background"})
-    monkeypatch.setattr("tools.environments.local.strip_launch_profile_env", lambda env: env)
+    monkeypatch.setattr("terminal_backends.local.strip_launch_profile_env", lambda env: env)
     monkeypatch.setattr(scheduler, "_record_external_cron_worker", lambda *args, **kw: None)
     monkeypatch.setattr(scheduler, "_wait_for_external_cron_worker", lambda *args, **kw: True)
     seen = {}

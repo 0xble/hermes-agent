@@ -806,7 +806,7 @@ here; move a section into a behavior-specific unit when that unit starts owning 
   PATH-resolved branded browser. The pinned dev dependency and Python shard provisioning install
   Chromium on the hosted gate; CI fails if it is missing rather than silently losing coverage.
 - Regression coverage: `tests/tools/test_vault_shadow_dom_live.py`,
-  `tests/tools/test_browser_supervisor.py` (opt-in).
+  `tests/browser/test_browser_supervisor.py` (opt-in).
 
 
 ## Kanban worker exit trailers identify the worker
@@ -837,7 +837,7 @@ here; move a section into a behavior-specific unit when that unit starts owning 
 - Fork patch identity: `sqlite-darwin-holder-scan`.
 - The macOS foreign-holder scan used psutil path metadata for every process's open files, then resolved every path. An unrelated protected or unreachable file could therefore refuse or stall structural maintenance of a healthy isolated database. Match the existing libproc descriptor identities against the watched SQLite family instead. Current hardlink aliases and retired generations remain holders. A failed or interrupted enumeration retains the unknown-holder sentinel alongside any known holders. The real-home I/O tripwire remains enabled.
 - Current checkpoint owner: `hermes_state_holders.foreign_state_db_holders` and the existing `hermes_state_dbfile._iter_darwin_fd_targets`. Related upstream [issue 130610](https://github.com/NousResearch/hermes-agent/issues/130610) and [PR 130616](https://github.com/NousResearch/hermes-agent/pull/130616), commit `d4a9f5ee12c90686dffd6582df29b7abe74cad51` by Yuan Li, independently choose the same native scanner. The fork adaptation also preserves retired-path detection and propagates scan exceptions to the existing fail-closed authority. It does not import the proposed timeout constant absent at this checkpoint or add a parallel scanner.
-- Two native invariant functions in `tests/hermes_state/test_state_db_holders.py` reproduce the failure before the change and exercise real foreign descriptors plus interrupted enumeration. Existing repair, FTS, vacuum and deleted-WAL suites verify sibling admission paths. Retire this patch when a selected upstream revision uses the native scanner with equivalent descriptor and uncertainty contracts.
+- Two native invariant functions in `tests/persistence_sqlite/core/test_state_db_holders.py` reproduce the failure before the change and exercise real foreign descriptors plus interrupted enumeration. Existing repair, FTS, vacuum and deleted-WAL suites verify sibling admission paths. Retire this patch when a selected upstream revision uses the native scanner with equivalent descriptor and uncertainty contracts.
 
 ## Inline Launcher Relaunch Replayed Consumed Arguments
 
@@ -861,9 +861,10 @@ here; move a section into a behavior-specific unit when that unit starts owning 
   update to finalize, then releases its admission without sending anything.
 - The notice also read `logs/update_receipts/latest.json`, which `pm` sync and plugin-check
   receipts replace. A sync finishing after the update made a successful update read as
-  `Updater outcome: ok. Runtime completion is unverified.` When `latest.json` holds a `pm` receipt
-  (it carries `kind`), the notice now reads the newest per-run `update_*.json` instead. An
-  update-owned `latest.json` stays authoritative because the live-fleet settle rewrites only it.
+  `Updater outcome: ok. Runtime completion is unverified.` The shared pointer stays authoritative for
+  legacy update records and records with `kind="update"`. When a package operation replaces
+  it, use `latest-update.json` so a settled fleet survives. Fall back to the newest per-run
+  archive when the dedicated pointer is unavailable.
 - Regression coverage: `test_update_lifecycle_notifications.py`
   (`test_unroutable_marker_waits_for_the_outcome_then_clears`,
   `test_final_outcome_reads_the_update_receipt_after_a_pm_sync_overwrites_latest`), both red on the
@@ -1325,6 +1326,45 @@ Fork-Patch-Backfill: d5c27cacec1af29ca931b6995ac55af59da13305; release-sync
   `install_recovery_lock_path` while preserving the legacy lock check and holding that fence
   through deletion. Guard: `scripts/run_tests.sh tests/pm/test_install_states_gc.py`.
 
+## v0.23.5 published sync attribution
+
+The published round-3 handoff and its follow-up source repairs are release-sync
+adaptations. Bind the missing trailers to the exact published diffs rather than
+rewriting the shared branch or moving the trailer floor. These records identify
+the changes, not their qualification or the disposition of the coverage they touch.
+
+| Published commit | Change |
+| --- | --- |
+| `65fb0b19b47b` | Round-3 merge handoff, including the persistence and gateway ports |
+| `c197c5e21ce0` | Cron and SQLite reconciliation |
+| `32a11bac545b` | Upstream-only release workflow test disposition and fixture ports |
+| `d5ab2a075dfd` | Codex image-scan arity and persistence fixture ports |
+| `af393f3e09ce` | Notice, pruning, and cooldown fixture ports |
+| `e3b76436f7d1` | Ownership and idle-compaction fixture ports |
+| `86ea0e049c57` | Prompt surface snapshot regeneration |
+| `393bbbebc9fe` | Compression cooldown test port to the messages handle |
+
+- Fork patch identity for this sync's later repairs (resume fixtures from f3c3fb8fb427,
+  typed-persistence test ports from 86e4ce447bd0): `sync-v0.23.5`, an alias of the
+  release-sync adaptations above.
+- Fork patch identity for the v1.0.0 sync's merge repairs and test ports (`sync-v1.0.0`): an alias of
+  the release-sync adaptations above, covering the typed-seam ports, the moved-module retargets and
+  the clock and registry fixes made while carrying the fork onto upstream v1.0.0.
+- Upstream catalog parse-once fixes carried ahead of their release (08a4df96e2e,
+  d65ce2b785f without its `plugin_identity` half, 82bd558cb15, all in v0.23.6): without
+  them a profile rescan re-parses the whole in-tree catalog and outlasts the 5s
+  `rescan-profiles` answer bound. Retire at the next sync that includes v0.23.6.
+
+Fork-Patch-Backfill: c5dbad9e57ac28c1300bee0072240f4567f3831f; release-sync
+Fork-Patch-Backfill: 3fc894a2ea974cd3f28503c0729e7409fe8afd20; release-sync
+Fork-Patch-Backfill: a66e2192853d05e237a81479c4198c8745036219; release-sync
+Fork-Patch-Backfill: f87a9b17ebc3e36dfae17fcd50b801d9218cb936; release-sync
+Fork-Patch-Backfill: f27693d00e5e93f2fab9aaa2907aa4776959b357; release-sync
+Fork-Patch-Backfill: caacf09f7f71e1cd42697e7170844d9c611b7fd8; evidence
+Fork-Patch-Backfill: 2895d75cbcc5f6a55f513bdca2efac7bea36dae9; evidence
+Fork-Patch-Backfill: 7019b3bcad674fb96d60771eaeb83dc2778037eb; evidence
+Fork-Patch-Backfill: c9abf2698be92c6b9da8e43c84e6e7e48f3f7767; evidence
+
 ## Gateway Subcommand Exit Codes
 
 - Fork patch identity: `gateway-cli-exit-code`.
@@ -1360,7 +1400,7 @@ Fork-Patch-Backfill: d5c27cacec1af29ca931b6995ac55af59da13305; release-sync
   key. A delegate-owned background process therefore failed the liveness check,
   and its still-needed environment could be torn down. The query now matches
   either the container key or raw owner, preserving both callers' semantics.
-- Guard: `tests/tools/test_process_registry_owner_chain.py`
+- Guard: `tests/terminal_backends/test_process_registry_owner_chain.py`
   (`test_has_active_processes_matches_container_key_and_raw_owner`) and
   `tests/tools/test_terminal_tool_lifecycle.py`
   (`test_cleanup_inactive_env_keeps_container_with_owner_spawned_process`).
@@ -1459,7 +1499,7 @@ Fork-Patch-Backfill: d5c27cacec1af29ca931b6995ac55af59da13305; release-sync
 - Retire when upstream skips unused launcher prefetch or reaps every prefetch
   child before launcher exit. Roll back the commit carrying this patch identity.
 
-Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test_admission_canary.py`, `tests/gateway/test_automation_upgrade_admission.py`, `tests/gateway/test_legacy_delegation_refusal.py`, `tests/hermes_cli/test_rollback_diagnostics.py`, `tests/gateway/test_automation_rebound_route.py`, `tests/gateway/test_billing_failure_transcript.py`, `tests/agent/test_billing_proxy_error_classification.py`, `tests/agent/test_billing_outage_shared_cooldown.py`, `tests/agent/test_request_client_reuse_abort_races.py`, `tests/hermes_cli/test_gateway_multiplex_lifecycle.py`, `tests/hermes_cli/test_profiles.py`, `tests/agent/test_compaction_prompt_rebuild.py`, `tests/hermes_cli/test_update_launchd_restart_verification.py`, `tests/gateway/test_update_lifecycle_notifications.py`, `tests/gateway/test_cancel_background_drain.py`, `tests/scripts/test_candidate_scripts.py`, `tests/hermes_cli/test_gateway_launchd_supervised_child.py`, `tests/scripts/install/test_dmg_install_driver.py`, `tests/gateway/test_telegram_flood_coherence.py`, `tests/plugins/memory/test_hindsight_provider.py`, `tests/hermes_cli/test_model_alias_credentials.py`, `tests/gateway/test_delivery_ledger.py`, `tests/gateway/test_update_result_heading.py`, `tests/gateway/test_delegation_auto_resume.py`, `tests/gateway/test_telegram_unsupported_link_targets.py`, `tests/hermes_cli/test_gateway.py`, `tests/e2e/core/tenancy/test_two_tenant_gateway.py`, `tests/e2e/core/tenancy/test_two_tenant_desktop_backend.py`, `tests/test_scratch_dir.py`, `tests/gateway/test_agent_update_launcher.py`, `tests/tools/test_shared_container_task_id.py`, `tests/tools/test_vault_shadow_dom_live.py`, `tests/tools/test_browser_supervisor.py`, `tests/hermes_cli/test_kanban_worker_exit_trailer.py`, `tests/hermes_cli/test_gpt6_tiers_registration.py`, `tests/hermes_cli/test_update_parked_branch_guard.py`, `tests/hermes_state/test_state_db_holders.py`, `tests/hermes_cli/test_venv_sync_relaunch.py`, `tests/agent/test_thread_scoped_output.py`, `tests/gateway/test_update_failure_autostash.py`, `tests/gateway/test_update_failure_notice.py`, `tests/gateway/test_update_staging_failure_notice.py`, `tests/hermes_cli/test_update_host_obligation.py`, `tests/gateway/test_shutdown_watchdog.py`, `tests/tui_gateway/test_display_watch.py`, `tests/pm/test_environment_build.py`, `tests/gateway/test_windows_venv_import_guard.py`, `tests/gateway/test_browse_reservation_release_race.py`, `tests/gateway/test_telegram_rich_message_admission.py`, `tests/gateway/test_native_admission_metadata.py`, `tests/gateway/test_watch_automation_admission.py`, `tests/gateway/test_synthetic_native_admission.py`, `tests/gateway/test_multiplex_pending_recovery.py`, `tests/pm/test_extras.py`, `tests/gateway/test_cron_active_work_drain.py`, `tests/cron/test_restart_safe_worker.py`, `tests/tools/test_memory_transactions.py`, `tests/tools/test_memory_tool.py`, `tests/gateway/test_restart_drain.py`, `tests/hermes_cli/test_update_head_moved_gate.py`, `tests/gateway/test_display_null_turn_wiring.py`, `tests/agent/test_voice_turn_route.py`, `tests/hermes_cli/test_update_external_supervisor_sweep.py`, `tests/hermes_cli/test_update_outgoing_gateway_identity.py`, `tests/cron/test_cron_explicit_empty_toolsets.py`, `tests/pm/test_install_states_gc.py`, `tests/hermes_cli/test_gateway_exit_code.py`, `tests/hermes_cli/test_gateway_agent_update_owner.py`, `tests/gateway/test_agent_update_profile_scope.py`, `tests/tools/test_process_registry_owner_chain.py`, `tests/tools/test_terminal_tool_lifecycle.py`, `tests/hermes_cli/test_shared_metrics_install_run.py`, `tests/gateway/test_bot_mailbox_async.py`, `tests/gateway/test_api_drain_owner.py`, `tests/gateway/test_api_admission_off_loop.py`, `tests/tools/test_process_registry_model_not_found.py`, `tests/tools/test_async_delegation.py`, `tests/hermes_cli/test_chat_banner_prefetch.py`, `tests/hermes_cli/test_tui_first_run_routing.py`, `tests/e2e/core/security/test_attach_handshake.py`,
+Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test_admission_canary.py`, `tests/gateway/test_automation_upgrade_admission.py`, `tests/gateway/test_legacy_delegation_refusal.py`, `tests/hermes_cli/test_rollback_diagnostics.py`, `tests/gateway/test_automation_rebound_route.py`, `tests/gateway/test_billing_failure_transcript.py`, `tests/agent/test_billing_proxy_error_classification.py`, `tests/agent/test_billing_outage_shared_cooldown.py`, `tests/agent/test_request_client_reuse_abort_races.py`, `tests/hermes_cli/test_gateway_multiplex_lifecycle.py`, `tests/hermes_cli/test_profiles.py`, `tests/agent/test_compaction_prompt_rebuild.py`, `tests/hermes_cli/test_update_launchd_restart_verification.py`, `tests/gateway/test_update_lifecycle_notifications.py`, `tests/gateway/test_cancel_background_drain.py`, `tests/scripts/test_candidate_scripts.py`, `tests/hermes_cli/test_gateway_launchd_supervised_child.py`, `tests/scripts/install/test_dmg_install_driver.py`, `tests/gateway/test_telegram_flood_coherence.py`, `tests/plugins/memory/test_hindsight_provider.py`, `tests/hermes_cli/test_model_alias_credentials.py`, `tests/gateway/test_delivery_ledger.py`, `tests/gateway/test_update_result_heading.py`, `tests/gateway/test_delegation_auto_resume.py`, `tests/gateway/test_telegram_unsupported_link_targets.py`, `tests/hermes_cli/test_gateway.py`, `tests/e2e/core/tenancy/test_two_tenant_gateway.py`, `tests/e2e/core/tenancy/test_two_tenant_desktop_backend.py`, `tests/test_scratch_dir.py`, `tests/gateway/test_agent_update_launcher.py`, `tests/tools/test_shared_container_task_id.py`, `tests/tools/test_vault_shadow_dom_live.py`, `tests/browser/test_browser_supervisor.py`, `tests/hermes_cli/test_kanban_worker_exit_trailer.py`, `tests/hermes_cli/test_gpt6_tiers_registration.py`, `tests/hermes_cli/test_update_parked_branch_guard.py`, `tests/persistence_sqlite/core/test_state_db_holders.py`, `tests/hermes_cli/test_venv_sync_relaunch.py`, `tests/agent/test_thread_scoped_output.py`, `tests/gateway/test_update_failure_autostash.py`, `tests/gateway/test_update_failure_notice.py`, `tests/gateway/test_update_staging_failure_notice.py`, `tests/hermes_cli/test_update_host_obligation.py`, `tests/gateway/test_shutdown_watchdog.py`, `tests/tui_gateway/test_display_watch.py`, `tests/pm/test_environment_build.py`, `tests/gateway/test_windows_venv_import_guard.py`, `tests/gateway/test_browse_reservation_release_race.py`, `tests/gateway/test_telegram_rich_message_admission.py`, `tests/gateway/test_native_admission_metadata.py`, `tests/gateway/test_watch_automation_admission.py`, `tests/gateway/test_synthetic_native_admission.py`, `tests/gateway/test_multiplex_pending_recovery.py`, `tests/pm/test_extras.py`, `tests/gateway/test_cron_active_work_drain.py`, `tests/cron/test_restart_safe_worker.py`, `tests/tools/test_memory_transactions.py`, `tests/tools/test_memory_tool.py`, `tests/gateway/test_restart_drain.py`, `tests/hermes_cli/test_update_head_moved_gate.py`, `tests/gateway/test_display_null_turn_wiring.py`, `tests/agent/test_voice_turn_route.py`, `tests/hermes_cli/test_update_external_supervisor_sweep.py`, `tests/hermes_cli/test_update_outgoing_gateway_identity.py`, `tests/cron/test_cron_explicit_empty_toolsets.py`, `tests/pm/test_install_states_gc.py`, `tests/hermes_cli/test_gateway_exit_code.py`, `tests/hermes_cli/test_gateway_agent_update_owner.py`, `tests/gateway/test_agent_update_profile_scope.py`, `tests/terminal_backends/test_process_registry_owner_chain.py`, `tests/tools/test_terminal_tool_lifecycle.py`, `tests/hermes_cli/test_shared_metrics_install_run.py`, `tests/gateway/test_bot_mailbox_async.py`, `tests/gateway/test_api_drain_owner.py`, `tests/gateway/test_api_admission_off_loop.py`, `tests/tools/test_process_registry_model_not_found.py`, `tests/tools/test_async_delegation.py`, `tests/hermes_cli/test_chat_banner_prefetch.py`, `tests/hermes_cli/test_tui_first_run_routing.py`, `tests/e2e/core/security/test_attach_handshake.py`,
   `tests/gateway/test_automation_runtime_retry.py`.
 ## Turn worker reset during a concurrent first import
 
@@ -1530,6 +1570,62 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
 - Contract tests: `tests/gateway/test_owner_screened_background_failures.py`,
   `tests/gateway/test_headless_completion_io.py::test_completion_spooled_with_a_legacy_forced_blocker_replays_without_it`.
 
+## Fork behavior across the v1 storage and routing changes
+
+- Fork patch identities are `release-defects`, `gateway-telegram-topic-tool` and `delegation-restart-survival`.
+- A Telegram topic needs a durable owner, a binding and settings before its first turn.
+  Preserve an occupied destination during a conditional move. Verify each saved route against
+  its requested content. An icon write failure must leave the opening brief deliverable.
+  See `tests/gateway/test_telegram_topic_owner_routing.py`, `test_routing_save_delta.py`
+  and `test_telegram_topic_tool.py` in the same directory.
+- Preserve the admitted provider, endpoint, explicit alias and reasoning effort across retries
+  and delegation recovery. Commit the alias migration before stamping the config version.
+  See `tests/tools/test_delegate_task_model_alias.py`, `tests/gateway/test_session_model_override_credential_pool.py`
+  and `tests/hermes_cli/test_config_migration_transaction.py`.
+- Preserve pending deliveries and the latest interrupted output when shutdown races a worker.
+  A cancelled restart must release its polling task. See `tests/gateway/test_cancel_pending_restart.py`
+  and `tests/agent/subagents/test_delegate_interrupted_partial_output.py`.
+- Hosted processes must skip local shutdown receipts. See `tests/tools/test_process_registry_exit_marker_semantics.py`.
+- Use the selected browser session for inspection, entry and readback, even when another tab
+  has the same origin. Keep the original task for authorization. See
+  `tests/tools/test_browser_vault_origin_guard.py` and `tests/tools/test_browser_vault_manager_card.py`.
+- Scope SSH connection reuse to the profile, key path and agent socket. Keep local process
+  lookups, recovery checkpoints and shutdown receipts with the spawning profile.
+  See `tests/terminal_backends/test_ssh_environment.py` and `tests/tools/test_multiplex_tool_memo_scope.py`.
+- Keep the sudo cache local to the profile and session. Let the secret resolver refuse
+  unscoped access. Feed watches and live terminal output the same masked chunks as the
+  process buffer. See `tests/tools/test_sudo_password_redaction.py`.
+- A repeated tool call ID must not overwrite the file linked by an earlier transcript.
+  Preserve the first spill path, allocate a distinct path on collision and protect remote
+  copies against replacement. See `tests/tools/test_tool_result_storage.py` and
+  [upstream issue 133892](https://github.com/NousResearch/hermes-agent/issues/133892).
+- Retire each correction when the corresponding upstream path passes its guard with the fork enabled.
+
+## Hourly settlement marks
+
+- Fork patch identity: `release-defects`.
+- In `persistence/sqlite/housekeeping/_settled_results.py`, record live admissions
+  and terminal steers separately so SQLite uses the held and steering indexes.
+  The combined predicate scans admission history while holding the writer lock.
+  Keep the mark and its waiting set in the same transaction.
+- Retire when upstream bounds both lookups and preserves the retry horizon.
+  See `tests/persistence_sqlite/core/test_lock_hold_indexes.py` and
+  `tests/persistence_sqlite/housekeeping/test_settled_result_compaction.py`.
+
+## Session accounting during turn startup
+
+- Fork patch identity: `release-defects`.
+- In `persistence/sqlite/_holder.py`, keep the sessions in the active batch
+  visible under the same lock as queued deltas. Reads of a single session,
+  model route or prompt cache clock wait only for usage queued or being
+  written for that session. Global totals, explicit flushes and shutdown
+  still drain all sessions.
+  Preserve the nonblocking event loop and recall behavior.
+- Retire when upstream provides equivalent isolation and passes
+  `tests/agent/test_async_token_accounting.py` and
+  `tests/gateway/test_loop_lock_waits.py`. Reverting restores global read
+  waits without changing stored usage or schema.
+
 ## Turn Lease Release After Count Failure
 
 - Fork patch identity: `turn-lease-release-after-count-failure`.
@@ -1548,3 +1644,41 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   `tests/gateway/test_runtime_worker_shutdown.py` (route published mid-count and mid-listing).
 - Upstream `main` and `v1.0.4` still release sequentially and walk the live map. Offer upstream, and
   retire when a released upstream passes these guards without this patch.
+
+## Worker-saved prepared summaries
+
+- Fork patch identity: `release-defects`.
+- A managed worker saves a closed chat's prepared summary under
+  `_prepared_compaction_summary` as a `session.sidecars` patch. The key is in
+  `SESSION_SIDECAR_KEYS` (`persistence/workers/vocabulary.py`). The worker checks
+  `SIDECAR_PATCH_MAX_BYTES` (1 MiB) before journaling and the owner checks it on receipt.
+  Archive and prune operations retain their original key set and cannot write this summary.
+- The worker store drops a sidecar patch the owner refuses as `invalid_params`
+  on its first send instead of latching it. The receipt rolled back, so only
+  that best-effort write fails, never the close-time flush or finish (#8072).
+- Retire when upstream lets workers save prepared summaries and keeps refused
+  best-effort sidecars non-fatal. Guard:
+  `tests/persistence_sqlite/workers/test_runtime_worker_prepared_summary.py`.
+
+## Setup-timeout resend notice on automated turns
+
+- Fork patch identity: `release-defects`.
+- `gateway/run_turn_setup_guard.py::run_preagent_setup` answered every pre-agent setup
+  timeout with "Please resend your message" unless the sender was a known bot. A session-relay
+  note and a loop tick queued behind a held session lease in the same Telegram topic each timed
+  out and told the owner to resend a message he never sent.
+- `_resend_notice_owed` sends the notice only for a turn carrying a person's input:
+  `gateway/platforms/event.py::carries_person_input` (merged follow-ups included), the restart
+  resume of a person's turn (`_resume_human`), or a person's `session.steer` latched for this
+  claim before it adopted an agent (`_person_steer_latched`, lost at settlement otherwise). The
+  bot-peer rule still applies first. Automated turns keep the error log, stack dump and failed
+  admission result; /stop and /new are unchanged.
+- `carries_person_input` treats a relay header on the first or last line as a relay note
+  (`is_agent_origin_text`), and treats the upstream connector's `delivered_via_upstream_relay` as
+  a transport, since it also carries a person's Slack or Discord message. `turn_origin_for_event`
+  is unchanged.
+- Guards: `tests/gateway/test_preagent_setup_timeout.py`, including the relay-note and loop-tick
+  incidents, a header-first relay on the owner's account, connector-delivered person and relay
+  messages, merged and resumed person turns, and a loop tick steered by a person during setup.
+- Upstream-origin: upstream `run_turn_setup_guard.py` (PR #153667) has the same bot-only check
+  at `9a8f5e4f4c97`. Retire when upstream gates the notice on human origin.

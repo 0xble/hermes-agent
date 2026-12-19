@@ -20,6 +20,7 @@ from gateway.run_turn_runner import TurnRunner
 from gateway.session import Platform, SessionSource
 from gateway.session_policy import LocalSessionPolicy
 from gateway.turn_context import TurnContext
+from persistence_assembly import profile_scope
 from tests.e2e.core.providers.test_fallback_providers import _expired_nous_auth, _portal
 from tests.fakes.fake_llm_provider import FakeLLMServer
 from tests.gateway.test_pre_agent_fallback_notice import _runner_with_real_runtime_resolution
@@ -29,17 +30,14 @@ def _runner():
     runner = _runner_with_real_runtime_resolution()
     runner.session_authorities = runner.session_authority = None
     runner._gateway_loop = None
+    runner._idle_compact_after_for_source.return_value = 0
     owner = object.__new__(GatewayRunner)
     for key in ("session-a", "session-b"):
         owner._session_state(key)
     runner._session_state = owner._session_state
     runner._peek_session_state = owner._peek_session_state
     runner._resolve_session_key_or_none.side_effect = lambda source=None, session_key=None: session_key
-    runner._last_attended_decision = None
-    # A generic MagicMock here invents an attended decision and can accidentally heal the broken
-    # route before HTTP dispatch. Bind the real disabled-attended path and real notice storage.
-    for name in ("_consume_pre_agent_fallback_notice", "_handoff_attended_state",
-                 "_attended_resolution_for_session", "_attended_route_for_session"):
+    for name in ("_consume_pre_agent_fallback_notice", "_handoff_runtime_state"):
         setattr(runner, name, types.MethodType(getattr(GatewayTurnMixin, name), runner))
     runner._agent_cache_lock = threading.Lock()
     runner._agent_cache = {}
@@ -160,7 +158,7 @@ def test_policy_notice_stays_with_resolved_session(monkeypatch, tmp_path, first_
 
 
 @pytest.mark.parametrize("follow_profile", [False, True], ids=["frozen", "following-explicit"])
-def test_local_explicit_reasoning_survives_live_attended_enablement(monkeypatch, tmp_path, follow_profile):
+def test_local_explicit_reasoning_survives_live_profile_edits(monkeypatch, tmp_path, follow_profile):
     """A profile edit cannot replace the LOCAL client's explicit launch reasoning at dispatch."""
     from dataclasses import replace
 
@@ -179,19 +177,17 @@ def test_local_explicit_reasoning_survives_live_attended_enablement(monkeypatch,
         monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
         monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
         runner = _runner()
-        runner.session_authority = SimpleNamespace(db=SimpleNamespace(db_path=str(home / "state.db")),
-                                                   sessions={})
+        runner.session_authority = SimpleNamespace(
+            persistence=SimpleNamespace(scope=profile_scope(home=home)), sessions={},
+        )
         runner._session_reasoning_overrides = {}
         runner.session_store.get_reasoning_override.return_value = None
         # Restore production reasoning resolution rather than inherit MagicMock decisions from
-        # the fallback harness. The policy selector and both request-boundary callbacks stay real.
-        for name in ("_load_attended_reasoning_config", "_resolve_session_reasoning_config",
+        # the fallback harness. The policy selector and request callback stay real.
+        for name in ("_resolve_session_reasoning_config",
                      "_session_reasoning_override"):
             setattr(runner, name, types.MethodType(getattr(GatewayRunner, name), runner))
         runner._load_reasoning_config = GatewayRunner._load_reasoning_config
-        # Exercise the inactive/default decision as well as feature enablement, without an idle
-        # timer, a new-session stamp, or an attended-model switch obscuring the reasoning change.
-        runner._session_state("session-a").conversation.last_user_activity_at = 0.0
         policy = replace(_policy(frozen, tmp_path), request_json=json.dumps({
             "reasoning": "low", "follow_profile_config": follow_profile, "toolsets": [],
         }))
@@ -219,9 +215,8 @@ def test_local_explicit_reasoning_survives_live_attended_enablement(monkeypatch,
             first_agent = ctx.agent_holder[0]
             first_reasoning = dict(first_agent.reasoning_config or {})
             # The stored policy and the LOCAL turn's snapshot remain unchanged while the owning
-            # profile enables attended routing and raises its default effort.
+            # profile raises its default effort.
             live["agent"]["reasoning_effort"] = "high"
-            live["model"]["attended"] = {"model": "attended-model", "reasoning_effort": "high"}
             (home / "config.yaml").write_text(json.dumps(live))
             second = turn.run_sync()
             agent = ctx.agent_holder[0]

@@ -1,7 +1,7 @@
 """``telegram_topic`` creates and edits Telegram DM topics as Hermes sessions.
 
 Driven through the real gateway objects: a real ``SessionStore`` (routing write-through, restart
-rehydration), a real ``SessionDB`` (titles, topic bindings, icon state) and the runner's own
+rehydration), a real profile store (titles, topic bindings, icon state) and the runner's own
 ``/model`` and ``/reasoning`` commit paths. Only Telegram and model resolution are faked.
 """
 
@@ -16,8 +16,9 @@ import pytest
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.session import SessionSource, SessionStore
 from gateway.telegram_topic_sessions import TopicRequestError, TopicSpec, create_topic_session, edit_topic_session
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
 from plugins.platforms.telegram.adapter import TelegramAdapter
+from tests.fixtures.storage_seed import seed_session
 
 CHAT = "2027045491"
 ICONS = [{"emoji": "🧵", "custom_emoji_id": "icon-thread"}, {"emoji": "💡", "custom_emoji_id": "icon-idea"}]
@@ -77,10 +78,15 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda provider, **_: {
         "provider": provider, "api_key": "sk-x",
     })
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda _: None)
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.enable_telegram_topic_mode(chat_id=CHAT, user_id=CHAT)
-    yield SimpleNamespace(path=tmp_path, db=db)
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda provider, target_model=None, base_url=None: None)
+    # The profile home is the active scope: the runner and its session store resolve this state.db.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = open_persistence(profile_scope(home=tmp_path))
+    db.routing.enable_topic_mode(chat_id=CHAT, user_id=CHAT)
+    home = SimpleNamespace(path=tmp_path, db=db, stores=[])
+    yield home
+    for store in home.stores:
+        store.close_all_db_handles()
     db.close()
 
 
@@ -92,9 +98,9 @@ def _runner(home, adapter, *, auto_icons=False):
         enabled=True, token="***", extra={"auto_topic_icons": auto_icons})})
     runner.adapters = {Platform.TELEGRAM: adapter}
     runner.session_store = SessionStore(sessions_dir=home.path / "sessions", config=runner.config)
-    # One state.db behind both the routing index and the title/binding store, as in production.
-    runner.session_store._db = home.db
-    runner._session_db = AsyncSessionDB(home.db)
+    # One state.db behind both the routing index and the title/binding store, as in production: the
+    # store and the runner resolve the active profile's handle on it.
+    home.stores.append(runner.session_store)
     runner._agent_cache, runner._agent_cache_lock = {}, None
     runner._session_model_overrides = {}
     runner._pending_model_notes = {}
@@ -109,9 +115,9 @@ def _runner(home, adapter, *, auto_icons=False):
 async def _seed_caller(runner, home, thread_id="297206", title="Calling Topic", icon="🧵"):
     source = _source(thread_id=thread_id)
     entry = await runner.async_session_store.get_or_create_session(source)
-    await runner._session_db.set_session_title_in_lineage(entry.session_id, title)
+    await home.db.aio.sessions.set_title_in_lineage(entry.session_id, title)
     if icon:
-        home.db.record_telegram_topic_icon_state(CHAT, thread_id, emoji=icon, owner="manual")
+        home.db.routing.record_topic_icon(chat_id=CHAT, thread_id=thread_id, custom_emoji_id=None, emoji=icon, owner="manual")
     return entry
 
 
@@ -219,11 +225,11 @@ async def test_create_binds_a_new_session_with_every_setting_and_starts_it(home)
     assert result["warnings"] == []
     adapter.get_forum_topic_icon_options.assert_awaited_once()
     # Bound session, user-authority title, icon recorded as manual so auto-renames keep it.
-    binding = home.db.get_telegram_topic_binding(chat_id=CHAT, thread_id="4242")
-    assert binding["session_id"] == sid and binding["session_key"] == key
-    assert home.db.get_session_title(sid) == "Planning Room"
-    assert home.db.get_session_title_source(sid) == "user"
-    assert home.db.get_telegram_topic_icon_state(CHAT, "4242")["owner"] == "manual"
+    binding = home.db.routing.get_topic_binding(chat_id=CHAT, thread_id="4242")
+    assert binding.session_id == sid and binding.session_key == key
+    assert home.db.sessions.get_title(sid) == "Planning Room"
+    assert home.db.sessions.get_title_source(sid).value == "user"
+    assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242").owner == "manual"
     # The brief is shown in the topic and admitted as the session's first turn, never as a command.
     expected_origin = "Split from [🧵 Calling Topic](https://t.me/hermes_test_bot/297206/297206)"
     assert cast(Any, TelegramAdapter).format_message(None, expected_origin) == expected_origin
@@ -297,22 +303,21 @@ async def test_unsupported_icon_creates_the_topic_once_with_a_warning(home):
     assert adapter.created == [{"chat_id": int(CHAT), "name": "Room", "icon": None}]
     assert result["thread_id"] == "4242" and result["brief_delivered"] and result["icon"] is None
     assert any("'🔑'" in warning and "no icon" in warning for warning in result["warnings"])
-    assert home.db.get_telegram_topic_binding(chat_id=CHAT, thread_id="4242")["session_id"] == result["session_id"]
+    assert home.db.routing.get_topic_binding(chat_id=CHAT, thread_id="4242").session_id == result["session_id"]
     assert len(adapter.admitted) == 1
 
 
 @pytest.mark.asyncio
-async def test_unsupported_icon_falls_back_to_a_fitting_catalog_icon(home):
+async def test_unsupported_icon_is_not_guessed_from_the_title(home):
     adapter = FakeTelegram()
     runner = _runner(home, adapter)
 
     result = await create_topic_session(runner, _source(), TopicSpec(name="Brainstorm launch ideas", icon="🔑"))
 
-    assert adapter.created == [{"chat_id": int(CHAT), "name": "Brainstorm launch ideas", "icon": "icon-idea"}]
-    assert result["icon"] == "💡"
+    assert adapter.created == [{"chat_id": int(CHAT), "name": "Brainstorm launch ideas", "icon": None}]
+    assert result["icon"] is None
     assert any("'🔑'" in warning and "💡" in warning for warning in result["warnings"])
-    # A fallback is not the caller's pick, so automatic icon selection may still replace it.
-    assert home.db.get_telegram_topic_icon_state(CHAT, "4242")["owner"] == "auto"
+    assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242") is None
 
 
 @pytest.mark.asyncio
@@ -325,6 +330,7 @@ async def test_create_without_an_icon_still_creates_the_topic(home, auto_icons):
 
     assert adapter.created == [{"chat_id": int(CHAT), "name": "Toolkit", "icon": None}]
     assert any("No topic icon was given" in warning for warning in result["warnings"])
+    assert home.db.routing.get_topic_binding(chat_id=CHAT, thread_id="4242").session_id == result["session_id"]
 
 
 @pytest.mark.asyncio
@@ -341,9 +347,46 @@ async def test_create_without_an_available_icon_set_warns_and_reports_no_icon(ho
     assert adapter.created == [{"chat_id": int(CHAT), "name": "Toolkit", "icon": None}]
     assert result["icon"] is None
     assert any("icon" in warning.lower() and "unavailable" in warning.lower() for warning in result["warnings"])
-    assert home.db.get_telegram_topic_icon_state(CHAT, "4242") is None
-    assert home.db.get_telegram_topic_binding(chat_id=CHAT, thread_id="4242")["session_id"] == result["session_id"]
+    assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242") is None
+    assert home.db.routing.get_topic_binding(chat_id=CHAT, thread_id="4242").session_id == result["session_id"]
     adapter.get_forum_topic_icon_options.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_icon_storage_failure_does_not_lose_or_repeat_the_opening(home, monkeypatch):
+    icon, failed_write = "💡", "record_topic_icon"
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+    original = getattr(type(home.db.routing), failed_write)
+    monkeypatch.setattr(type(home.db.routing), failed_write, MagicMock(side_effect=RuntimeError("write failed")))
+    result = await create_topic_session(runner, _source(), TopicSpec(
+        name="Brainstorm launch ideas", icon=icon, message="start here", model="gpt-test", reasoning="xhigh"))
+
+    assert result["brief_delivered"] and result["icon"] == "💡"
+    assert any("icon storage" in warning for warning in result["warnings"])
+    assert result["model_status"] == result["reasoning_status"] == "applied"
+    assert len(adapter.created) == len(adapter.sent) == len(adapter.admitted) == 1
+    assert adapter.sent[0]["metadata"]["thread_id"] == adapter.admitted[0].source.thread_id == "4242"
+    assert adapter.admitted[0].message_id == "m1"
+    assert adapter.admitted[0].text.endswith("start here")
+
+    # Repair only the icon on the existing topic, never replay its opening.
+    monkeypatch.setattr(type(home.db.routing), failed_write, original)
+    await edit_topic_session(runner, _source(), "4242", TopicSpec(icon="💡"))
+    assert len(adapter.created) == len(adapter.sent) == len(adapter.admitted) == 1
+    state = await home.db.aio.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242")
+    assert (state.emoji, state.owner) == ("💡", "manual")
+
+
+@pytest.mark.asyncio
+async def test_visible_brief_without_admission_is_not_reported_as_unsent(home):
+    adapter = FakeTelegram()
+    adapter.handle_message = AsyncMock()  # no gateway acceptance
+    runner = _runner(home, adapter)
+    with pytest.raises(TopicRequestError, match="shown.*admission.*Do not resend"):
+        await create_topic_session(runner, _source(), TopicSpec(name="Room", message="start here"))
+    assert len(adapter.sent) == 1
+    adapter.handle_message.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -393,7 +436,7 @@ async def test_create_reports_an_undelivered_brief_and_never_admits_it(home):
         await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡", message="start here"))
     # The topic and its session exist and are bound; only the brief is missing, and the session never
     # starts working from a brief the user was not shown.
-    assert home.db.get_telegram_topic_binding(chat_id=CHAT, thread_id="4242")["session_id"]
+    assert home.db.routing.get_topic_binding(chat_id=CHAT, thread_id="4242").session_id
     assert adapter.admitted == []
 
     adapter.send = AsyncMock(side_effect=RuntimeError("network down"))
@@ -450,16 +493,16 @@ async def test_a_create_that_failed_after_telegram_is_finished_by_the_suggested_
 
     with pytest.raises(TopicRequestError, match="action=edit thread_id=4242 name='Room' icon='💡' reasoning='high'") as err:
         await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡", reasoning="high"))
-    assert home.db.get_telegram_topic_binding(chat_id=CHAT, thread_id="4242") is None
+    assert home.db.routing.get_topic_binding(chat_id=CHAT, thread_id="4242") is None
     assert "action=edit" in str(err.value)
 
     runner._record_telegram_topic_binding = bind
     result = await edit_topic_session(runner, _source(), "4242", TopicSpec(name="Room", reasoning="high"))
 
-    binding = home.db.get_telegram_topic_binding(chat_id=CHAT, thread_id="4242")
-    assert binding["session_id"] == result["session_id"]
+    binding = home.db.routing.get_topic_binding(chat_id=CHAT, thread_id="4242")
+    assert binding.session_id == result["session_id"]
     assert result["relay"] == f"hermes:default/{result['session_id']}"
-    assert home.db.get_session_title(result["session_id"]) == "Room"
+    assert home.db.sessions.get_title(result["session_id"]) == "Room"
     key = runner._session_key_for_source(_source(thread_id="4242"))
     assert runner._resolve_session_reasoning_config(session_key=key) == {"enabled": True, "effort": "high"}
 
@@ -492,17 +535,17 @@ async def test_edit_follows_a_restored_binding_instead_of_repointing_the_topic(h
     adapter = FakeTelegram()
     runner = _runner(home, adapter)
     created = await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
-    older = home.db.create_session(session_id="older-session", source="telegram")
-    home.db.bind_telegram_topic(chat_id=CHAT, thread_id="4242", user_id=CHAT,
+    older = seed_session(home.db, "older-session", "telegram")
+    home.db.routing.bind_topic(chat_id=CHAT, thread_id="4242", user_id=CHAT,
                                 session_key=runner._session_key_for_source(_source(thread_id="4242")),
                                 session_id="older-session")
 
     result = await edit_topic_session(runner, _source(), "4242", TopicSpec(name="Renamed", reasoning="low"))
 
     assert result["session_id"] == "older-session" != created["session_id"]
-    assert home.db.get_telegram_topic_binding(chat_id=CHAT, thread_id="4242")["session_id"] == "older-session"
-    assert home.db.get_session_title("older-session") == "Renamed"
-    assert home.db.get_session_title(created["session_id"]) == "Room"
+    assert home.db.routing.get_topic_binding(chat_id=CHAT, thread_id="4242").session_id == "older-session"
+    assert home.db.sessions.get_title("older-session") == "Renamed"
+    assert home.db.sessions.get_title(created["session_id"]) == "Room"
     del older
 
 
@@ -517,8 +560,8 @@ async def test_a_model_edit_on_a_restored_topic_resolves_and_lands_on_the_topics
     created = await create_topic_session(runner, _source(), TopicSpec(
         name="Room", icon="💡", model="gpt-test", provider="openai-codex", reasoning="high"))
     key = runner._session_key_for_source(_source(thread_id="4242"))
-    home.db.create_session(session_id="older-session", source="telegram")
-    home.db.bind_telegram_topic(chat_id=CHAT, thread_id="4242", user_id=CHAT, session_key=key,
+    seed_session(home.db, "older-session", "telegram")
+    home.db.routing.bind_topic(chat_id=CHAT, thread_id="4242", user_id=CHAT, session_key=key,
                                 session_id="older-session")
     seen_running = []
     runner._is_session_running = lambda k: seen_running.append(k) or False
@@ -549,7 +592,7 @@ async def test_a_settings_only_edit_of_an_unknown_topic_is_refused(home):
 
     with pytest.raises(TopicRequestError, match="No topic 9999 in this chat is known"):
         await edit_topic_session(runner, _source(), "9999", TopicSpec(reasoning="low"))
-    assert home.db.get_telegram_topic_binding(chat_id=CHAT, thread_id="9999") is None
+    assert home.db.routing.get_topic_binding(chat_id=CHAT, thread_id="9999") is None
     assert runner.session_store.peek_session_id(runner._session_key_for_source(_source(thread_id="9999"))) is None
 
 
@@ -617,7 +660,7 @@ async def test_edit_renames_topic_and_session_and_changes_settings(home):
 
     assert adapter.renamed[-1] == {"chat_id": CHAT, "thread_id": "4242", "name": "New Name",
                                    "icon_custom_emoji_id": "icon-thread"}
-    assert result["title"] == "New Name" and home.db.get_session_title(created["session_id"]) == "New Name"
+    assert result["title"] == "New Name" and home.db.sessions.get_title(created["session_id"]) == "New Name"
     assert result["icon"] == "🧵"
     key = runner._session_key_for_source(_source(thread_id="4242"))
     assert runner._session_model_override(key)["model"] == "gpt-test"
@@ -733,7 +776,7 @@ async def test_a_model_edit_clear_queues_for_a_busy_session(home):
 
 
 @pytest.mark.asyncio
-async def test_a_model_edit_rejects_an_unlisted_unaliased_model_without_mutating_state(home):
+async def test_a_model_edit_rejects_an_unlisted_unaliased_model_without_mutating_state(home, monkeypatch):
     adapter = FakeTelegram()
     runner = _runner(home, adapter)
     await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
@@ -748,14 +791,16 @@ async def test_a_model_edit_rejects_an_unlisted_unaliased_model_without_mutating
     ), None))
 
     runner.session_store.set_model_role(key, "fable")
-    runner._session_db.update_session_model = AsyncMock(side_effect=AssertionError("session row rewritten"))
+    from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
+    update_model = MagicMock(side_effect=AssertionError("session row rewritten"))
+    monkeypatch.setattr(SQLiteSessionRepository, "update_model", update_model)
 
     with pytest.raises(TopicRequestError, match="not in openai-codex's model listing"):
         await edit_topic_session(runner, _source(), "4242", TopicSpec(model="not-listed"))
     assert runner.session_store.get_model_override(key) == prior
     assert runner._session_model_override(key) == prior
     assert runner.session_store.get_model_role(key) == "fable"
-    runner._session_db.update_session_model.assert_not_called()
+    update_model.assert_not_called()
     assert key not in runner._pending_model_notes
 
 
@@ -846,8 +891,7 @@ def test_reasoning_readback_uses_the_routed_profile_config(monkeypatch, tmp_path
     assert loaded_paths == [secondary / "config.yaml"]
 
 
-def test_attended_reasoning_readback_uses_one_fresh_routed_config_read(monkeypatch, tmp_path):
-    """A fresh runner must resolve attended reasoning without prior turn resolution or a second read."""
+def test_role_reasoning_readback_uses_one_fresh_routed_config_read(monkeypatch, tmp_path):
     import gateway.run as gateway_run
     from gateway.run import GatewayRunner
 
@@ -860,8 +904,8 @@ def test_attended_reasoning_readback_uses_one_fresh_routed_config_read(monkeypat
         return {
             "model": {
                 "default": "gpt-test",
-                "attended": {"model": "claude-opus-5-5", "reasoning_effort": "high"},
             },
+            "model_aliases": {"fast": {"model": "gpt-test", "reasoning_effort": "high"}},
             "agent": {
                 "reasoning_effort": "low",
                 "reasoning_overrides": {"claude-opus-5-5": "high"},
@@ -874,12 +918,7 @@ def test_attended_reasoning_readback_uses_one_fresh_routed_config_read(monkeypat
     runner._session_reasoning_override = lambda session_key: None
     runner._session_model_override = lambda session_key: None
     runner._resolve_profile_home_for_source = lambda source: secondary
-    def resolve_attended(**kwargs):
-        assert kwargs["default_reasoning"] == {"enabled": True, "effort": "low"}
-        assert kwargs["attended_reasoning"] == {"enabled": True, "effort": "high"}
-        return SimpleNamespace(reasoning_effort="high")
-
-    runner._attended_resolution_for_session = resolve_attended
+    runner._peek_session_state = lambda key: SimpleNamespace(conversation=SimpleNamespace(model_role="fast"))
     monkeypatch.setattr(gateway_run, "_load_gateway_config", load_config)
 
     result = runner._resolve_session_reasoning_config(source=_source(thread_id="4242"), model="gpt-test")
@@ -930,14 +969,15 @@ async def test_tool_creates_once_with_an_unsupported_icon(home, monkeypatch):
     monkeypatch.setattr(tool, "_live_runner", lambda: runner)
     monkeypatch.setattr(tool, "_calling_source", lambda _runner: _source())
 
-    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit", "icon": "🔑"}))
+    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Équipe 東京", "icon": "🔑"}))
     assert "error" not in result and result["thread_id"] == "4242"
+    assert adapter.created[0]["name"] == "Équipe 東京"
     assert any("'🔑'" in warning for warning in result["warnings"])
     assert len(adapter.created) == 1
 
 
 def test_tool_reaches_only_telegram_sessions():
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
     from tools.telegram_topic_tool import TELEGRAM_TOPIC_SCHEMA
 
     assert "telegram_topic" in resolve_toolset("hermes-telegram")

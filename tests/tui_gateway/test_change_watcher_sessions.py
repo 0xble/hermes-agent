@@ -4,12 +4,16 @@ import builtins
 import itertools
 import math
 import sqlite3
+import time
+from contextlib import closing, contextmanager
 
 import pytest
-import time
 
+from persistence.housekeeping.maintenance import SESSION_CHANGE_JOURNAL_ROWS, SESSION_PROJECTION_FIELDS
+from persistence.sqlite import _holder
+from persistence.sqlite.housekeeping import maintenance
 from tui_gateway import server
-from hermes_state_session_signature import SESSION_SIGNATURE_FIELDS
+from tui_gateway.change_notice_log import ChangeNoticeLog, ProfileSessionSig, diff_profile_sessions, seed_session_baseline
 
 
 def _seed_store(path):
@@ -115,7 +119,7 @@ def test_watcher_refreshes_do_not_format_session_rows(tmp_path, monkeypatch):
         formatted_rows.append(value)
         return builtins.repr(value)
 
-    monkeypatch.setattr(server, "repr", counted_repr, raising=False)
+    monkeypatch.setattr(maintenance, "repr", counted_repr, raising=False)
     signatures = [server._session_db_content_sig(db_path) for _ in range(5)]
     assert all(sig == signatures[0] for sig in signatures)
     assert signatures[0][0] != "mtime-fallback"
@@ -154,11 +158,11 @@ def test_session_signature_keeps_exact_sqlite_values(tmp_path, monkeypatch, befo
 
 
 @pytest.mark.parametrize("canonical", [False, True])
-@pytest.mark.parametrize("field", SESSION_SIGNATURE_FIELDS)
+@pytest.mark.parametrize("field", SESSION_PROJECTION_FIELDS)
 def test_signature_detects_any_row_change(tmp_path, monkeypatch, field, canonical):
     """No signature column may be skipped, including metadata on a middle row."""
     path = tmp_path / "state.db"
-    fields = SESSION_SIGNATURE_FIELDS
+    fields = SESSION_PROJECTION_FIELDS
     if canonical:
         from hermes_state import SessionDB
 
@@ -197,7 +201,12 @@ def test_signature_detects_any_row_change(tmp_path, monkeypatch, field, canonica
     assert inserted != changed
     with sqlite3.connect(path) as conn:
         conn.execute("DELETE FROM sessions WHERE id = 'inserted'")
-    assert server._session_db_content_sig(path) == changed
+    removed = server._session_db_content_sig(path)
+    if canonical:
+        # The revision advances even when an intervening insert and delete cancel.
+        assert removed[0] == "revision" and removed != inserted
+    else:
+        assert removed == changed
 
 
 @pytest.mark.parametrize("journal", [False, True])
@@ -231,49 +240,54 @@ def test_signature_bounds_dirty_tick_work(tmp_path, monkeypatch):
     with hermes_state.SessionDB(path) as db:
         for sid in ("a", "middle", "z"):
             db.create_session(sid, source="cli")
-    connect = hermes_state._connect_tracked_db
     reads = []
+    snapshots = []
+    original = _holder.StoreHolder._read_ctx_with_timeout
 
-    def traced_connect(*args, **kwargs):
-        conn = connect(*args, **kwargs)
+    @contextmanager
+    def observed_read(self, *args, **kwargs):
+        with original(self, *args, **kwargs) as conn:
+            def authorize(action, table, column, database, trigger):
+                if action == sqlite3.SQLITE_READ and table == "sessions":
+                    reads.append(column)
+                return sqlite3.SQLITE_OK
 
-        def authorize(action, table, column, database, trigger):
-            if action == sqlite3.SQLITE_READ and table == "sessions":
-                reads.append(column)
-            return sqlite3.SQLITE_OK
+            snapshots.append(True)
+            conn.set_authorizer(authorize)
+            try:
+                yield conn
+            finally:
+                conn.set_authorizer(None)
 
-        conn.set_authorizer(authorize)
-        return conn
-
-    monkeypatch.setattr(hermes_state, "_connect_tracked_db", traced_connect)
+    monkeypatch.setattr(_holder.StoreHolder, "_read_ctx_with_timeout", observed_read)
     monkeypatch.setattr(server, "_sessions_db_sig_cache", {})
     ticks = itertools.count()
     monkeypatch.setattr(server, "_newest_mtime_ns", lambda paths: next(ticks))
     before = server._session_db_content_sig(path)
-    assert before[0] != "mtime-fallback"
+    assert before[0] == "revision" and snapshots
     reads.clear()
+    snapshots.clear()
     with sqlite3.connect(path) as conn:
         conn.execute("INSERT INTO gateway_heartbeats(backend_id, pid, started_at, last_heartbeat) "
                      "VALUES ('unrelated', 1, 1, 1)")
     assert server._session_db_content_sig(path) == before
     assert reads == [], "unchanged projection scanned sessions on a dirty-WAL tick"
-    import marshal
-
-    dumps = marshal.dumps
-    encoded = []
-
-    def counted_dumps(row, version):
-        encoded.append(row)
-        return dumps(row, version)
-
-    monkeypatch.setattr(marshal, "dumps", counted_dumps)
+    assert snapshots
+    snapshots.clear()
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE sessions SET title = 'changed' WHERE id = 'middle'")
     assert server._session_db_content_sig(path) != before
-    assert len(encoded) == 1, "one changed row re-encoded the whole sessions table"
+    assert snapshots and not reads, "a changed row caused a session table scan"
 
 
-def test_projection_revision_retains_digest_semantics_and_falls_back(tmp_path, monkeypatch):
+def _baseline(path):
+    state = ProfileSessionSig(db_path=path, db_identity=server._db_identity(path), sig=server._session_db_content_sig(path))
+    seed_session_baseline(state)
+    assert state.fingerprints
+    return state
+
+
+def test_projection_preserves_visible_no_op_semantics_and_falls_back(tmp_path, monkeypatch):
     from hermes_state import SessionDB
 
     path = tmp_path / "state.db"
@@ -282,7 +296,8 @@ def test_projection_revision_retains_digest_semantics_and_falls_back(tmp_path, m
     monkeypatch.setattr(server, "_sessions_db_sig_cache", {})
     ticks = itertools.count()
     monkeypatch.setattr(server, "_newest_mtime_ns", lambda paths: next(ticks))
-    original = server._session_db_content_sig(path)
+    initial = _baseline(path)
+    original = initial.sig
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE sessions SET title = 'rolled back'")
         conn.rollback()
@@ -290,23 +305,26 @@ def test_projection_revision_retains_digest_semantics_and_falls_back(tmp_path, m
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE sessions SET title = 'temporary'")
         conn.execute("UPDATE sessions SET title = NULL")
-    assert server._session_db_content_sig(path) == original
+        conn.execute("INSERT INTO sessions(id, source, started_at) VALUES ('temporary', 'cli', 1)")
+        conn.execute("DELETE FROM sessions WHERE id = 'temporary'")
+    reverted = _baseline(path)
+    assert reverted.sig != initial.sig
+    assert diff_profile_sessions("default", initial, reverted, ChangeNoticeLog()) is None
     # A temporarily missing trigger cannot let an uncovered write reuse a token.
     with sqlite3.connect(path) as conn:
-        trigger = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'sessions_projection_update'").fetchone()[0]
-        conn.execute("DROP TRIGGER sessions_projection_update")
+        trigger = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'sessions_list_revision_update'").fetchone()[0]
+        conn.execute("DROP TRIGGER sessions_list_revision_update")
         conn.execute("UPDATE sessions SET title = 'uncovered'")
         conn.execute(trigger)
     changed = server._session_db_content_sig(path)
-    assert changed != original
+    assert changed != reverted.sig
     with sqlite3.connect(path) as conn:
-        conn.execute("DROP TRIGGER sessions_projection_update")
+        conn.execute("DROP TRIGGER sessions_list_revision_update")
         conn.execute("UPDATE sessions SET title = 'still uncovered'")
     assert server._session_db_content_sig(path) != changed
 
 
-def test_projection_revision_and_digest_share_a_snapshot(tmp_path, monkeypatch):
-    import hermes_state_session_signature as projection
+def test_projection_revision_and_cookie_share_a_snapshot(tmp_path, monkeypatch):
     from hermes_state import SessionDB
 
     path = tmp_path / "state.db"
@@ -315,23 +333,37 @@ def test_projection_revision_and_digest_share_a_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_sessions_db_sig_cache", {})
     ticks = itertools.count()
     monkeypatch.setattr(server, "_newest_mtime_ns", lambda paths: next(ticks))
-    revision = projection.session_signature_revision
+    initial = server._session_db_content_sig(path)
+    assert initial[0] == "revision"
+    original = _holder.StoreHolder._read_ctx_with_timeout
+    committed = []
 
-    def commit_after_revision(conn, db_path):
-        token = revision(conn, db_path)
-        with sqlite3.connect(path) as writer:
-            writer.execute("UPDATE sessions SET title = 'racing commit'")
-        return token
+    @contextmanager
+    def racing_read(self, *args, **kwargs):
+        with original(self, *args, **kwargs) as conn:
+            def after_revision(sql):
+                if "PRAGMA main.schema_version" in sql and not committed:
+                    with closing(sqlite3.connect(path)) as writer, writer:
+                        writer.execute("CREATE TABLE racing_ddl (id)")
+                        writer.execute("UPDATE sessions SET title = 'racing commit'")
+                    committed.append(True)
+            conn.set_trace_callback(after_revision)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
 
     with monkeypatch.context() as race:
-        race.setattr(projection, "session_signature_revision", commit_after_revision)
+        race.setattr(_holder.StoreHolder, "_read_ctx_with_timeout", racing_read)
         before = server._session_db_content_sig(path)
-    assert server._session_db_content_sig(path) != before
+    assert committed and before == initial
+    after = server._session_db_content_sig(path)
+    assert after[0] == "revision"
+    assert after[2][0] > before[2][0] and after[2][1] > before[2][1]
 
 
 def test_projection_journal_is_bounded_and_lagging_watcher_rebuilds(tmp_path, monkeypatch):
     from hermes_state import SessionDB
-    from hermes_state_session_signature import SESSION_SIGNATURE_HISTORY
 
     path = tmp_path / "state.db"
     with SessionDB(path) as db:
@@ -343,25 +375,20 @@ def test_projection_journal_is_bounded_and_lagging_watcher_rebuilds(tmp_path, mo
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE sessions SET title = 'older than retained history'")
         conn.executemany("INSERT INTO sessions(id, source, started_at) VALUES (?, 'cli', 1)",
-                         [(f"new-{i}",) for i in range(SESSION_SIGNATURE_HISTORY + 1)])
-        assert conn.execute("SELECT COUNT(*) FROM session_projection_changes").fetchone()[0] <= SESSION_SIGNATURE_HISTORY
+                         [(f"new-{i}",) for i in range(SESSION_CHANGE_JOURNAL_ROWS + 1)])
+        assert conn.execute("SELECT COUNT(*) FROM sessions_change_journal").fetchone()[0] <= SESSION_CHANGE_JOURNAL_ROWS
     changed = server._session_db_content_sig(path)
     assert changed != original
-    # A fresh full scan must agree with the lagging watcher's result.
+    # A fresh read must agree with the lagging watcher.
     server._sessions_db_sig_cache.clear()
     assert server._session_db_content_sig(path) == changed
 
 
 def test_projection_preserves_duplicate_rows_and_rowid_moves(tmp_path, monkeypatch):
-    from hermes_state_session_signature import SESSION_SIGNATURE_TABLE_SQL, SESSION_SIGNATURE_TRIGGER_SQL
-
     path = tmp_path / "state.db"
     with sqlite3.connect(path) as conn:
-        conn.execute(f"CREATE TABLE sessions ({', '.join(SESSION_SIGNATURE_FIELDS)})")
+        conn.execute(f"CREATE TABLE sessions ({', '.join(SESSION_PROJECTION_FIELDS)})")
         conn.executemany("INSERT INTO sessions(id) VALUES (?)", [(None,), (None,)])
-        conn.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT)")
-        conn.execute("INSERT INTO state_meta VALUES ('db_file_generation', 'duplicate-rows')")
-        conn.executescript(SESSION_SIGNATURE_TABLE_SQL + SESSION_SIGNATURE_TRIGGER_SQL)
     monkeypatch.setattr(server, "_sessions_db_sig_cache", {})
     ticks = itertools.count()
     monkeypatch.setattr(server, "_newest_mtime_ns", lambda paths: next(ticks))
@@ -388,7 +415,6 @@ def test_projection_preserves_duplicate_rows_and_rowid_moves(tmp_path, monkeypat
 
 def test_canonical_projection_preserves_rowid_moves_and_vacuum(tmp_path, monkeypatch):
     from hermes_state import SessionDB
-    from hermes_state_session_signature import SessionProjection
 
     path = tmp_path / "state.db"
     with SessionDB(path) as db:
@@ -398,33 +424,25 @@ def test_canonical_projection_preserves_rowid_moves_and_vacuum(tmp_path, monkeyp
     ticks = itertools.count()
     monkeypatch.setattr(server, "_newest_mtime_ns", lambda paths: next(ticks))
     original = server._session_db_content_sig(path)
-    projection = server._sessions_db_sig_cache[str(path)][2]
-    assert isinstance(projection, SessionProjection)
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE sessions SET rowid = 99 WHERE id = 'middle'")
     assert server._session_db_content_sig(path) == original
-    assert server._sessions_db_sig_cache[str(path)][2] is projection
-    assert 99 in projection.hashes and 2 not in projection.hashes
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE sessions SET title = 'moved row' WHERE rowid = 99")
     changed = server._session_db_content_sig(path)
     assert changed != original
-    assert server._sessions_db_sig_cache[str(path)][2] is projection
     server._sessions_db_sig_cache.clear()
     assert server._session_db_content_sig(path) == changed
     with sqlite3.connect(path) as conn:
         conn.execute("VACUUM")
-    # VACUUM changes schema_version. Keep the schema-change rebuild safeguard,
-    # then prove the canonical modular sum resumes indexed incremental updates.
-    assert server._session_db_content_sig(path) == changed
-    projection = server._sessions_db_sig_cache[str(path)][2]
-    assert isinstance(projection, SessionProjection)
+    # VACUUM changes the schema cookie and must invalidate the baseline.
+    vacuumed = server._session_db_content_sig(path)
+    assert vacuumed[0] == "revision" and vacuumed != changed
     with sqlite3.connect(path) as conn:
         rowid = conn.execute("SELECT rowid FROM sessions WHERE id = 'middle'").fetchone()[0]
         conn.execute("UPDATE sessions SET title = 'after vacuum' WHERE rowid = ?", (rowid,))
     after_vacuum = server._session_db_content_sig(path)
-    assert after_vacuum != changed
-    assert server._sessions_db_sig_cache[str(path)][2] is projection
+    assert after_vacuum != vacuumed
     server._sessions_db_sig_cache.clear()
     assert server._session_db_content_sig(path) == after_vacuum
 
@@ -497,3 +515,39 @@ def test_projection_detects_same_inode_restore_from_diverged_copy(tmp_path, monk
     assert restored != before
     server._sessions_db_sig_cache.clear()
     assert server._session_db_content_sig(path) == restored
+
+
+def test_current_store_notifies_on_committed_list_changes_without_scanning_history(tmp_path, monkeypatch):
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
+
+    def count_digest(self, **kwargs):
+        digests.append(True)
+        return original_digest(self, **kwargs)
+
+    original_digest = SQLiteSessionMaintenance.session_projection_digest
+    digests = []
+    monkeypatch.setattr(SQLiteSessionMaintenance, "session_projection_digest", count_digest)
+    monkeypatch.setattr(server, "_watcher_home", lambda: tmp_path)
+    monkeypatch.setattr(server, "_served_profile_homes", [])
+    with open_persistence(profile_scope(home=tmp_path), eager=True):
+        before = server._sessions_sig()
+        with closing(sqlite3.connect(tmp_path / "state.db")) as writer:
+            writer.execute("INSERT INTO sessions (id, source, started_at) VALUES ('session-1', 'cli', 1)")
+            writer.rollback()
+            assert server._sessions_sig() == before
+            writer.execute("INSERT INTO sessions (id, source, started_at) VALUES ('session-1', 'cli', 1)")
+            writer.commit()
+            added = server._sessions_sig()
+            assert added != before
+            writer.execute("UPDATE sessions SET last_activity_at = 200 WHERE id = 'session-1'")
+            writer.commit()
+            assert server._sessions_sig() == added
+            writer.execute("UPDATE sessions SET title = 'Renamed' WHERE id = 'session-1'")
+            writer.commit()
+            renamed = server._sessions_sig()
+            assert renamed != added
+            writer.execute("DELETE FROM sessions WHERE id = 'session-1'")
+            writer.commit()
+            assert server._sessions_sig() != renamed
+    assert not digests, 'watcher scanned the full session projection on a current schema'

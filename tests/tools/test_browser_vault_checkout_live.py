@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent.vault_login_classifier import LoginControl, build_inspection_js, classify_checkout_control
+from agent.vault_login_classifier import LoginControl, build_inspection_js, build_unstamp_js, classify_checkout_control
 from tools import browser_vault_payment as payment
 from tests.tools import vault_checkout_browser_fixture
 
@@ -239,11 +239,17 @@ def test_login_fill_binds_inspection_and_removes_markers(bridge, mutation):
         expected_origin=ready['origin'], nonce='synthetic',
     ))
     assert response['ok']
-    receipt = json.loads(response['result'])
-    assert receipt['filled'] == (1 if mutation == 'none' else 0)
+    receipt = response['result']
+    receipt = json.loads(receipt) if isinstance(receipt, str) else receipt
+    # Each operation stamps under its own name, so another inspection does not move this one's target.
+    written = mutation in ('none', 'restamp')
+    assert receipt['filled'] == (1 if written else 0)
     assert 'synthetic-login' not in json.dumps(receipt)
-    state = call('eval', expression="[document.getElementById('target').value==='synthetic-login',document.querySelectorAll('[data-hermes-vault-slot],[data-vault-secret],[data-vault-secret-filled]').length]")['result']
-    assert state == [mutation == 'none', 0]
+    # The operation's cleanup leaves no marker behind.
+    for nonce in ('synthetic', 'new-inspection'):
+        call('eval', expression=build_unstamp_js(nonce))
+    state = call('eval', expression="[document.getElementById('target').value==='synthetic-login',document.querySelectorAll('[data-hermes-vault-slot],[data-hermes-vault-slot-synthetic],[data-vault-secret],[data-vault-secret-filled]').length]")['result']
+    assert state == [written, 0]
 
 
 def test_native_expiry_controls_use_local_group_labels(bridge):
@@ -297,9 +303,16 @@ def test_aria_nonce_is_rechecked_at_each_event_and_yield(bridge, mutation):
         };void 0;""".replace('ACTION', actions[mutation]).replace('OPTION', restamp if mutation == 'option-restamp' else
           'setTimeout(()=>{' + restamp + '},0);' if mutation == 'option-timer-restamp' else ''))
     receipt = direct_fill(call, ready['origin'], 'cc-exp-month', '07')
-    state = call('eval', expression="[window.optionClicks,target.textContent,document.querySelectorAll('[data-hermes-vault-slot]').length]")['result']
-    assert state == [1 if mutation in {'none', 'option-restamp', 'option-timer-restamp'} else 0,
-                     'July' if mutation in {'none', 'option-restamp', 'option-timer-restamp'} else 'Month', 0]
+    # Clean up this inspection's markers while preserving a concurrent inspection's slot.
+    state = call('eval', expression="""[
+        window.optionClicks, target.textContent,
+        target.hasAttribute('data-hermes-vault-slot-synthetic'),
+        Array.from(document.querySelectorAll('[data-hermes-vault-slot]'),
+                   node => node.getAttribute('data-hermes-vault-slot'))
+    ]""")['result']
+    clicked = mutation in {'none', 'option-restamp', 'option-timer-restamp'}
+    assert state == [int(clicked), 'July' if clicked else 'Month', False,
+                     ['replacement:0'] if mutation.endswith('-restamp') else []]
     assert receipt['filled'] == (1 if mutation == 'none' else 0)
     assert receipt['fieldResults'] == [{'token': 'cc-exp-month', 'status': 'filled' if mutation == 'none' else 'missing'}]
 

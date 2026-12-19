@@ -295,7 +295,9 @@ class StreamingWaitMonitor:
                 self._mon.wait_notice_started_ts = None  # Reconnect status has its own owner.
                 self._mon.wait_notice.reset()
                 self._kill_stale_stream(_stale_elapsed)
-            self._check_stream_lifetime()
+            else:
+                # A slow reconnect notice must not charge a second kill to this poll.
+                self._check_stream_lifetime()
             if self.agent._interrupt_requested:
                 self._abort_for_interrupt(_stale_elapsed)
                 return

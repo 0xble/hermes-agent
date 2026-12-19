@@ -85,7 +85,7 @@ def test_auxiliary_post_ledger_uses_real_canonical_summary(manager, monkeypatch)
     )
     hooks = _AuxCallHooks(
         aux_task="title_generation", metadata={"api_request_id": "aux-1"},
-        client=SimpleNamespace(base_url="https://openrouter.ai/api/v1"),
+        base_url="https://openrouter.ai/api/v1",
         kwargs={"messages": [{"role": "user", "content": "hello"}]},
         provider="openrouter", model="mock-model", api_mode="chat_completions", streaming=False,
     )

@@ -1,7 +1,6 @@
-"""Pressure batching through the real progress consumer and Telegram adapter, with no network."""
+"""Tool progress through the real consumer and Telegram adapter, with no network."""
 
 import asyncio
-import logging
 import queue
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,25 +8,20 @@ from unittest.mock import AsyncMock
 import pytest
 
 from gateway.config import PlatformConfig
-from gateway.platforms.base import OUTBOUND_PROGRESS, SendResult, outbound_class
+from gateway.platforms.base import SendResult
 from gateway.run_turn_runner import TurnRunner
-from plugins.platforms.telegram import daily_quota as dq
 from plugins.platforms.telegram.adapter import TelegramAdapter
-from plugins.platforms.telegram.chat_budget import bind_trigger, reset_trigger
 import itertools
 
 CHAT = "2027045491"
 
 
-def _runner(tmp_path, used):
+def _runner(tmp_path):
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="unused"))
     adapter._update_receipt_dir = tmp_path
     adapter._rich_messages_enabled = False
     adapter._rich_send_disabled = True
     adapter._telegram_chat_outbound_slot_secs = 0.0
-    adapter._telegram_daily_quota = dq.DailyQuota(call_soft_ceiling=10000)
-    for _ in range(used):
-        adapter._daily_quota().record(CHAT, "sendChatAction")
     adapter._bot = SimpleNamespace(
         send_message=AsyncMock(return_value=SimpleNamespace(message_id=1)),
         edit_message_text=AsyncMock(return_value=SimpleNamespace(message_id=1)),
@@ -44,23 +38,6 @@ def _runner(tmp_path, used):
     runner._runner = SimpleNamespace(_delivery_adapter_for=lambda source: adapter)
     runner._progress_restore_typing = AsyncMock()
     return runner, adapter
-
-
-@pytest.mark.parametrize("used, expected", [
-    (0, 10), (4999, 10), (5000, 30), (7999, 30), (8000, 60), (9999, 60), (10000, 60), (12000, 60),
-])
-def test_interval_tracks_the_chats_current_budget(tmp_path, used, expected):
-    runner, adapter = _runner(tmp_path, used)
-    assert runner._progress_interval_for_chat(adapter) == expected
-    # A different chat and a disabled budget retain the normal cadence.
-    runner._ctx.source.chat_id = "123"
-    assert runner._progress_interval_for_chat(adapter) == 10
-    runner._ctx.source.chat_id = CHAT
-    adapter._daily_quota().call_soft_ceiling = 0
-    assert runner._progress_interval_for_chat(adapter) == 10
-    adapter._daily_quota().call_soft_ceiling = 20000
-    adapter._daily_quota().note_retry_after(CHAT, 600)
-    assert runner._progress_interval_for_chat(adapter) == expected
 
 
 class ToolDay:
@@ -99,52 +76,38 @@ def _patch_day(monkeypatch, day, sleep=None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("used, interval", [(0, 10), (5000, 30), (8000, 60)])
-async def test_batches_complete_text_and_flushes_at_turn_end(tmp_path, monkeypatch, used, interval):
-    runner, adapter = _runner(tmp_path, used)
+async def test_batches_complete_text_and_flushes_at_turn_end(tmp_path, monkeypatch):
+    runner, adapter = _runner(tmp_path)
+    assert runner._PROGRESS_EDIT_INTERVAL == 1.5
+    interval = runner._PROGRESS_EDIT_INTERVAL
     runner._progress_emit("event0")
     day = ToolDay(runner, 125, [(n, f"event{n}") for n in range(1, 126)])
     _patch_day(monkeypatch, day)
-    token = bind_trigger(SimpleNamespace(text="show tool progress"))
-    try:
-        await runner.send_progress_messages()
-    finally:
-        reset_trigger(token)
+    await runner.send_progress_messages()
     edits = [call.kwargs["text"] for call in adapter._bot.edit_message_text.await_args_list]
     # Each update carries the whole accumulated buffer, including events that arrived in the wait.
-    assert edits[0].splitlines() == [f"event{n}" for n in range(interval + 1)]
+    assert edits[0].splitlines() == [f"event{n}" for n in range(int(interval) + 1)]
     assert edits[-1].splitlines() == [f"event{n}" for n in range(126)]
-    assert day.t == 225  # completion interrupts a 60s batch at 125s without waiting until 180s
-    assert max(day.waits) >= interval - 2
-    assert len(edits) == 125 // interval + 1
-    if used:
-        assert len(edits) < 125 // 10  # simulated day: identical tool events, fewer wire edits
+    assert day.t == 225
+    assert 0 < max(day.waits) <= interval
+    assert len(edits) == int(125 // interval) + 1
 
 
 @pytest.mark.asyncio
 async def test_an_isolated_update_is_sent_when_the_batch_expires(tmp_path, monkeypatch):
-    runner, adapter = _runner(tmp_path, 0)
+    runner, adapter = _runner(tmp_path)
     runner._progress_emit("first")
     day = ToolDay(runner, 65, [(1, "second")])
-    async def pressure_then_sleep(delay):
-        if not day.waits:
-            for _ in range(8000):
-                adapter._daily_quota().record(CHAT, "sendChatAction")
-        await day.sleep(delay)
-
-    _patch_day(monkeypatch, day, pressure_then_sleep)
-    token = bind_trigger(SimpleNamespace(text="show tool progress"))
-    try:
-        await runner.send_progress_messages()
-    finally:
-        reset_trigger(token)
+    _patch_day(monkeypatch, day)
+    await runner.send_progress_messages()
     assert adapter._bot.edit_message_text.await_args_list[0].kwargs["text"] == "first\nsecond"
-    assert 58 <= max(day.waits) <= 60
+    assert 0 < max(day.waits) <= runner._PROGRESS_EDIT_INTERVAL
 
 
 @pytest.mark.asyncio
 async def test_flood_batch_retries_transient_failures_with_backoff(tmp_path, monkeypatch):
-    runner, adapter = _runner(tmp_path, 0)
+    runner, adapter = _runner(tmp_path)
+    monkeypatch.setattr(TurnRunner, "_PROGRESS_EDIT_INTERVAL", 10.0)
     runner._progress_emit("first")
     day = ToolDay(runner, 105, [(1, "second"), (15, "third")])
     _patch_day(monkeypatch, day)
@@ -176,7 +139,8 @@ async def test_flood_batch_retries_transient_failures_with_backoff(tmp_path, mon
     SendResult(success=True, deferred=True),
 ])
 async def test_initial_sends_without_an_anchor_keep_the_normal_floor(tmp_path, monkeypatch, result):
-    runner, adapter = _runner(tmp_path, 8000)
+    runner, adapter = _runner(tmp_path)
+    monkeypatch.setattr(TurnRunner, "_PROGRESS_EDIT_INTERVAL", 10.0)
     runner._progress_emit("event0")
     day = ToolDay(runner, 35, [(n, f"event{n}") for n in range(1, 36)])
     _patch_day(monkeypatch, day)
@@ -193,19 +157,9 @@ async def test_initial_sends_without_an_anchor_keep_the_normal_floor(tmp_path, m
     adapter._bot.edit_message_text.assert_not_awaited()
 
 
-def test_progress_interval_falls_back_when_quota_read_fails(tmp_path, monkeypatch):
-    runner, adapter = _runner(tmp_path, 8000)
-
-    def unavailable():
-        raise OSError("quota unavailable")
-
-    monkeypatch.setattr(adapter, "_daily_quota", unavailable)
-    assert runner._progress_interval_for_chat(adapter) == adapter.PROGRESS_EDIT_INTERVAL
-
-
 @pytest.mark.asyncio
 async def test_overflow_during_a_batch_keeps_the_newest_bubble_editable(tmp_path, monkeypatch):
-    runner, adapter = _runner(tmp_path, 0)
+    runner, adapter = _runner(tmp_path)
     monkeypatch.setattr(adapter, "MAX_MESSAGE_LENGTH", 120)
     adapter._bot.send_message.side_effect = [SimpleNamespace(message_id=1), SimpleNamespace(message_id=2)]
     lines = [letter * 45 for letter in "abcd"]
@@ -225,7 +179,7 @@ async def test_overflow_during_a_batch_keeps_the_newest_bubble_editable(tmp_path
 
 @pytest.mark.asyncio
 async def test_reset_during_a_batch_preserves_lines_on_each_side(tmp_path, monkeypatch):
-    runner, adapter = _runner(tmp_path, 0)
+    runner, adapter = _runner(tmp_path)
     adapter._bot.send_message.side_effect = [SimpleNamespace(message_id=1), SimpleNamespace(message_id=2)]
     runner._progress_emit("before0")
     day = ToolDay(runner, 25, [
@@ -245,7 +199,7 @@ async def test_reset_during_a_batch_preserves_lines_on_each_side(tmp_path, monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reset_path", ["consumer", "batch"])
 async def test_reset_does_not_edit_an_already_published_buffer(tmp_path, monkeypatch, reset_path):
-    runner, adapter = _runner(tmp_path, 0)
+    runner, adapter = _runner(tmp_path)
     runner._progress_emit("first")
     day = ToolDay(runner, 15, [(1, ("__reset__",))])
     _patch_day(monkeypatch, day)
@@ -263,7 +217,7 @@ async def test_reset_does_not_edit_an_already_published_buffer(tmp_path, monkeyp
 
 @pytest.mark.asyncio
 async def test_successful_flush_is_not_repeated_but_failed_flush_keeps_new_text(tmp_path):
-    runner, adapter = _runner(tmp_path, 0)
+    runner, adapter = _runner(tmp_path)
     st = runner._progress_edit_state(adapter)
     runner._progress_absorb(st, "first")
     await runner._progress_send_or_edit(st, "first")
@@ -279,28 +233,10 @@ async def test_successful_flush_is_not_repeated_but_failed_flush_keeps_new_text(
                for call in adapter.edit_message.await_args_list)
 
 
-def test_hourly_summary_attributes_edits_without_debug_or_counting_them_twice(tmp_path, caplog):
-    before_restart = dq.DailyQuota(profile_dir=tmp_path)
-    before_restart.record(CHAT, "editMessageText")
-    before_restart.flush()
-    quota = dq.DailyQuota(profile_dir=tmp_path)
-    with outbound_class(OUTBOUND_PROGRESS):
-        quota.record(CHAT, "editMessageText")
-    quota.record(CHAT, "editMessageText")
-    quota.record(CHAT, "sendChatAction")
-    with caplog.at_level(logging.INFO, logger=dq.__name__):
-        quota.log_summary()
-    summary = caplog.records[-1].getMessage()
-    assert '"progress":1' in summary
-    assert '"unclassified":1' in summary
-    assert '"unobserved":1' in summary
-    assert '"editMessageText":3' in summary
-    assert "4 calls" in summary
-
-
 @pytest.mark.asyncio
 async def test_transient_edit_attempts_back_off_to_a_cap_and_reset_on_recovery(tmp_path, monkeypatch):
-    runner, adapter = _runner(tmp_path, 0)
+    runner, adapter = _runner(tmp_path)
+    monkeypatch.setattr(TurnRunner, "_PROGRESS_EDIT_INTERVAL", 10.0)
     runner._progress_emit("first")
     day = ToolDay(runner, 245, [(1, "second"), (105, "third"), (205, "fourth")])
     _patch_day(monkeypatch, day)
@@ -323,7 +259,7 @@ async def test_transient_edit_attempts_back_off_to_a_cap_and_reset_on_recovery(t
 @pytest.mark.asyncio
 @pytest.mark.parametrize("queued", [["after stop"], [("__reset__",), "after stop"]])
 async def test_interrupted_batch_drops_queued_lines_and_reset_markers(tmp_path, queued):
-    runner, adapter = _runner(tmp_path, 0)
+    runner, adapter = _runner(tmp_path)
     st = runner._progress_edit_state(adapter)
     runner._progress_absorb(st, "first")
     await runner._progress_send_or_edit(st, "first")
@@ -340,7 +276,8 @@ async def test_interrupted_batch_drops_queued_lines_and_reset_markers(tmp_path, 
 
 @pytest.mark.asyncio
 async def test_interrupt_during_batch_wait_does_not_render_or_flush_on_cancel(tmp_path, monkeypatch):
-    runner, adapter = _runner(tmp_path, 0)
+    runner, adapter = _runner(tmp_path)
+    monkeypatch.setattr(TurnRunner, "_PROGRESS_EDIT_INTERVAL", 10.0)
     agent = SimpleNamespace(is_interrupted=False)
     runner._ctx.agent_holder[0] = agent
     runner._progress_emit("first")
@@ -359,8 +296,9 @@ async def test_interrupt_during_batch_wait_does_not_render_or_flush_on_cancel(tm
 
 
 @pytest.mark.asyncio
-async def test_separate_grouping_keeps_the_normal_floor_under_pressure(tmp_path, monkeypatch):
-    runner, adapter = _runner(tmp_path, 8000)
+async def test_separate_grouping_keeps_the_normal_floor(tmp_path, monkeypatch):
+    runner, adapter = _runner(tmp_path)
+    monkeypatch.setattr(TurnRunner, "_PROGRESS_EDIT_INTERVAL", 10.0)
     runner._ctx.progress_grouping = "separate"
     runner._progress_emit("first")
     day = ToolDay(runner, 35, [(1, "second"), (2, "third"), (3, "fourth")])

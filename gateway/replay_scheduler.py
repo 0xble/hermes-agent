@@ -277,7 +277,6 @@ class ReplayScheduler:
         return ReplayHandle(item)
 
     def _ensure_workers(self) -> None:
-        from agent.incognito import shared_worker_context
 
         def create_worker() -> None:
             worker = asyncio.get_running_loop().create_task(self._worker())
@@ -285,7 +284,7 @@ class ReplayScheduler:
             worker.add_done_callback(self._worker_done)
 
         while len(self._workers) < self.concurrency:
-            shared_worker_context().run(create_worker)
+            create_worker()
 
     def _wake_workers(self) -> None:
         async def _notify() -> None:

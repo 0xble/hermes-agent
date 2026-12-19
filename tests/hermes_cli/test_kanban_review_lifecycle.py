@@ -544,7 +544,7 @@ def test_review_dispatch_preserves_task_skills_and_adds_reviewer_skill(
     )
     captured: list[list[str]] = []
 
-    def spawn(task, workspace):
+    def spawn(task, workspace, board=None):
         captured.append(list(task.skills or []))
 
     with kbc.connect() as conn:
@@ -601,7 +601,7 @@ def test_review_dispatch_loads_the_configured_review_skill(
         assert implementation is not None
         assert kb.request_review(conn, task_id, summary="ready", expected_run_id=implementation.current_run_id)
         monkeypatch.setattr(kbd, "check_respawn_guard", lambda _conn, _task_id, **_kw: None)
-        result = kbd.dispatch_once(conn, spawn_fn=lambda task, workspace: captured.append(list(task.skills or [])))
+        result = kbd.dispatch_once(conn, spawn_fn=lambda task, workspace, *, board: captured.append(list(task.skills or [])))
 
     assert task_id in [task[0] for task in result.spawned]
     assert captured == [["review"]]
@@ -629,7 +629,7 @@ def test_review_dispatch_reads_the_review_skill_from_the_assignee_profile(
         assert implementation is not None
         assert kb.request_review(conn, task_id, summary="ready", expected_run_id=implementation.current_run_id)
         monkeypatch.setattr(kbd, "check_respawn_guard", lambda _conn, _task_id, **_kw: None)
-        result = kbd.dispatch_once(conn, spawn_fn=lambda task, workspace: captured.append(list(task.skills or [])))
+        result = kbd.dispatch_once(conn, spawn_fn=lambda task, workspace, *, board: captured.append(list(task.skills or [])))
 
     assert task_id in [task[0] for task in result.spawned]
     assert captured == [["review"]]
@@ -658,7 +658,7 @@ def test_review_dispatch_releases_the_claim_when_the_review_skill_cannot_be_read
         assert implementation is not None
         assert kb.request_review(conn, task_id, summary="ready", expected_run_id=implementation.current_run_id)
         monkeypatch.setattr(kbd, "check_respawn_guard", lambda _conn, _task_id, **_kw: None)
-        result = kbd.dispatch_once(conn, spawn_fn=lambda task, workspace: spawned.append(task.id))
+        result = kbd.dispatch_once(conn, spawn_fn=lambda task, workspace, *, board: spawned.append(task.id))
         task = kb.get_task(conn, task_id)
         run = _last_run(conn, task_id)
 

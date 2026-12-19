@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import delegation_resume as dr
 
 
@@ -16,7 +16,7 @@ def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     ad._reset_for_tests()
-    monkeypatch.setattr("tools.delegate_tool_auto_resume.enabled", lambda: True)
+    monkeypatch.setattr("agent.subagents.auto_resume.enabled", lambda: True)
     yield
     ad._reset_for_tests()
 
@@ -45,7 +45,7 @@ PROMISE = {"at": time.time() + 5, "attempt": 1, "gives_up_at": time.time() + 360
 
 
 def _resumable_child(did, sid, *, live=None, state="resumable"):
-    from tools.delegate_tool_resumable import _upsert
+    from agent.subagents.resumable import _upsert, _write
     record = {
         "subagent_id": sid,
         "delegation_id": live or did,
@@ -55,12 +55,12 @@ def _resumable_child(did, sid, *, live=None, state="resumable"):
         "run_origin": "auto" if live else "spawn",
         "auto_promised": state == "resumable",
     }
-    with ad._DB_LOCK, ad._transaction() as conn:
-        _upsert(conn, sid, record, state=state, pinned=True, expires_at=time.time() + 3600)
+    assert _write(ad._db_path(), lambda ledger: _upsert(
+        ledger, sid, record, state=state, pinned=True, expires_at=time.time() + 3600, expected=None))
 
 
 def _resume(did):
-    from tools.delegate_tool_registry import _handle_resume_action
+    from agent.subagents.registry import _handle_resume_action
     parent = SimpleNamespace(session_id="sess-owner", _session_db=None)
     return json.loads(_handle_resume_action(did, parent))
 
@@ -89,7 +89,7 @@ def test_a_lapsed_promise_is_still_owned_by_the_scheduler(is_batch):
 
 
 def test_auto_resume_turned_off_after_the_stop_is_still_owned_by_the_scheduler():
-    import tools.delegate_tool_auto_resume as ar
+    import agent.subagents.auto_resume as ar
     now = _failed_unit("deleg_off", _timeout(auto_resume=PROMISE), is_batch=False)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(ar, "enabled", lambda: False)  # the next tick gives up with its one report

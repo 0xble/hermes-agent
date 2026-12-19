@@ -14,13 +14,14 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone, UTC
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from agent import relay_runtime
-from hermes_cli.observability import shared_metrics as shared_metrics_module
+from hermes_cli.observability.shared_metrics import store as shared_metrics_module
 from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_contract import (
     CLIENT_ACTIVE_METRIC,
@@ -52,6 +53,7 @@ from hermes_cli.observability.shared_metrics_contract import (
     client_architecture,
     client_install_method,
     client_os_family,
+    client_resource_is_valid,
     client_resource,
     model_call_dimensions,
     model_call_fields,
@@ -154,12 +156,19 @@ def _record_model_calls_in_process(
         store.record_model_call(_dimensions(), _resource())
 
 
+_CHILD_JOIN_SECONDS = 15
+
+
 def _record_client_active_in_process(
     database_path: str,
     outbox_directory: str,
     start_barrier: Any,
 ) -> None:
     store = SharedMetricsStore(Path(database_path), Path(outbox_directory))
+    # A latch write fails fast after 250 ms so an interactive caller never stalls; its production
+    # caller catches that and a later event retries. Called bare here, a peer commit slower than
+    # 250 ms crashed the child. Wait as long as the parent joins, so the loser reads the latch.
+    store._write = partial(store._write, busy_timeout_ms=_CHILD_JOIN_SECONDS * 1000)
     start_barrier.wait()
     # A latch waits only the short caller-path busy timeout for the write lock and raises past it. On a
     # loaded runner the other process's latch transaction can hold the lock longer, so a refused
@@ -514,7 +523,7 @@ def test_package_schema_matches_the_model_call_contract():
     properties = _package_dimension_schema()["properties"]
 
     assert schema["properties"]["schema_version"]["const"] == "hermes.shared_metrics.v4"
-    assert set(properties) == {"call_role", "error_class", "model", "outcome", "provider", "ttft_bucket"}
+    assert set(properties) == {"call_role", "error_class", "model", "outcome", "provider", "route_class", "ttft_bucket"}
     # Rows counted before the v3 upgrade carry only model/provider and must still drain.
     assert set(_package_dimension_schema()["required"]) == {"model", "provider"}
     assert properties["model"]["maxLength"] == MODEL_IDENTIFIER_MAX_LENGTH
@@ -557,6 +566,22 @@ def test_microsoft_store_stamp_reports_its_own_install_method(tmp_path, monkeypa
 
     stamp.write_text(json.dumps({"updateMechanism": "app-installer"}), encoding="utf-8")
     assert detect_client_install_method() == "unknown"
+
+
+def test_termux_reports_android_not_linux(monkeypatch):
+    """Termux's Python says ``Linux``; without this the fleet cannot tell phones from Linux servers."""
+    import platform
+
+    from hermes_cli.observability.shared_metrics_install import client_os_name
+
+    monkeypatch.delenv("TERMUX_VERSION", raising=False)
+    monkeypatch.setenv("PREFIX", "/usr")
+    assert client_os_name() == platform.system()
+
+    monkeypatch.setenv("PREFIX", "/data/data/com.termux/files/usr")
+    resource = client_resource("1.0.0", os_name=client_os_name(), architecture="aarch64", install_method="apt")
+    assert resource["os_family"] == "android"
+    assert client_resource_is_valid(resource)
 
 
 def test_package_schema_matches_the_client_resource_contract():
@@ -799,6 +824,7 @@ def test_auxiliary_logical_scope_projects_one_normalized_terminal_route():
         "model": "accepted/model",
         "outcome": "success",
         "provider": "openrouter",
+        "route_class": "unknown",
         "ttft_bucket": "unknown",
     }
 
@@ -812,6 +838,7 @@ def test_auxiliary_logical_scope_projects_one_normalized_terminal_route():
         "model": "configured/model",
         "outcome": "success",
         "provider": "openrouter",
+        "route_class": "unknown",
         "ttft_bucket": "unknown",
     }
 
@@ -1700,7 +1727,7 @@ def test_cross_process_client_active_attempts_record_one_install(tmp_path):
     for process in processes:
         process.start()
     for process in processes:
-        process.join(timeout=15)
+        process.join(timeout=_CHILD_JOIN_SECONDS)
         assert not process.is_alive()
         assert process.exitcode == 0
 

@@ -19,6 +19,22 @@ from gateway.replay_scheduler import ReplayScheduler
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
 
+def _store_mock():
+    """A stand-in store handle: the spool replay's ``messages.append(sid, NewMessage)`` is recorded as an
+    ``append_message(session_id=..., **row fields)`` call, so a test reads one call per replayed row."""
+    from dataclasses import asdict
+    db = MagicMock()
+    db.messages.append.side_effect = lambda sid, message, **kw: db.append_message(session_id=sid, **asdict(message))
+    return db
+
+
+def _resolve_to(runner, session_id, db):
+    """Resolve every spooled key to ``session_id`` with ``db`` as the store handle beside the owning key."""
+    runner.session_store.resolve_session_id_for_key = MagicMock(return_value=(session_id, db))
+    runner.session_store._persistence_for_key = MagicMock(return_value=db)
+
+
+
 @pytest.mark.asyncio
 async def test_spooled_followup_waits_for_resumed_answer_with_own_reply_anchor(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -39,9 +55,9 @@ async def test_spooled_followup_waits_for_resumed_answer_with_own_reply_anchor(t
     assert flush_pending_to_file({key: followup}) == 1
     rows = [{"role": "user", "content": "A: interrupted"},
             {"role": "assistant", "content": "Operation interrupted."}]
-    db = MagicMock()
+    db = _store_mock()
     db.append_message.side_effect = lambda **kw: rows.append({"role": kw["role"], "content": kw["content"]})
-    runner.session_store.resolve_session_id_for_key = MagicMock(return_value=("sid", db))
+    _resolve_to(runner, "sid", db)
     runner._startup_restore_queue = []
     runner._startup_restore_in_progress = True
     monkeypatch.setattr("gateway.run_pending_recovery.get_routing_process_hermes_home", lambda: tmp_path)
@@ -77,6 +93,7 @@ async def test_spooled_followup_waits_for_resumed_answer_with_own_reply_anchor(t
 
 def _spooled_runner(tmp_path, monkeypatch, *, pending=True, session_id="sid"):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)  # frozen at import to the launch home
     monkeypatch.setattr("gateway.run_pending_recovery.get_routing_process_hermes_home", lambda: tmp_path)
     runner, adapter = make_restart_runner()
     source = replace(make_restart_source(chat_type="group"), message_id="101", user_name="Starter")
@@ -86,8 +103,8 @@ def _spooled_runner(tmp_path, monkeypatch, *, pending=True, session_id="sid"):
         origin=source, resume_pending=pending, resume_reason="restart_interrupted",
         last_resume_marked_at=datetime.now(),
     )
-    db = MagicMock()
-    runner.session_store.resolve_session_id_for_key = MagicMock(return_value=(session_id, db))
+    db = _store_mock()
+    _resolve_to(runner, session_id, db)
     runner._startup_restore_queue = []
     runner._startup_restore_in_progress = True
     return runner, adapter, source, key, db
@@ -407,8 +424,8 @@ def test_multiplexed_recovery_uses_profile_delivery_adapter(tmp_path, monkeypatc
     )
     other_adapter = object()
     runner._delivery_adapter_for = MagicMock(return_value=other_adapter)
-    db = MagicMock()
-    runner.session_store.resolve_session_id_for_key = MagicMock(return_value=("other-sid", db))
+    db = _store_mock()
+    _resolve_to(runner, "other-sid", db)
     runner._startup_restore_queue = []
     with _profile_runtime_scope(secondary, prepared_secret_scope={}):
         assert flush_pending_to_file({key: MessageEvent(text="other", source=origin, user_id="u1")}) == 1
@@ -980,7 +997,7 @@ async def test_startup_records_one_boot_and_preserves_breaker_verdict(tmp_path, 
     runner._send_session_db_warning_notifications = AsyncMock()
     monkeypatch.setattr("gateway.run._restart_notification_pending", lambda: False)
     monkeypatch.setattr("gateway.run._planned_restart_notification_pending", lambda: False)
-    monkeypatch.setattr("tools.process_registry.process_registry.pending_watchers", [])
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry.pending_watchers", [])
     # Use the real persisted breaker, not a mocked check that misses duplicate budget spending.
     import time
     now = time.time()
@@ -1099,7 +1116,7 @@ async def test_reconnect_keeps_other_platforms_followup_until_its_resume(tmp_pat
         origin=other, resume_pending=True, resume_reason="restart_interrupted",
         last_resume_marked_at=datetime.now(),
     )
-    runner.session_store.resolve_session_id_for_key = MagicMock(return_value=("other-sid", MagicMock()))
+    _resolve_to(runner, "other-sid", _store_mock())
     runner.adapters[Platform.DISCORD] = adapter
     assert flush_pending_to_file({other_key: MessageEvent(text="discord followup", source=other, user_id="u1")}) == 1
     await runner._recover_spool_after_reconnect(Platform.TELEGRAM)

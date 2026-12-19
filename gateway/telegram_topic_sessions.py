@@ -48,8 +48,8 @@ def _adapter(runner, source: SessionSource, method: str):
 
 def _clean_name(runner, name: str) -> str:
     """The name as both the visible topic name and the session title (the tighter title limit wins)."""
-    from hermes_state import SessionDB
-    clean = SessionDB.sanitize_title(name)  # ValueError past the session-title length limit
+    from persistence.conversation.sessions import sanitize_title
+    clean = sanitize_title(name)  # ValueError past the session-title length limit
     if not clean:
         raise TopicRequestError("Topic name is empty.")
     return runner._sanitize_telegram_topic_title(clean)
@@ -57,23 +57,6 @@ def _clean_name(runner, name: str) -> str:
 
 def _icon_choices(options) -> str:
     return " ".join(str(item.get("emoji")) for item in options if item.get("emoji"))
-
-
-# Joiners, variation selectors and skin-tone modifiers are not base identities.
-_NON_BASE_CODEPOINTS = frozenset({"\u200d", "\ufe0e", "\ufe0f"} | {chr(c) for c in range(0x1F3FB, 0x1F400)})
-
-
-def _closest_icon(valid, normalized: str) -> Optional[str]:
-    """Catalog icon sharing the most base codepoints with the input, else None."""
-    from agent.topic_icons import normalize_emoji
-
-    wanted = set(normalized) - _NON_BASE_CODEPOINTS
-    best, best_shared = None, 0
-    for item in valid:
-        shared = len(wanted & (set(normalize_emoji(item)) - _NON_BASE_CODEPOINTS))
-        if shared > best_shared:
-            best, best_shared = item["emoji"], shared
-    return best
 
 
 def _valid_icons(options) -> list:
@@ -88,15 +71,11 @@ def _find_icon(valid, emoji: str) -> Optional[dict]:
 
 
 def _match_icon(options, emoji: str) -> str:
-    from agent.topic_icons import normalize_emoji
-
     valid = _valid_icons(options)
     match = _find_icon(valid, emoji)
     if match is None:
-        closest = _closest_icon(valid, normalize_emoji(emoji))
-        hint = f". Closest spelling: {closest}" if closest else ""
         raise TopicRequestError(
-            f"Unsupported topic icon {emoji!r}{hint}. Available icons: {_icon_choices(valid) or 'none'}")
+            f"Unsupported topic icon {emoji!r}. Available icons: {_icon_choices(valid) or 'none'}")
     return str(match["custom_emoji_id"])
 
 
@@ -107,20 +86,15 @@ async def topic_icon_id(adapter, emoji: str) -> str:
 
 @dataclasses.dataclass(frozen=True)
 class CreateIcon:
-    """The icon a create applies. ``fallback`` marks one the caller did not ask for."""
+    """The requested icon if available, with a warning if omitted."""
 
     custom_emoji_id: Optional[str] = None
     emoji: Optional[str] = None
-    fallback: bool = False
     warnings: tuple[str, ...] = ()
 
 
-async def _create_icon(adapter, emoji: str, name: str = "") -> CreateIcon:
-    """The icon a create applies. The icon never blocks a create: a topic is not worth losing, or a
-    long brief re-sending, over decoration (#6710). A missing or unsupported icon falls back to the
-    closest catalog spelling, then a keyword match on the name, else no icon, and warns."""
-    from agent.topic_icons import choose_topic_icon_deterministic, normalize_emoji
-
+async def _create_icon(adapter, emoji: str) -> CreateIcon:
+    """Create once even without an icon. Retrying creation can duplicate the opening brief."""
     try:
         options = list(await adapter.get_forum_topic_icon_options() or [])
     except Exception:
@@ -133,16 +107,10 @@ async def _create_icon(adapter, emoji: str, name: str = "") -> CreateIcon:
     match = _find_icon(valid, emoji) if emoji else None
     if match is not None:
         return CreateIcon(str(match["custom_emoji_id"]), emoji)
-    pick = (_closest_icon(valid, normalize_emoji(emoji)) if emoji else None) or \
-        choose_topic_icon_deterministic(name, "", valid)
-    fallback = _find_icon(valid, pick) if pick else None
     dropped = f"Topic icon '{emoji}' is not in Telegram's topic icon set" if emoji else "No topic icon was given"
-    applied = f"so the topic uses {fallback['emoji']} instead" if fallback else "so the topic has no icon"
-    warning = (f"{dropped}, {applied}. Change it with action=edit icon=<emoji>. "
+    warning = (f"{dropped}, so the topic has no icon. Change it with action=edit icon=<emoji>. "
                f"Available icons: {_icon_choices(valid)}")
-    if fallback is None:
-        return CreateIcon(warnings=(warning,))
-    return CreateIcon(str(fallback["custom_emoji_id"]), str(fallback["emoji"]), True, (warning,))
+    return CreateIcon(warnings=(warning,))
 
 
 def _parse_reasoning(effort: str) -> Optional[dict]:
@@ -215,21 +183,23 @@ async def _resolve_model(runner, source: SessionSource, spec: TopicSpec, session
     return ctx, result
 
 
+def _set_title_in_lineage(store, session_id: str, title: str) -> str:
+    """Store the user's exact title, or the next free ``<title> #N`` lineage alias (the store's
+    ``set_title_in_lineage``); returns the stored text. Blocking: call off the event loop."""
+    return store.sessions.set_title_in_lineage(session_id, title)
+
+
 async def _record_icon(
-    runner, source: SessionSource, thread_id: str, emoji: str, icon_id: str, *, owner: str = "manual",
+    runner, source: SessionSource, thread_id: str, emoji: str, icon_id: str,
 ) -> None:
-    """Record an applied icon. An explicitly chosen one is manual so automatic renames keep it; a
-    create fallback is auto so automatic icon selection may still replace it."""
-    db = await asyncio.to_thread(runner._sync_session_db)
-    if db is None:
+    """Keep a caller's explicit icon across automatic renames."""
+    store = await asyncio.to_thread(runner._sync_session_db)
+    if store is None:
         return
     profile = runner._telegram_topic_profile_name(source)
-    await asyncio.to_thread(
-        db.record_telegram_topic_icon_state, str(source.chat_id), str(thread_id),
-        custom_emoji_id=icon_id, emoji=emoji, owner=owner, profile_name=profile)
-    await asyncio.to_thread(
-        db.record_telegram_topic_icon_history, str(source.chat_id),
-        emoji=emoji, custom_emoji_id=icon_id, profile_name=profile)
+    await store.aio.routing.record_topic_icon(
+        chat_id=str(source.chat_id), thread_id=str(thread_id),
+        custom_emoji_id=icon_id, emoji=emoji, owner="manual", profile_name=profile)
 
 
 async def set_topic_appearance(
@@ -350,23 +320,24 @@ async def _origin_line(runner, adapter, source: SessionSource) -> str:
 
     title = None
     icon = None
-    db = getattr(runner, "_session_db", None)
     try:
+        store = await asyncio.to_thread(runner._sync_session_db)
         session_id = await asyncio.to_thread(
             runner.session_store.peek_session_id, runner._session_key_for_source(source))
-        if db is not None:
+        if store is not None:
             if not session_id:
-                binding = await db.get_telegram_topic_binding(
+                binding = await store.aio.routing.get_topic_binding(
                     chat_id=str(source.chat_id), thread_id=thread_id,
                     profile_name=runner._telegram_topic_profile_name(source),
                 )
-                session_id = binding.get("session_id") if binding else None
+                session_id = binding.session_id if binding else None
             if session_id:
-                title = await db.get_session_title(session_id)
-            state = await db.get_telegram_topic_icon_state(
-                str(source.chat_id), thread_id, runner._telegram_topic_profile_name(source)
+                title = await store.aio.sessions.get_title(session_id)
+            state = await store.aio.routing.get_topic_icon_state(
+                chat_id=str(source.chat_id), thread_id=thread_id,
+                profile_name=runner._telegram_topic_profile_name(source),
             )
-            icon = str(state.get("emoji") or "").strip() if state else None
+            icon = str(state.emoji or "").strip() if state else None
     except Exception:
         # Origin decoration must never prevent a topic from being created.
         logger.debug("Failed to read Telegram topic origin metadata", exc_info=True)
@@ -496,7 +467,14 @@ async def _deliver_brief(adapter, dest: SessionSource, brief: str, origin_line: 
     event = MessageEvent(text=session_brief, message_type=MessageType.TEXT, source=replace_source(dest, message_id=anchor),
                          message_id=anchor, internal=True, allow_gateway_control=False,
                          metadata={"notification_category": "result"})
-    await admit_internal_event(adapter, event)
+    try:
+        await admit_internal_event(adapter, event)
+    except Exception as exc:
+        logger.warning("Telegram opening shown but admission unconfirmed for topic %s", dest.thread_id, exc_info=True)
+        raise TopicRequestError(
+            f"Opening brief shown in topic {dest.thread_id}, but turn admission was not confirmed: {exc}. "
+            "Do not resend the opening or recreate the topic. Check the session before retrying work."
+        ) from exc
 
 
 def relay_address(runner, source: SessionSource, session_id: str) -> str:
@@ -523,8 +501,9 @@ async def _topic_exists(runner, dest: SessionSource, thread_id: str) -> bool:
     """Whether Hermes knows topic ``thread_id`` in ``dest``'s chat: a recorded binding or a routed
     session. Telegram's Bot API has no read for one DM topic, so this is the evidence available
     without a rename."""
-    if runner._session_db is not None:
-        binding = await runner._session_db.get_telegram_topic_binding(
+    store = await asyncio.to_thread(runner._sync_session_db)
+    if store is not None:
+        binding = await store.aio.routing.get_topic_binding(
             chat_id=str(dest.chat_id), thread_id=str(thread_id),
             profile_name=runner._telegram_topic_profile_name(dest))
         if binding:
@@ -539,7 +518,7 @@ async def create_topic_session(runner, source: SessionSource, spec: TopicSpec) -
     icon, model and reasoning, and optionally start it with an opening brief."""
     from gateway.telegram_retire import load as load_retirement
     adapter = _adapter(runner, source, "_create_dm_topic")
-    icon = await _create_icon(adapter, spec.icon, spec.name)
+    icon = await _create_icon(adapter, spec.icon)
     icon_id, warnings = icon.custom_emoji_id, list(icon.warnings)
     retirement = await load_retirement(runner, source)
     if retirement and retirement.get("phase") in {"pending", "waiting"}:
@@ -565,12 +544,10 @@ async def create_topic_session(runner, source: SessionSource, spec: TopicSpec) -
     try:
         entry = await runner.async_session_store.get_or_create_session(dest)
         title = name
-        if runner._session_db is not None:
-            title = await runner._session_db.set_session_title_in_lineage(entry.session_id, name)
+        store = await asyncio.to_thread(runner._sync_session_db)
+        if store is not None:
+            title = await asyncio.to_thread(_set_title_in_lineage, store, entry.session_id, name)
         await asyncio.to_thread(runner._record_telegram_topic_binding, dest, entry)
-        if icon_id:
-            await _record_icon(runner, dest, str(thread_id), str(icon.emoji), icon_id,
-                               owner="auto" if icon.fallback else "manual")
         settings = await _apply_session_settings(
             runner, dest, entry, model, effort,
             reasoning_reset=spec.reasoning.strip().lower() in {"default", "reset"},
@@ -584,12 +561,22 @@ async def create_topic_session(runner, source: SessionSource, spec: TopicSpec) -
         raise TopicRequestError(
             f"Topic {thread_id} was created, but setting it up failed: {exc}. "
             f"Finish it with action=edit thread_id={thread_id} {retry}.") from exc
+    # Save manual ownership before the first turn can auto-rename. Telegram already applied
+    # the icon, so a local write failure must not invite a second create or lose the brief.
+    if icon_id:
+        try:
+            await _record_icon(runner, dest, str(thread_id), str(icon.emoji), icon_id)
+        except Exception:
+            logger.warning("Telegram topic %s icon storage failed", thread_id, exc_info=True)
+            warnings.append("Telegram applied the icon, but local icon storage failed. Do not retry creation.")
     relay = relay_address(runner, source, entry.session_id)
     brief = spec.message.strip()
     if brief:
         try:
             origin_line = await _origin_line(runner, adapter, source)
             await _deliver_brief(adapter, dest, brief, origin_line, title=name)
+        except TopicRequestError as exc:
+            raise TopicRequestError(f"Session {relay}: {exc}") from exc
         except Exception as exc:
             logger.warning("Opening brief for topic %s was not delivered", thread_id, exc_info=True)
             raise TopicRequestError(
@@ -640,8 +627,9 @@ async def edit_topic_session(runner, source: SessionSource, thread_id: str, spec
     # failed after Telegram made the topic, and never repoints a bound topic.
     entry = await _topic_session(runner, dest, session_key)
     title = None
-    if name and runner._session_db is not None:
-        title = await runner._session_db.set_session_title_in_lineage(entry.session_id, name)
+    store = await asyncio.to_thread(runner._sync_session_db) if name else None
+    if store is not None:
+        title = await asyncio.to_thread(_set_title_in_lineage, store, entry.session_id, name)
     warnings = []
     settings = {
         "model_status": "unchanged", "reasoning_status": "unchanged",

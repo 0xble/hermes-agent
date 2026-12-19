@@ -15,7 +15,7 @@ from agent.delegation_context import owned_kanban_task
 
 
 # Every tool that ends this worker's responsibility for the card, not just the two that
-# close it out: ``kanban_request_review`` moves it to ``review`` (goals.py's continuation /
+# close it out: ``kanban_request_review`` moves it to ``review`` (hermes_cli/goals/kanban_loop.py's continuation /
 # finalize prompts tell builders to call it) and ``kanban_request_changes`` returns it to
 # ``ready`` (the sdlc-review skill tells reviewers to). Nudging after either asks a worker
 # that did the right thing to ``kanban_complete`` a card it must not close.
@@ -92,8 +92,7 @@ def build_kanban_stop_nudge(
         "and needs no review, `kanban_request_review(summary=...)` if it is a code "
         "change that needs same-card review, OR `kanban_block(reason=...)` if you are "
         "blocked. Reviewers approve with `kanban_complete` or send the card back with "
-        "`kanban_request_changes(reason=...)`. To wait on a timed event, call "
-        "`kanban_schedule(until=...)`; never end the turn to wait.\n\n"
+        "`kanban_request_changes(reason=...)`.\n\n"
         "Never end a turn with only a promise of future action. Repeated "
         "protocol violations will block this task and require manual intervention.]"
     )

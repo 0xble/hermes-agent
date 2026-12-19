@@ -11,7 +11,7 @@ one line. Without it a setting that flips leaves no record of who flipped it.
 ``security.protected_config_keys`` lists dotted keys (or sections, ``*`` matching one segment) an
 agent session may not change unless the write carries explicit user intent (``hermes config set
 --user-intent``, or :func:`user_intent` in-process). The list itself is always protected. The read,
-the check, the write and the read-back run under one cross-process lock (``<home>/.config-write.lock``,
+the check, the write and the read-back run under the native file lock (``config.yaml.lock``,
 beside ``config.yaml`` so an unwritable ``logs`` never blocks a write), so a protection added by
 another process between them is never bypassed. ``hermes config set``/``unset`` hold that lock from
 the check of every destination the command writes (``.env`` under its stored name, mirrored terminal
@@ -35,7 +35,6 @@ import json
 import logging
 import os
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
@@ -44,9 +43,7 @@ logger = logging.getLogger(__name__)
 
 AUDIT_LOG_NAME = "config-audit.log"
 CONFIG_NAME = "config.yaml"
-LOCK_NAME = ".config-write.lock"
 PROTECTED_KEYS_KEY = "security.protected_config_keys"
-_LOCK_TIMEOUT_SECONDS = 15.0
 # Command words recorded verbatim; anything else on argv (a script's flags and values) is dropped.
 _TOP_COMMANDS = frozenset({
     "acp", "chat", "config", "cron", "dashboard", "gateway", "kanban", "migrate", "model",
@@ -55,7 +52,6 @@ _CONFIG_COMMANDS = frozenset({"check", "edit", "migrate", "set", "unset"})
 _MISSING = object()
 
 _USER_INTENT: contextvars.ContextVar[bool] = contextvars.ContextVar("config_write_user_intent", default=False)
-_LOCK_HOLD = threading.local()
 
 KeyPath = tuple[str, ...]
 Diff = tuple[KeyPath, Any, Any]
@@ -82,8 +78,9 @@ def run_with_user_intent(handler: Callable[[Any], Any], args: Any) -> Any:
         with user_intent(bool(getattr(args, "user_intent", False))):
             if action not in ("set", "unset"):
                 return handler(args)
-            from hermes_cli.config import get_config_path
-            with _write_lock(Path(get_config_path()).parent):
+            from hermes_cli.config import _CONFIG_LOCK, get_config_path
+            from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
+            with CONFIG_MUTATION_LOCK, _CONFIG_LOCK, _write_lock(Path(get_config_path()).parent):
                 if isinstance(key, str) and key.strip():
                     refuse_protected_request(key, action, getattr(args, "value", _MISSING))
                 return handler(args)
@@ -330,30 +327,15 @@ def _refusal(config_path: Path, blocked: list[Diff], actor: dict) -> Exception:
 
 @contextlib.contextmanager
 def _write_lock(home: Path) -> Iterator[None]:
-    """One writer per profile across processes, re-entrant within a thread."""
-    held = _LOCK_HOLD.__dict__.setdefault("homes", {})
-    key = str(home)
-    if held.get(key):
-        held[key] += 1
+    """Serialize the audit read and write with all native writers on the same resolved file."""
+    from hermes_cli.config_backend import ConfigWriteError, path_write_lock
+
+    with contextlib.ExitStack() as stack:
         try:
-            yield
-        finally:
-            held[key] -= 1
-        return
-    from hermes_constants import mkdir_under_hermes_home
-    from pm.filesystem import lock_path
-    fd = lock_path(mkdir_under_hermes_home(home) / LOCK_NAME, timeout=_LOCK_TIMEOUT_SECONDS)
-    if fd is None:
-        from hermes_cli.config_backend import ConfigWriteError
-        raise ConfigWriteError(
-            f"{home / 'config.yaml'} is being written by another process; nothing was written. "
-            "Retry the command.", code="config_write_busy")
-    held[key] = 1
-    try:
+            stack.enter_context(path_write_lock(home / CONFIG_NAME, "config"))
+        except TimeoutError as exc:
+            raise ConfigWriteError(str(exc), code="config_write_busy") from exc
         yield
-    finally:
-        held.pop(key, None)
-        os.close(fd)
 
 
 def _destinations(key: str) -> list[str]:

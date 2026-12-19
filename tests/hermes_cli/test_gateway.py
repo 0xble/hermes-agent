@@ -309,9 +309,19 @@ class TestContainerSystemdSupport:
         monkeypatch.setattr(gateway, "is_wsl", lambda: False)
         monkeypatch.setattr(gateway, "is_container", lambda: True)
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemctl")
+        monkeypatch.setattr(gateway, "_user_systemd_socket_ready", lambda: True)
         monkeypatch.setattr(gateway, "_systemd_operational", lambda system=False: not system)
 
         assert gateway.supports_systemd_services() is True
+
+
+def test_local_bus_address_requires_a_live_path(tmp_path):
+    bus = tmp_path / "bus"
+    assert not gateway._configured_bus_available(f"unix:path={bus}")
+    bus.touch()
+    assert gateway._configured_bus_available(f"unix:path={bus}")
+    assert gateway._configured_bus_available("unix:abstract=system")
+    assert gateway._configured_bus_available(f"unix:path={bus};unix:abstract=system")
 
 
 def test_spawn_detached_gateway_timestamps_stderr(monkeypatch, tmp_path):
@@ -405,7 +415,11 @@ def test_gateway_install_noninteractive_skips_legacy_unit_prompt(monkeypatch, tm
         "prompt_yes_no",
         lambda question, default=True: calls.append(("prompt", question)) or True,
     )
-    monkeypatch.setattr(gateway, "remove_legacy_hermes_units", lambda interactive=False: calls.append(("remove_legacy",)))
+    monkeypatch.setattr(
+        gateway,
+        "remove_legacy_hermes_units",
+        lambda interactive=False: calls.append(("remove_legacy",)) or (0, []),
+    )
     monkeypatch.setattr(gateway, "print_legacy_unit_warning", lambda: None)
 
     fake_path = tmp_path / "hermes-gateway.service"
@@ -1153,18 +1167,28 @@ def test_service_commands_refuse_on_sealed_apt_termux(
     assert "Termux" in out
 
 
-@pytest.mark.parametrize("installed", [True, False])
-def test_install_if_missing_only_installs_when_no_service_exists(monkeypatch, installed):
+@pytest.mark.parametrize("installed, options", [(True, {}), (False, {}), (False, {"start_now": False})])
+def test_install_if_missing_only_installs_when_no_service_exists(monkeypatch, installed, options):
     """The installer's gateway stage runs after setup, which may have installed
-    the service already. --if-missing must not ask the install questions again."""
+    the service already. --if-missing must not ask the install questions again,
+    and install options it is given go to the explicit install path that honours them."""
+    from hermes_cli import gateway_setup_service
+
     installs = []
     monkeypatch.setattr(gateway, "is_managed", lambda: False)
+    monkeypatch.setattr("hermes_cli.config.is_managed", lambda: False)
+    monkeypatch.setattr("hermes_constants.is_container", lambda: False)
     monkeypatch.setattr(gateway, "_is_service_installed", lambda: installed)
+    monkeypatch.setattr(gateway_setup_service, "_recorded_choice", lambda: None)
+    monkeypatch.setattr(gateway_setup_service, "ensure_gateway_service",
+                        lambda **kw: installs.append(kw) or True)
     monkeypatch.setattr(gateway, "_guard_named_profile_under_multiplexer", lambda force: None)
     monkeypatch.setattr(gateway, "_service_mgmt_blocked", lambda: False)
     monkeypatch.setattr(gateway, "_service_backend", lambda: "launchd")
-    monkeypatch.setattr(gateway, "launchd_install", lambda force, start_now, force_unit_path=False: installs.append(force))
+    monkeypatch.setattr(gateway, "launchd_install",
+                        lambda force, start_now, force_unit_path=False, **_kw: installs.append({"start_now": start_now}))
 
-    gateway._cmd_install(SimpleNamespace(if_missing=True, force=False, system=False, run_as_user=None))
+    gateway._cmd_install(SimpleNamespace(if_missing=True, force=False, system=False, run_as_user=None, **options))
 
-    assert installs == ([] if installed else [False])
+    expected = [] if installed else [options or {"context": "setup", "interactive": True}]
+    assert installs == expected

@@ -51,13 +51,16 @@ class TurnSessionTitlesMixin:
                 # Main's CLI repainted its status-bar title when the auto-title landed.
                 authority, canonical_id, _generation = self._approval_owner
 
-                def republish(title, title_source, **_kwargs):
+                async def publish():
                     from gateway.session_contract import SessionRef
-                    from gateway.session_local import local_session_info
-                    ref = SessionRef(getattr(authority, "profile_id", ""), canonical_id)
-                    authority.sessions[canonical_id].event_stream.publish(
-                        canonical_id, local_session_info(authority, ref), event_type="session.info")
-                agent._on_session_title = republish
+                    from gateway.session_local import publish_local_session_info
+                    publish_local_session_info(authority, SessionRef(getattr(authority, "profile_id", ""), canonical_id))
+
+                # Read and publish on the owner loop, like every other session.info publisher: read on
+                # the title thread, a snapshot from before a model pick could be stamped after it and
+                # land last, and viewers accept it (it names the current generation).
+                agent._on_session_title = lambda title, title_source, **_kwargs: self._schedule(
+                    publish(), "Local session title republish failed to schedule")
                 return
             source = runner._recover_discord_auto_thread_source(ctx.source, ctx.session_key)
             # Both lanes spend a rate-limited platform call per title, so they use the model's title
@@ -66,21 +69,13 @@ class TurnSessionTitlesMixin:
             # only knowable AFTER delivery, so register eagerly and let the rename lane look up the
             # cache at fire time — gating registration on the cache read meant it never registered.
             if runner._is_telegram_topic_lane(source):
-                # Capture now: _prepare_turn_message may prepend resume/model notes to
-                # ctx.message before the titler fires, and the icon heuristic must score
-                # the user's words, not recovery guidance.
-                opening_message = getattr(ctx, "message", "") or ""
-                if not isinstance(opening_message, str):
-                    opening_message = ""
-
                 def _schedule_telegram_title(title, title_source, *, display_title=None, icon=None, fallback=False):
-                    # A derived title waits for the model's, unless every title model failed: then the
-                    # derived title and a keyword icon settle the topic (no model icon to carry).
+                    # Use the derived label only after the title model fails.
                     if title_source != "llm" and not fallback:
                         return False
                     return runner._schedule_telegram_topic_title_rename(
                         source, session_id, display_title or title,
-                        user_message=opening_message, model_icon=icon,
+                        model_icon=icon,
                     )
                 agent._on_session_title = _schedule_telegram_title
                 agent._title_icon_context = runner._telegram_topic_icon_context(source)

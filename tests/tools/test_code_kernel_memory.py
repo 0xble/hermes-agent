@@ -96,6 +96,22 @@ def test_invalid_memory_limit_logs_warning(tmp_path, caplog, setting):
     assert "using 8192 MiB" in warnings[0].message
 
 
+def test_memory_watch_counts_root_when_child_lookup_fails(monkeypatch, caplog):
+    from unittest.mock import Mock
+    from tools import code_kernel_memory as memory
+
+    root = Mock(pid=123)
+    root.is_running.return_value = True
+    monkeypatch.setattr(memory.psutil, "Process", lambda pid: root)
+    monkeypatch.setattr(memory, "process_memory_bytes", lambda member: 20)
+    monkeypatch.setattr(memory, "_descendants", Mock(side_effect=OSError("unavailable")))
+
+    watch = memory.KernelMemoryWatch(root.pid, 15)
+    assert watch.exceeded(final=True) == 20
+    assert watch.exceeded(final=True) == 20
+    assert caplog.text.count("kernel process-tree memory sample unavailable") == 1
+
+
 @pytest.mark.parametrize("denied_operation", ["is_running", "memory_info"])
 def test_memory_watch_skips_access_denied_descendant(monkeypatch, denied_operation):
     from tools import code_kernel_memory as memory
@@ -252,7 +268,7 @@ def test_memory_error_under_rlimit_reports_ceiling(monkeypatch, platform, rlimit
     ))
     runner = {
         "sys": SimpleNamespace(platform=platform, argv=["runner.py", str(200 * 1024**2)],
-                               stderr=io.StringIO()),
+                               path=list(sys.path), modules={}, stderr=io.StringIO()),
         "io": io, "contextlib": contextlib, "traceback": traceback, "_CAPTURE_LIMIT": 1000000,
     }
     # Execute the real runner handlers with fake OS limits, never lower this
@@ -262,7 +278,7 @@ def test_memory_error_under_rlimit_reports_ceiling(monkeypatch, platform, rlimit
     kernel = kernels.SessionKernel(("unit-memory-test",))
     result = kernels._cell_result(
         kernel, kernel.key, "success", payload, timeout=10, sandbox_tools=frozenset(),
-        reused=False, state_reset=False, state_reset_note=None, exec_start=time.monotonic(),
+        reused=False, state_reset=False, lost_why="", exec_start=time.monotonic(),
     )
     assert result["status"] == "error", result
     assert "MemoryError: refused" in result["error"], result

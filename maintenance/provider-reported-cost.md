@@ -47,10 +47,10 @@ Evidence: the complete rejected-head inventory and receipt naming convention are
 
 ## Focused regression
 
-`scripts/run_tests.sh tests/hermes_state/test_provider_reported_cost.py tests/agent/test_usage_pricing.py`
+`scripts/run_tests.sh tests/persistence_sqlite/core/test_provider_reported_cost.py tests/agent/test_usage_pricing.py`
 
 ## Retirement and rollback
 
 Retire this patch when upstream persists provider-reported per-call cost with equivalent exactly-once display. To roll back, revert the `provider-reported-cost` commit.
 
-Contract tests: `tests/hermes_state/test_provider_reported_cost.py`, `tests/agent/test_usage_pricing.py`.
+Contract tests: `tests/persistence_sqlite/core/test_provider_reported_cost.py`, `tests/agent/test_usage_pricing.py`.

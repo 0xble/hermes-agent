@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Optional
 
@@ -69,6 +69,52 @@ PRESERVES_GOAL_REPLACEMENT_REQUIREMENTS = True
 
 _REPLACE_PAYLOAD_KEYS = frozenset({"goal", "contract", "max_turns"})
 
+# Plugins use this capability marker to distinguish targeted edits from local revisions.
+SUPPORTS_LOOP_EDIT_CONTROLS = True
+
+_LOOP_EDIT_KEYS = {
+    "revise": frozenset({"prompt", "interval_seconds", "self_paced", "times", "until"}),
+    "replace": frozenset({"prompt", "interval_seconds", "times", "until"}),
+}
+_LOOP_EDIT_ACTIONS = frozenset(_LOOP_EDIT_KEYS)
+
+
+def _is_loop_edit(kind: str, action: str) -> bool:
+    return kind == "loop" and action in _LOOP_EDIT_ACTIONS
+
+
+def _check_loop_edit_payload(action: str, payload: Optional[dict[str, Any]]) -> dict[str, Any]:
+    payload = dict(payload or {})
+    if set(payload) - _LOOP_EDIT_KEYS[action]:
+        raise ValueError("unsupported_loop_field")
+    normalized: dict[str, Any] = {}
+    for key in ("prompt", "until"):
+        if key in payload and payload[key] is not None:
+            if not isinstance(payload[key], str):
+                raise ValueError(f"invalid_loop_{key}")
+            normalized[key] = payload[key].strip()
+    for key, floor in (("interval_seconds", 1), ("times", 0)):
+        if key in payload and payload[key] is not None:
+            value = payload[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < floor:
+                raise ValueError(f"invalid_loop_{key}")
+            normalized[key] = value
+    if payload.get("self_paced") is not None:
+        if not isinstance(payload["self_paced"], bool):
+            raise ValueError("invalid_loop_self_paced")
+        if payload["self_paced"]:
+            if normalized.get("interval_seconds") is not None:
+                raise ValueError("invalid_loop_cadence")
+            normalized["self_paced"] = True
+    if action == "replace" and not normalized.get("prompt"):
+        raise ValueError("replacement_prompt_required")
+    if action == "replace":
+        if "interval_seconds" not in payload:
+            raise ValueError("interval_required")
+        if "times" not in normalized and not normalized.get("until"):
+            raise ValueError("end_condition_required")
+    return normalized
+
 
 def replacement_contract(payload: Optional[dict[str, Any]]) -> dict[str, str]:
     """Explicit replacement contract edits. Omitted fields retain their current values."""
@@ -100,6 +146,8 @@ def _check_payload(kind: str, action: str, payload: Optional[dict[str, Any]]) ->
         if max_turns is not None:
             normalized["max_turns"] = max_turns
         return normalized
+    if _is_loop_edit(kind, action):
+        return _check_loop_edit_payload(action, payload)
     return payload
 
 
@@ -129,7 +177,7 @@ def resolve_target(target: str) -> str:
     if not raw:
         raise ValueError("unknown_target")
     db = _db()
-    if db is None or not db.get_session(raw):
+    if db is None or db.sessions.get(raw) is None:
         raise ValueError("unknown_target")
     return raw
 
@@ -236,8 +284,15 @@ def _read_current_user_quote(requester_session_id: str, quote: str, *, cursor=No
         return "user_quote_not_found"
     try:
         # Only what the conversation currently says: a rewound (/undo) instruction never authorizes.
-        rows = db.messages_by_role(requester_session_id, "user", since=0.0, limit=500, cursor=cursor,
-                                   current_only=True)
+        # Inside a control transaction the read runs on its cursor, the snapshot the write commits against.
+        options = {"since": 0.0, "limit": 500, "current_only": True}
+        if cursor is not None:
+            from persistence.sqlite.conversation._store.audit_reads import role_row, role_rows_query
+            sql, params = role_rows_query(requester_session_id, "user", **options)
+            records = [role_row(row) for row in cursor.execute(sql, params).fetchall()]
+        else:
+            records = db.messages.messages_by_role(requester_session_id, "user", **options)
+        rows = [record.as_dict() for record in records]
     except Exception:
         logger.debug("current user quote lookup failed", exc_info=True)
         return "user_quote_not_found"
@@ -337,11 +392,7 @@ def _quote_names_target(quote: str, target_sid: str, *, cursor=None) -> bool:
     sql = "SELECT id, title FROM sessions WHERE id != ? AND title IS NOT NULL AND title != ''"
     params = (target_sid,)
     try:
-        if cursor is not None:
-            rows = cursor.execute(sql, params).fetchall()
-        else:
-            db = _db()
-            rows = db._read_all(sql, params) if db is not None else []
+        rows = _read_rows(lambda conn: conn.execute(sql, params).fetchall(), cursor=cursor)
     except Exception:
         logger.debug("session title disambiguation failed", exc_info=True)
         return False
@@ -476,7 +527,7 @@ def _load_record(request_id: str) -> Optional[dict[str, Any]]:
     db = _db()
     if db is None:
         return None
-    raw = db.get_meta(_record_key(request_id))
+    raw = db.state_meta.get(_record_key(request_id))
     if not raw:
         return None
     try:
@@ -489,7 +540,39 @@ def _save_record(record: dict[str, Any], *, cursor=None) -> None:
     db = _db()
     if db is None:
         raise RuntimeError("session database unavailable")
-    db.set_meta(_record_key(record["id"]), json.dumps(record, ensure_ascii=False), cursor=cursor)
+    cursor.set(_record_key(record["id"]), json.dumps(record, ensure_ascii=False))
+
+
+def _edit_loop(action: str, target_sid: str, payload: dict[str, Any], reason: str, authority, cursor):
+    """Store the edited schedule with its control record in the caller's transaction."""
+    from hermes_cli.loops import LoopManager, load_loop
+    manager = LoopManager(target_sid, cursor=cursor)
+    with _approved_authority(authority):
+        if action == "revise":
+            result = manager.revise(
+                reason=reason, actor="agent", prompt=payload.get("prompt"),
+                interval_seconds=payload.get("interval_seconds"),
+                self_paced=bool(payload.get("self_paced")), times=payload.get("times"),
+                until=payload.get("until"))
+        else:
+            result = manager.replace(
+                prompt=str(payload.get("prompt") or ""),
+                interval_seconds=payload.get("interval_seconds"),
+                times=int(payload.get("times") or 0), until=str(payload.get("until") or ""),
+                reason=reason, user_quote="")
+    state = load_loop(target_sid, cursor=cursor)
+    receipt: dict[str, Any] = {"result": result, "state": state}
+    if result.get("ok") and state is not None:
+        # Bind the receipt to the committed schedule without enqueueing an extra wake.
+        # The loop scheduler reads next_due_at from the stored row.
+        receipt["loop_schedule"] = {
+            "instance": state.created_at, "version": state.version,
+            "next_due_at": state.next_due_at, "cadence": state.cadence_label(),
+        }
+        verb = "revised" if action == "revise" else "replaced"
+        prompt = " ".join(state.prompt.split())[:300]
+        receipt["notice"] = f"Loop {verb} ({state.cadence_label()})\n{prompt}"
+    return receipt
 
 
 def _manager_apply(kind: str, action: str, target_sid: str, *, reason: str,
@@ -512,6 +595,8 @@ def _manager_apply(kind: str, action: str, target_sid: str, *, reason: str,
         continuation_prompt = manager.next_continuation_prompt() if result.get("ok") else None
         return {"result": result, "state": getattr(manager, "state", None),
                 "continuation_prompt": continuation_prompt}
+    if _is_loop_edit(kind, action):
+        return _edit_loop(action, target_sid, payload, reason, authority, cursor)
     if kind == "goal" and action == "resume":
         from hermes_cli.goals import GoalManager
         manager = GoalManager(target_sid, cursor=cursor)
@@ -578,7 +663,7 @@ def _session_title(session_id: str, *, cursor=None) -> str:
         if cursor is not None:
             row = cursor.execute("SELECT title FROM sessions WHERE id = ?", (session_id,)).fetchone()
             return str(row[0] or "") if row else ""
-        return str(db.get_session_title(session_id) or "")
+        return str(db.sessions.get_title(session_id) or "")
     except Exception:
         return ""
 
@@ -598,7 +683,10 @@ def _affected_text(kind: str, action: str, raw: Optional[str], payload: Optional
             state = LoopState.from_json(raw) if raw else None
             prompt = str(getattr(state, "prompt", "") or "")
             cadence = state.cadence_label() if state is not None else ""
-            return f"loop: {prompt or '(none)'}{f' ({cadence})' if cadence else ''}"
+            before = f"loop: {prompt or '(none)'}{f' ({cadence})' if cadence else ''}"
+            if _is_loop_edit(kind, action) and payload.get("prompt"):
+                return f"{before} -> {payload['prompt']}"
+            return before
     except (TypeError, ValueError, AttributeError):
         logger.debug("could not describe session-control target", exc_info=True)
     return ""
@@ -644,6 +732,18 @@ def _definition_fingerprint(kind: str, raw: Optional[str]) -> str:
         return ""
 
 
+def _read_rows(read, *, cursor=None):
+    """``read(conn)`` on the caller's control-transaction cursor when it holds one, so the read sees the
+    snapshot that transaction commits against; otherwise on one read snapshot of its own, which takes no
+    write lock (``read`` runs again on a retried read error, so it only reads)."""
+    if cursor is not None:
+        return read(cursor)
+    db = _db()
+    if db is None:
+        raise LookupError("session store unavailable")
+    return db.state_meta.read(read)
+
+
 def _wake_session_matches(stamped_sid: str, session_id: str, *, cursor=None) -> bool:
     """Only compression may carry a queued wake into a different running session.
 
@@ -653,13 +753,14 @@ def _wake_session_matches(stamped_sid: str, session_id: str, *, cursor=None) -> 
     """
     if not session_id or stamped_sid == session_id:
         return True
-    from hermes_state_common import _COMPRESSION_CHILD_SQL, _non_continuation_child_sql
+    from persistence.sqlite._schema_ddl import _COMPRESSION_CHILD_SQL
+    from persistence.sqlite.conversation._store.sql_common import _non_continuation_child_sql
 
-    db = _db() if cursor is None else None
-    if cursor is None and db is None:
+    if cursor is None and _db() is None:
         return False
-    with (db._read_ctx() if cursor is None else nullcontext(cursor)) as conn:
-        row = conn.execute(
+
+    def read(conn):
+        return conn.execute(
             f"""WITH RECURSIVE lineage(id, depth) AS (
                 SELECT ?, 0
                 UNION ALL
@@ -671,7 +772,7 @@ def _wake_session_matches(stamped_sid: str, session_id: str, *, cursor=None) -> 
             ) SELECT 1 FROM lineage WHERE id = ? AND depth > 0 LIMIT 1""",
             (session_id, stamped_sid),
         ).fetchone()
-    return row is not None
+    return _read_rows(read, cursor=cursor) is not None
 
 
 def compression_successor(session_id: str, *, cursor=None) -> Optional[str]:
@@ -682,16 +783,17 @@ def compression_successor(session_id: str, *, cursor=None) -> Optional[str]:
     one candidate child, a cycle, or a lineage deeper than the walk bound fails closed (None)."""
     if not session_id:
         return None
-    from hermes_state_common import _COMPRESSION_CHILD_SQL, _non_continuation_child_sql
+    from persistence.sqlite._schema_ddl import _COMPRESSION_CHILD_SQL
+    from persistence.sqlite.conversation._store.sql_common import _non_continuation_child_sql
 
-    db = _db() if cursor is None else None
-    if cursor is None and db is None:
+    if cursor is None and _db() is None:
         return None
     sql = (f"SELECT c.id FROM sessions c WHERE c.parent_session_id = ?\n"
            f"  AND {_COMPRESSION_CHILD_SQL.format(a='c')}\n"
            f"{_non_continuation_child_sql('c.', 'c.parent_session_id')} LIMIT 2")
-    current, seen = session_id, {session_id}
-    with (db._read_ctx() if cursor is None else nullcontext(cursor)) as conn:
+
+    def walk(conn):
+        current, seen = session_id, {session_id}
         for _ in range(64):
             rows = conn.execute(sql, (current,)).fetchall()
             if not rows:
@@ -700,7 +802,8 @@ def compression_successor(session_id: str, *, cursor=None) -> Optional[str]:
                 return None
             current = rows[0][0]
             seen.add(current)
-    return None
+        return None
+    return _read_rows(walk, cursor=cursor)
 
 
 def migrated_successor(kind: str, session_id: str, stored: Any = ...) -> Optional[str]:
@@ -715,12 +818,12 @@ def migrated_successor(kind: str, session_id: str, stored: Any = ...) -> Optiona
         if db is None:
             return None
         if stored is ...:
-            raw = db.get_meta(_definition_key(kind, session_id))
+            raw = db.state_meta.get(_definition_key(kind, session_id))
             stored = json.loads(raw) if raw else None
         if isinstance(stored, dict) and stored.get("status") != "cleared":
             return None
         successor = compression_successor(session_id)
-        if not successor or not db.get_meta(_definition_key(kind, successor)):
+        if not successor or not db.state_meta.get(_definition_key(kind, successor)):
             return None
         return successor
     except Exception:
@@ -771,7 +874,7 @@ def goal_continuation_is_current(metadata: Any, session_id: str = "", *, cursor=
     try:
         db = _db() if cursor is None else None
         raw = _meta_value(cursor, _definition_key("goal", target_sid)) if cursor is not None else (
-            db.get_meta(_definition_key("goal", target_sid)) if db is not None else None
+            db.state_meta.get(_definition_key("goal", target_sid)) if db is not None else None
         )
         definition = json.loads(raw) if raw else None
         if not session_id and cursor is None:
@@ -844,7 +947,7 @@ def _loop_wake_matches(metadata: dict[str, Any], sid: str, *, cursor=None, requi
         if cursor is None and db is None:
             return not require_stored
         raw = _meta_value(cursor, _definition_key("loop", sid)) if cursor is not None else (
-            db.get_meta(_definition_key("loop", sid))
+            db.state_meta.get(_definition_key("loop", sid))
         )
         stored = json.loads(raw) if raw else None
     except Exception:
@@ -949,7 +1052,7 @@ def _definition_key(kind: str, session_id: str) -> str:
 
 
 def _bind_control_result(record: dict[str, Any], result: dict[str, Any], cursor) -> None:
-    for key in ("outcome", "wait_seconds", "waiting_until", "notice"):
+    for key in ("outcome", "wait_seconds", "waiting_until", "notice", "loop_schedule"):
         if key in result:
             record[key] = result[key]
     if result.get("continuation_prompt"):
@@ -993,8 +1096,8 @@ _APPROVABLE_SOURCES = frozenset({"telegram"})
 
 def _session_source(session_id: str) -> str:
     db = _db()
-    row = db.get_session(session_id) if db is not None else None
-    return str((row or {}).get("source") or "").strip().lower()
+    row = db.sessions.get(session_id) if db is not None else None
+    return str(getattr(row, "source", None) or "").strip().lower()
 
 
 def _has_approval_surface(session_id: str) -> bool:
@@ -1005,11 +1108,11 @@ def _has_gateway_route(session_id: str) -> bool:
     db = _db()
     if db is None:
         return False
-    row = db.get_session(session_id)
-    if not row:
+    row = db.sessions.get(session_id)
+    if row is None:
         return False
-    source = str(row.get("source") or "").strip().lower()
-    chat_id = row.get("chat_id")
+    source = str(row.source or "").strip().lower()
+    chat_id = row.chat_id
     if not source or chat_id in (None, ""):
         return False
     try:
@@ -1049,6 +1152,8 @@ def request_control(kind: str, action: str, target_sid: str, *, requester_sid: s
     if _lifecycle_autonomy(kind):
         return apply_control(kind, action, target_sid, requester_sid=requester_sid,
                              reason=reason, payload=payload)
+    if _is_loop_edit(kind, action):
+        return _loop_edit_needs_autonomy()
     if (kind, action) not in CONTROLS:
         raise ValueError("unsupported_control")
     from hermes_cli.goal_notices import lifecycle_cards_hidden
@@ -1083,11 +1188,18 @@ def request_control(kind: str, action: str, target_sid: str, *, requester_sid: s
         _save_record(record, cursor=conn)
         return record
 
-    return db._execute_write(create)
+    return db.state_meta.transaction(create)
+
+
+def _loop_edit_needs_autonomy() -> dict[str, Any]:
+    # There is no approval card or quote path for loop edits: a change to another session's
+    # cadence or prompt is an agent control that exists only under loops.autonomy.
+    return {"ok": False, "error_code": "autonomy_required",
+            "error": "revising or replacing a loop through session controls requires loops.autonomy"}
 
 
 def _is_cross_session_goal_change(kind: str, action: str, target_sid: str, requester_sid: str) -> bool:
-    """Goal objective changes requested for another session are session-authorized, not user-gated."""
+    """Another session can request a goal change under its own authority."""
     return kind == "goal" and action in {"clear", "replace"} and target_sid != requester_sid
 
 
@@ -1103,6 +1215,12 @@ def apply_control(kind: str, action: str, target_sid: str, *, requester_sid: str
     if (kind, action) not in CONTROLS:
         return {"ok": False, "error_code": "unsupported_control"}
     autonomous = _lifecycle_autonomy(kind)
+    if _is_loop_edit(kind, action):
+        if not autonomous:
+            return _loop_edit_needs_autonomy()
+        if not isinstance(reason, str) or not reason.strip():
+            return {"ok": False, "error_code": "reason_required", "error": f"loop {action} requires a reason"}
+        reason, user_quote = reason.strip(), ""
     if autonomous and kind == "goal" and action == "clear":
         if not isinstance(reason, str) or not reason.strip():
             return {"ok": False, "error_code": "reason_required",
@@ -1182,7 +1300,7 @@ def apply_control(kind: str, action: str, target_sid: str, *, requester_sid: str
             return commit(conn, authority, "session_control_autonomy")
 
         try:
-            return _db()._execute_write(apply_autonomous)
+            return _db().state_meta.transaction(apply_autonomous)
         except Exception as exc:
             logger.warning("autonomous %s control failed", kind, exc_info=True)
             return {"ok": False, "error_code": "apply_failed", "error": str(exc)}
@@ -1193,7 +1311,7 @@ def apply_control(kind: str, action: str, target_sid: str, *, requester_sid: str
     if cross_session_goal_change and not quote_matches:
         authority = {"via": "session", "session_id": str(requester_sid)}
         try:
-            return _db()._execute_write(
+            return _db().state_meta.transaction(
                 lambda conn: commit(conn, authority, "session_control_session"))
         except Exception as exc:
             return {"ok": False, "error_code": "apply_failed", "error": str(exc)}
@@ -1237,7 +1355,7 @@ def apply_control(kind: str, action: str, target_sid: str, *, requester_sid: str
                       "session_control_quote")
 
     try:
-        outcome = _db()._execute_write(apply)
+        outcome = _db().state_meta.transaction(apply)
     except Exception as exc:
         return {"ok": False, "error_code": "apply_failed", "error": str(exc)}
     if _REFUSED in outcome:
@@ -1310,7 +1428,7 @@ def resolve_request(request_id: str, decision: str, user_id: str) -> Optional[di
         _save_record(record, cursor=conn)
         return record
 
-    record = db._execute_write(resolve)
+    record = db.state_meta.transaction(resolve)
     if record is not None and record.get("status") == "failed":
         # Not persisted: the explanation is for the card that tapped approve, which renders it as-is.
         record["error_reason"] = control_error_reason(record.get("error"), kind=record.get("kind"))
@@ -1345,7 +1463,7 @@ def continuation_is_current(request_id: str) -> bool:
             _save_record(record, cursor=conn)
         return bool(valid)
 
-    return db._execute_write(validate)
+    return db.state_meta.transaction(validate)
 
 def fail_request(request_id: str, error: str) -> Optional[dict[str, Any]]:
     """CAS a pending request to failed so an unroutable target can notify its requester."""
@@ -1365,10 +1483,10 @@ def fail_request(request_id: str, error: str) -> Optional[dict[str, Any]]:
         if record.get("status") != "pending":
             return None
         record["status"], record["error"], record["resolved_at"] = "failed", error, now
-        db.set_meta(key, json.dumps(record, ensure_ascii=False), cursor=conn)
+        conn.set(key, json.dumps(record, ensure_ascii=False))
         return record
 
-    return db._execute_write(_fail)
+    return db.state_meta.transaction(_fail)
 
 
 def expire_request(request_id: str) -> Optional[dict[str, Any]]:
@@ -1389,10 +1507,10 @@ def expire_request(request_id: str) -> Optional[dict[str, Any]]:
         if record.get("status") != "pending" or float(record.get("expires_at") or 0) > now:
             return None
         record["status"], record["resolved_at"] = "expired", now
-        db.set_meta(key, json.dumps(record, ensure_ascii=False), cursor=conn)
+        conn.set(key, json.dumps(record, ensure_ascii=False))
         return record
 
-    return db._execute_write(_expire)
+    return db.state_meta.transaction(_expire)
 
 
 def pending_outbox() -> list[dict[str, Any]]:
@@ -1401,7 +1519,7 @@ def pending_outbox() -> list[dict[str, Any]]:
         return []
     out = []
     now = _now()
-    for _key, raw in db.list_meta_prefix(_CONTROL_PREFIX):
+    for _key, raw in [(_e.key, _e.value) for _e in db.state_meta.list_prefix(_CONTROL_PREFIX)]:
         try:
             record = json.loads(raw)
         except (TypeError, ValueError):
@@ -1435,10 +1553,10 @@ def mark_outbox(request_id: str, flag: str, value: Any = True) -> Optional[dict[
         except (TypeError, ValueError):
             return None
         record[flag] = value
-        db.set_meta(key, json.dumps(record, ensure_ascii=False), cursor=conn)
+        conn.set(key, json.dumps(record, ensure_ascii=False))
         return record
 
-    return db._execute_write(_mark)
+    return db.state_meta.transaction(_mark)
 
 
 def _pause_goal(sid, reason, payload, authority, cursor=None):
@@ -1530,6 +1648,8 @@ CONTROLS = {
     ("loop", "pause"): _pause_loop,
     ("loop", "resume"): _resume_loop,
     ("loop", "stop"): _stop_loop,
+    ("loop", "revise"): None,
+    ("loop", "replace"): None,
     ("goal", "replace"): None,
 }
 
@@ -1540,6 +1660,7 @@ __all__ = [
     "continuation_is_current",
     "expire_request",
     "fail_request",
+    "SUPPORTS_LOOP_EDIT_CONTROLS",
     "mark_outbox",
     "pending_outbox",
     "quote_matches_control",

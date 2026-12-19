@@ -175,7 +175,7 @@ def test_summarizer_groups_by_day_surface_root_and_outcome(tmp_path):
 
 def test_guidance_present_on_schema_stub_and_listing_and_child_prompt():
     from tools.code_execution_tool import build_execute_code_schema, generate_hermes_tools_module
-    from tools.delegate_tool_progress import _build_child_system_prompt
+    from agent.subagents.progress import _build_child_system_prompt
 
     description = web_tools.WEB_SEARCH_SCHEMA["description"]
     assert "rounds of about 5" in description and "web_extract" in description and "templated" in description

@@ -6,6 +6,7 @@ import pytest
 import hermes_bootstrap
 
 from tests.gateway.test_session_viewer_automation import owner
+from tests.fixtures.storage_seed import append_message
 
 
 @pytest.mark.asyncio
@@ -16,12 +17,12 @@ async def test_native_goal_peer_rpc_uses_authorized_parent_snapshot(owner):  # h
                              "artifact readback", expected_instance=instance)
     assert reply["value"]["ok"], reply
     assert json.loads(reply["state"])["pending_peers"]
-    before = owner.db.get_meta("goal:" + owner.target)
+    before = owner.db.state_meta.get("goal:" + owner.target)
     rejected = await owner.call("goal", "mark_done", "peer says done")
     assert rejected["error"]["type"] == "ValueError"
-    assert owner.db.get_meta("goal:" + owner.target) == before
+    assert owner.db.state_meta.get("goal:" + owner.target) == before
     proof = "pytest peer_artifact.py: 1 passed, artifact readback verified"
-    owner.db.append_message(owner.target, "tool", proof, tool_name="terminal")
+    append_message(owner.db, owner.target, "tool", proof, tool_name="terminal")
     reply = await owner.call("goal", "resolve_peer", "hermes:default/peer", "existing-work",
                              proof, expected_instance=instance)
     assert reply["value"]["ok"], reply
@@ -34,11 +35,11 @@ async def test_native_goal_peer_command_saves_valid_and_refuses_malformed_waits(
     instance = json.loads(reply["state"])["created_at"]
     reply = await owner.call("goal", "command", f'PEER\twait {instance} hermes:other/peer existing-work "artifact readback"')
     assert not reply["value"]["error"], reply
-    before = owner.db.get_meta("goal:" + owner.target)
+    before = owner.db.state_meta.get("goal:" + owner.target)
     assert json.loads(before)["pending_peers"]
     rejected = await owner.call("goal", "command", 'peer wait invalid hermes:other/peer existing-work "artifact readback"')
     assert rejected["value"]["error"]
-    assert owner.db.get_meta("goal:" + owner.target) == before
+    assert owner.db.state_meta.get("goal:" + owner.target) == before
 
 
 @pytest.mark.asyncio

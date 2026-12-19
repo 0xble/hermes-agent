@@ -2,7 +2,7 @@
 
 End-of-turn deletion is a post-delivery callback held in process memory. A restart before it
 fires used to strand every card the turn posted. Each card is now recorded on the session's
-routing entry as it is sent, cleared when cleanup runs, and deleted at the next boot when the
+routing entry as it is sent, cleared on successful cleanup, and retried at the next boot when the
 process that recorded it is gone.
 """
 
@@ -120,6 +120,25 @@ async def test_normal_cleanup_clears_the_record_so_boot_does_not_delete_twice(mo
 
 
 @pytest.mark.asyncio
+async def test_progress_refused_after_delivery_is_still_owned_at_boot(monkeypatch, tmp_path):
+    runner, store, adapter, key, _result = await _run_turn(monkeypatch, tmp_path, ProgressAgent)
+    refused = _cards(store, key)[0]
+    delete = adapter.delete_message
+
+    async def reject_first_card(chat_id, mid):
+        return mid != refused and await delete(chat_id, mid)
+
+    adapter.delete_message = reject_first_card
+    await _fire_post_delivery_cb(adapter.pop_post_delivery_callback(key))
+    await _settle(runner)
+    assert _cards(store, key) == [refused]
+
+    rebooted, boot_adapter = await _reboot_and_sweep(monkeypatch, tmp_path)
+    assert [row["message_id"] for row in boot_adapter.deleted] == [refused]
+    assert _cards(rebooted, key) == []
+
+
+@pytest.mark.asyncio
 async def test_boot_sweep_never_touches_the_final_reply(monkeypatch, tmp_path):
     _runner, _store, adapter, _key, result = await _run_turn(monkeypatch, tmp_path, ProgressAgent)
     progress_ids = {sent["message_id"] for sent in adapter.sent}
@@ -146,7 +165,7 @@ async def test_failed_run_keeps_its_cards_across_a_restart(monkeypatch, tmp_path
 
 @pytest.mark.asyncio
 async def test_boot_leaves_cards_of_a_live_owner(monkeypatch, tmp_path):
-    """A zero-cut predecessor still finishing its turn owns its cards' cleanup."""
+    """A live agent still finishing its turn owns its cards' cleanup."""
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
     entry = store.get_or_create_session(SOURCE)
     assert store.record_progress_card(entry.session_key, SOURCE.chat_id, "77")
@@ -177,8 +196,7 @@ async def _flood_refused_boot(monkeypatch, tmp_path):
     assert await runner._sweep_orphan_progress_cards() == 0
     await _settle(runner)
     reloaded = SessionStore(tmp_path / "sessions", GatewayConfig())
-    with reloaded._lock:
-        reloaded._ensure_loaded_locked()
+    await asyncio.to_thread(reloaded._ensure_loaded)
     return reloaded
 
 

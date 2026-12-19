@@ -159,7 +159,7 @@ def test_long_turn_uses_shared_recovery_and_preserves_tool_pairs(tmp_path, monke
     try:
         with (
             patch.object(agent, "_interruptible_api_call", side_effect=request),
-            patch("model_tools.handle_function_call", side_effect=tool),
+            patch("tools.calls.handle_function_call", side_effect=tool),
             patch("agent.auxiliary_client.resolve_provider_client", side_effect=resolve),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
@@ -358,7 +358,7 @@ def test_voice_turn_keeps_voice_model_across_tool_call(tool_loop_agent, session_
         patch("agent.auxiliary_task_config._get_auxiliary_task_config", return_value={
             "provider": "openai", "model": "voice-model", "base_url": "https://voice.invalid/v1"}),
         patch.object(agent, "_interruptible_api_call", side_effect=request),
-        patch("model_tools.handle_function_call", side_effect=tool),
+        patch("tools.calls.handle_function_call", side_effect=tool),
     ):
         result = agent.run_conversation("voice task")
 
@@ -409,7 +409,7 @@ def test_uncooled_500_primary_is_not_retried_on_tool_iterations(tool_loop_agent,
 
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=request),
-        patch("model_tools.handle_function_call", return_value="tool result"),
+        patch("tools.calls.handle_function_call", return_value="tool result"),
     ):
         result = agent.run_conversation("complete several tool steps")
 
@@ -437,7 +437,7 @@ def test_stale_expired_deadline_does_not_reprobe_uncooled_fallback(tool_loop_age
 
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=request),
-        patch("model_tools.handle_function_call", return_value="tool result"),
+        patch("tools.calls.handle_function_call", return_value="tool result"),
     ):
         result = agent.run_conversation("do not re-probe a stale uncooled fallback")
 
@@ -466,7 +466,7 @@ def test_held_recovery_probe_record_does_not_reprobe_uncooled_fallback(tool_loop
 
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=request),
-        patch("model_tools.handle_function_call", return_value="tool result"),
+        patch("tools.calls.handle_function_call", return_value="tool result"),
         patch("agent.agent_runtime_helpers._refresh_from_shared_cooldown", return_value="expired"),
     ):
         result = agent.run_conversation("do not re-probe on a held recovery record")
@@ -574,7 +574,7 @@ def test_uncooled_primary_stay_limit_rewalks_only_fallbacks(tool_loop_agent):
 
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=request),
-        patch("model_tools.handle_function_call", side_effect=tool),
+        patch("tools.calls.handle_function_call", side_effect=tool),
     ):
         result = agent.run_conversation("find a better backup")
 
@@ -623,7 +623,7 @@ def test_stay_limit_only_reclaims_earlier_backups_quietly(
 
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=request),
-        patch("model_tools.handle_function_call", side_effect=tool),
+        patch("tools.calls.handle_function_call", side_effect=tool),
         patch("agent.auxiliary_client.resolve_provider_client", side_effect=resolve),
         patch("agent.chat_completion_helpers._buffer_fallback_notice") as notice,
         patch("hermes_cli.observability.shared_metrics_events.record_fallback") as metric,
@@ -761,7 +761,7 @@ def test_spare_fallback_returns_to_primary_mid_turn_after_tpm_cooldown(tool_loop
 
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=request),
-        patch("model_tools.handle_function_call", side_effect=tool),
+        patch("tools.calls.handle_function_call", side_effect=tool),
     ):
         result = agent.run_conversation("long delegated task")
 
@@ -802,7 +802,7 @@ def test_child_started_with_cooled_primary_adopts_spare_then_restores_in_same_tu
 
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=request),
-        patch("model_tools.handle_function_call", side_effect=tool),
+        patch("tools.calls.handle_function_call", side_effect=tool),
     ):
         result = agent.run_conversation("long delegated task")
 
@@ -891,7 +891,7 @@ def test_delegated_child_built_on_a_cooled_role_primary_adopts_a_leased_spare_an
                 patch.object(agent, "_persist_session"), patch.object(agent, "_save_trajectory"),
                 patch.object(agent, "_cleanup_task_resources"),
                 patch.object(agent, "_interruptible_api_call", side_effect=request),
-                patch("model_tools.handle_function_call", side_effect=tool),
+                patch("tools.calls.handle_function_call", side_effect=tool),
             ):
                 result = agent.run_conversation("long delegated task")
         finally:
@@ -967,7 +967,7 @@ def test_uncooled_5xx_fallback_returns_to_primary_at_its_bounded_recheck(tool_lo
 
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=request),
-        patch("model_tools.handle_function_call", side_effect=tool),
+        patch("tools.calls.handle_function_call", side_effect=tool),
     ):
         result = agent.run_conversation("long delegated task")
 
@@ -1004,7 +1004,7 @@ def test_uncooled_recheck_that_fails_again_widens_its_spacing_instead_of_thrashi
 
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=request),
-        patch("model_tools.handle_function_call", side_effect=tool),
+        patch("tools.calls.handle_function_call", side_effect=tool),
     ):
         result = agent.run_conversation("primary is still down")
 

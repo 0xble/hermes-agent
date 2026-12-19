@@ -24,6 +24,7 @@ import {
 } from './remote-lifecycle'
 import { shellExec, shellSshDouble } from './remote-ssh-exec.test-helpers'
 import type { SshConnection } from './ssh-connection'
+import { processCreateTime } from './update-marker'
 
 const exec: (command: string, options?: ExecOptionsWithStringEncoding) => Promise<{ stdout: string; stderr: string }> =
   promisify(execCallback)
@@ -339,11 +340,16 @@ test.skipIf(process.platform === 'win32')(
   'v2 claims are judged by pid + creation time: a dead claim is cleared, a live delegate refuses',
   async (): Promise<void> => {
     const fixture: SpawnFixture = await spawnFixture(variants[0].launcher, false)
-    const [delegate, ct] = await pythonChild(fixture, 'import time;print(time.time(),flush=True);time.sleep(30)')
+    const [delegate] = await pythonChild(fixture, 'import time;print("ready",flush=True);time.sleep(30)')
     const dead: number = await deadPid()
     const now: number = Math.floor(Date.now() / 1000)
 
     try {
+      // Python can start well after process creation on a busy host.
+      assert.ok(delegate.pid)
+      const ct = await processCreateTime(delegate.pid)
+
+      assert.ok(ct !== null)
       await writeFile(fixture.marker, `${dead}\n${now}\nct:${ct}\ndelegate:${dead} ct:${ct}\nrun:desk-1\n`)
       await assertRemoteInstallUpdateClear(fixture.ssh, fixture.lock.hermesHome)
       await assert.rejects(readFile(fixture.marker), { code: 'ENOENT' })
@@ -358,7 +364,7 @@ test.skipIf(process.platform === 'win32')(
       assert.equal(await readFile(fixture.marker, 'utf8'), live)
 
       // The live pid at another incarnation (creation time 60 s off) is a dead claim.
-      await writeFile(fixture.marker, `${delegate.pid}\n${now}\nct:${Number(ct) - 60}\n`)
+      await writeFile(fixture.marker, `${delegate.pid}\n${now}\nct:${ct - 60}\n`)
       const spawned: string = (await fixture.run(fixture.command)).stdout
       assert.match(spawned, /^[1-9][0-9]*\n$/)
       // Kill the child it detached now: left running, it writes its report into the fixture

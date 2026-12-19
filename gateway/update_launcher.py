@@ -150,8 +150,8 @@ def launch_native_update(
     return {"started": True, "pending": False}
 
 
-def _route_from_session_lineage(db: Any, session_id: str) -> tuple[str, dict[str, Any]] | None:
-    """Walk a direct or delegated session to its persisted messaging origin."""
+def _route_from_session_lineage(store: Any, session_id: str) -> tuple[str, dict[str, Any]] | None:
+    """Walk a direct or delegated session to its persisted messaging origin (*store*: the storage interface handle)."""
     from gateway.config import Platform
 
     current = session_id
@@ -160,23 +160,23 @@ def _route_from_session_lineage(db: Any, session_id: str) -> tuple[str, dict[str
         if not current or current in seen:
             return None
         seen.add(current)
-        row = db.get_session(current)
-        if not isinstance(row, dict):
+        record = store.sessions.get(current)
+        if record is None:
             return None
-        source = str(row.get("source") or "").strip()
-        chat_id = row.get("chat_id")
+        source = str(record.source or "").strip()
+        chat_id = record.chat_id
         if source and chat_id not in (None, ""):
             try:
                 Platform(source)
             except ValueError:
                 return None
             route = {
-                key: row[key]
+                key: getattr(record, key)
                 for key in ("source", "chat_id", "chat_type", "user_id", "session_key", "thread_id")
-                if row.get(key) not in (None, "")
+                if getattr(record, key) not in (None, "")
             }
             return current, route
-        current = str(row.get("parent_session_id") or "").strip()
+        current = str(record.parent_session_id or "").strip()
     return None
 
 
@@ -218,8 +218,7 @@ def make_agent_update_handler(
             scope = (_profile_runtime_scope(profile_home, hydrate_secrets=False)
                      if profile_home is not None else contextlib.nullcontext())
             with scope:
-                db = runner._session_db._db
-                resolved = _route_from_session_lineage(db, session_id)
+                resolved = _route_from_session_lineage(runner.persistence, session_id)
         except Exception:
             resolved = None
         if resolved is None:

@@ -75,11 +75,15 @@ def _darwin_listchildpids():
 def darwin_child_pids(pid: int) -> list[int]:
     """Direct children of *pid* from the kernel's own per-parent lookup."""
     capacity = 64
+    query = _darwin_listchildpids()
     while True:
         buffer = (ctypes.c_int * capacity)()
-        count = _darwin_listchildpids()(pid, buffer, ctypes.sizeof(buffer))
-        if count < 0:
-            raise OSError(ctypes.get_errno(), "child pids unavailable")
+        # proc_listpids can translate a failed syscall into zero with errno set.
+        ctypes.set_errno(0)
+        count = query(pid, buffer, ctypes.sizeof(buffer))
+        error = ctypes.get_errno()
+        if count < 0 or (not count and error):
+            raise OSError(error, "child pids unavailable")
         if count < capacity:
             return [child for child in buffer[:count] if child > 0]
         capacity *= 2
@@ -118,6 +122,12 @@ def process_memory_bytes(process: psutil.Process) -> int:
     return rss
 
 
+def _sample_members(process: psutil.Process):
+    # Charge the root even if the OS refuses the descendant lookup.
+    yield process
+    yield from _descendants(process)
+
+
 class KernelMemoryWatch:
     """One sample/second during a cell, plus a final sample for fast allocations."""
 
@@ -143,7 +153,7 @@ class KernelMemoryWatch:
         try:
             # psutil Process objects carry creation times: is_running rejects reused
             # PIDs. Never sample unrelated processes or remote PIDs on the host.
-            for member in [process, *_descendants(process)]:
+            for member in _sample_members(process):
                 try:
                     if member.is_running():
                         total += process_memory_bytes(member)

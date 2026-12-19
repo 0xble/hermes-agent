@@ -2,11 +2,11 @@
 
 async def deliver_queued_copy_blocks(self, adapter, source, session_key, copy_blocks,
                                     metadata, event_message_id, inbound_message_id, delivered_confirmed):
-    from gateway.run_notifications import asyncio, BasePlatformAdapter, MessageEvent, _mark_notify_metadata, logger
+    from gateway.run_notifications import asyncio, BasePlatformAdapter, _mark_notify_metadata, logger
     if copy_blocks and session_key and isinstance(adapter, BasePlatformAdapter):
         from gateway.reply_latency import current_receipt
-        queued_copy_event = MessageEvent(
-            text="", source=source, message_id=event_message_id, ledger_message_id=inbound_message_id)
+        queued_copy_event = self._queued_ledger_event(source, inbound_message_id, session_key)
+        queued_copy_event.message_id = event_message_id
         queued_copy_event._reply_latency_receipt = current_receipt()
         copy_results = []
         await adapter._send_copy_blocks(
@@ -16,7 +16,7 @@ async def deliver_queued_copy_blocks(self, adapter, source, session_key, copy_bl
             delivered_confirmed = True
         if any(not getattr(result, "success", False) for result in copy_results):
             from gateway.delivery_ledger import ledger_enabled
-            if not await asyncio.to_thread(ledger_enabled):
+            if queued_copy_event._reply_private or not await asyncio.to_thread(ledger_enabled):
                 # No ledger owns the refused blocks. With nothing landed, the caller's
                 # whole-response fallback is the only retry; after a partial delivery it would
                 # duplicate, so the gap is reported and the turn stops here.

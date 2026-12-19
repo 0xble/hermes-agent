@@ -7,6 +7,7 @@ keep retrying the same route through transient provider errors for
 import logging
 import math
 import time
+import hermes_time
 
 from agent.error_classifier import FailoverReason
 from agent.fallback_session_route import mark_fallback_route  # re-exported for the fallback walk
@@ -41,8 +42,8 @@ _NONINTERACTIVE_TRANSIENT_REASONS = frozenset({
 
 
 def _monotonic() -> float:
-    """Window clock; a module seam so tests can drive a fake clock without patching ``time``."""
-    return time.monotonic()
+    """Window clock (suspend-inclusive ``deadline_clock``); a module seam so tests can drive a fake clock."""
+    return hermes_time.deadline_clock()
 
 
 def noninteractive_transient_retry_window_seconds(agent) -> float:
@@ -265,6 +266,29 @@ def _provider_reset_epoch(reset_at) -> float | None:
         return float(parsed)
     return None
 
+# Fallback chain exhausted on a non-rate-limit failure (#24996): arm a short
+# cooldown so the NEXT turn's restore_primary_runtime stays gated instead of
+# resetting _fallback_index=0 and re-marshaling the whole context across every
+# provider again (memory/swap exhaustion on constrained hosts). Rate-limit /
+# billing reasons keep their own longer cooldown.
+_FALLBACK_EXHAUSTED_COOLDOWN_S = 5.0
+
+
+def _fallback_chain_exhausted(agent, reason: FailoverReason | None, cooldown_armed: bool = False) -> bool:
+    """Always False; briefly cool an exhausted chain if the primary has no cooldown.
+    A 429 on a distinct fallback route cools that route, not the primary. Other
+    exhaustion reasons still get the short anti-storm window."""
+    agent._turn_fallback_chain_exhausted = True
+    fallback_throttled = reason in {FailoverReason.rate_limit, FailoverReason.billing} and getattr(agent, "_fallback_activated", False)
+    if agent._fallback_chain and not cooldown_armed and not fallback_throttled:
+        agent._rate_limited_until = max(
+            getattr(agent, "_rate_limited_until", 0) or 0, _monotonic() + _FALLBACK_EXHAUSTED_COOLDOWN_S)
+        agent._fallback_episode_cooled = True
+    # Exhaustion is not restoration: an active alias still owns its silent provenance.
+    if not getattr(agent, "_provider_fallback_active", False):
+        agent._provider_fallback_silent_retry = False
+    return False
+
 
 def _provider_reset_delay(reset_at) -> float | None:
     """Seconds until the provider-declared reset, or None when missing/invalid/expired/implausible.
@@ -289,7 +313,9 @@ def switch_deferred_by_reset(agent, reason: FailoverReason | None, reset_at) -> 
         return False
     try:
         from hermes_cli.config import load_config
-        threshold = float((load_config() or {}).get("fallback", {}).get("min_switch_reset_seconds") or 0)
+        from hermes_cli.config_schema import FallbackSection
+
+        threshold = FallbackSection.from_config(load_config()).min_switch_reset_seconds
     except Exception:
         return False
     if threshold <= 0:
@@ -322,8 +348,8 @@ def _arm_rate_limit_cooldown(
 ) -> int | None:
     """Arm the primary cooldown until the provider reset, or use exponential backoff.
 
-    ``reset_at`` is an absolute wall-clock timestamp while ``_rate_limited_until`` is monotonic;
-    convert through a duration so wall-clock epoch values never enter the monotonic comparison.
+    ``reset_at`` is an absolute wall-clock timestamp while ``_rate_limited_until`` uses the suspend-inclusive deadline clock;
+    convert through a duration so wall-clock epoch values never enter the deadline comparison.
     Missing, invalid, or expired provider resets keep the 60 s → 2 min → 4 min → 5 min fallback,
     whose ceiling is the shared record's (``shared_primary_cooldown._NO_RESET_COOLDOWN_SECONDS``).
     Only arm when leaving the primary: chain-switching from an active fallback means the primary
@@ -382,7 +408,7 @@ def _arm_rate_limit_cooldown(
         from agent.shared_primary_cooldown import _backoff_window
         backoff_seconds = int(_backoff_window(backoff_count + 1))
         source = "exponential fallback"
-    agent._rate_limited_until = time.monotonic() + backoff_seconds
+    agent._rate_limited_until = _monotonic() + backoff_seconds
     agent._fallback_episode_cooled = True
     # The in-memory fields remain the hot-path cache, while this record is the source of truth
     # across gateway agent eviction, delegated children, cron workers and restarts.
@@ -416,7 +442,7 @@ def _arm_rate_limit_cooldown(
     if record:
         agent._shared_primary_cooldown_record = record
         backoff_seconds = max(0, math.ceil(float(record["reset_at"]) - time.time()))
-        agent._rate_limited_until = time.monotonic() + backoff_seconds
+        agent._rate_limited_until = _monotonic() + backoff_seconds
         agent._rate_limit_backoff_count = int(record.get("backoff_count", backoff_count + 1) or 0)
         source = "provider reset" if record.get("source") == "provider_reset" else "exponential fallback"
     logging.info(
@@ -466,6 +492,22 @@ def _mark_entitlement_rejected_model(agent, api_error) -> bool:
         "until restart. Switch to an entitled model via /model or `hermes model`."
     )
     return True
+
+
+def primary_still_benched(agent) -> bool:
+    """True when a rebuilt agent would retry a benched primary (#167360): the agent was built on a
+    resolution-time fallback (the gateway re-resolves the primary every turn), or an active fallback
+    holds a primary cooldown or rejection that restore_primary_runtime enforces."""
+    if getattr(agent, "_pre_agent_fallback", False) is True:
+        return True
+    rt = getattr(agent, "_primary_runtime", None)
+    if getattr(agent, "_fallback_activated", False) is not True or not isinstance(rt, dict):
+        return False
+    if (getattr(agent, "_rate_limited_until", 0) or 0) > hermes_time.deadline_clock():
+        return True
+    provider, model = str(rt.get("provider") or "").strip().lower(), str(rt.get("model") or "").strip()
+    from hermes_cli.chat_catalog import is_known_non_chat_model
+    return bool(model) and (_is_entitlement_rejected(agent, provider, model) or is_known_non_chat_model(model))
 
 
 def _is_entitlement_rejected(agent, provider: str, model: str) -> bool:

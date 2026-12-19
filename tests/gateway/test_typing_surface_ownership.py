@@ -43,8 +43,8 @@ async def test_telegram_approval_button_resumes_its_topic(monkeypatch):
     a.pause_typing_for_chat("123", metadata={"thread_id": "22"})
     a._callback_authorized = AsyncMock(return_value=True)
     a._edit_md_quiet = AsyncMock()
-    monkeypatch.setattr("tools.approval.resolve_gateway_approval", lambda *args: 1)
-    monkeypatch.setattr("tools.approval.resolve_gateway_approval_card", lambda *args, **kwargs: 1)
+    monkeypatch.setattr("approval.gate.resolve_gateway_approval", lambda *args: 1)
+    monkeypatch.setattr("approval.gate.resolve_gateway_approval_card", lambda *args, **kwargs: 1)
     query = SimpleNamespace(from_user=SimpleNamespace(first_name="Tester", id=1),
                             answer=AsyncMock(),
                             message=SimpleNamespace(chat_id=123, message_id=7, message_thread_id=11,
@@ -107,23 +107,13 @@ async def test_top_level_slack_typing_scope_is_independent_of_send_routing(reply
     assert a._typing_is_paused(source.chat_id, initial), (initial, prompt_typing, a._typing_paused)
 
 @pytest.mark.asyncio
-async def test_scoped_telegram_pause_cancels_own_rearm_only():
-    a = TelegramAdapter(PlatformConfig(enabled=True, token="test-token"))
+async def test_telegram_disabled_typing_suppresses_rearms_for_every_topic():
+    a = TelegramAdapter(PlatformConfig(enabled=True, token="test-token", typing_indicator=False))
     a.send_typing = AsyncMock()
-    a._telegram_typing_retrigger_interval = 0.02
-    first, second = {"thread_id": "11"}, {"thread_id": "22"}
-    await a._retrigger_typing("123", first)
-    await a._retrigger_typing("123", second)
+    for topic in ("11", "22"):
+        await a._retrigger_typing("123", {"thread_id": topic})
     await asyncio.sleep(0)
-    await a._retrigger_typing("123", first)
-    await a._retrigger_typing("123", second)
-    a.pause_typing_for_chat("123", metadata=first)
-    # Wait for every re-arm still scheduled after the pause, not a wall-clock window.
-    pending = [task for task_map in a._typing_retrigger_task_maps() for task in task_map.values()]
-    await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 2)
-    calls = [c.kwargs["metadata"]["thread_id"] for c in a.send_typing.await_args_list]
-    assert calls == ["11", "22", "22"]
-    a._cancel_typing_retrigger("123")
+    a.send_typing.assert_not_awaited()
 
 @pytest.mark.asyncio
 async def test_late_interim_reassert_cannot_restore_status_after_final(monkeypatch):

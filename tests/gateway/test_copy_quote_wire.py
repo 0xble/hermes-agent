@@ -12,21 +12,16 @@ from plugins.platforms.telegram.adapter import TelegramAdapter
 
 
 @pytest.fixture
-def adapter(monkeypatch):
-    import plugins.platforms.telegram.adapter as tg
-
+def adapter():
     obj = TelegramAdapter(PlatformConfig(enabled=True, token="test"))
     obj._bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=2)),
                                edit_message_text=AsyncMock(), send_message_draft=AsyncMock(return_value=True))
     obj._send_flood_cooldown_remaining = lambda _chat: None
     obj._chat_outbound_slot_remaining = lambda _chat: 0
     obj._hold_chat_outbound_slot = lambda _chat: None
-    obj._chat_budget = lambda: SimpleNamespace(note_interim=lambda _chat: None)
     obj._thread_kwargs_for_draft = lambda *_a: {}
     obj._thread_kwargs_for_send = lambda *_a, **_k: {}
     obj._retrigger_typing = AsyncMock()
-    monkeypatch.setattr(tg, "skip_progress_edit", lambda *_a: False)
-    monkeypatch.setattr(tg, "call_with_flood_guard", lambda _adapter, _chat, call: call())
     return obj
 
 
@@ -80,6 +75,18 @@ async def test_overflow_first_edit_and_continuations_never_expose_display_marker
         assert "\x00" not in wire["text"] and utf16_len(wire["text"]) <= 4096
         assert wire["text"].startswith("**> \\*literal\\* \\`code\\`")
         assert "||" in wire["text"]
+
+
+@pytest.mark.asyncio
+async def test_plain_draft_truncates_after_removing_copy_markers(adapter):
+    adapter.DRAFT_STREAM_PREFIX_STABLE = True
+    body = "*x*" * 1800
+    source = copy_free_text_for(adapter, "Start\n[[copy]]\n" + body + "\n[[/copy]]")
+    result = await adapter.send_draft("123", 1, source)
+    assert result.success
+    wire = adapter._bot.send_message_draft.call_args.kwargs
+    assert "parse_mode" not in wire
+    assert wire["text"] == ("Start\n" + body)[:adapter.MAX_MESSAGE_LENGTH]
 
 
 @pytest.mark.asyncio

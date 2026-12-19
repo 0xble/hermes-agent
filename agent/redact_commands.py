@@ -43,7 +43,7 @@ def _is_under_hermes_home(path: str) -> bool:
     from agent.redact import (os)
     from agent.file_safety import _hermes_dirs, _realpath, _named_remote
 
-    from tools.environments.sandbox_scope import sandbox_lexical_path
+    from terminal_backends.hosted_scope import sandbox_lexical_path
     try:
         target = os.path.normcase(
             sandbox_lexical_path(path) or _realpath(path if _named_remote() else os.path.expanduser(path)))
@@ -153,6 +153,6 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
     # diagnostic lines (pytest ``E   `` introspection, final exception lines):
     # keyed mapping fields and unkeyed ``b'Bearer …\\n'`` values, not source dumps.
     if (code_file and (force or _redact_enabled())
-            and ((":" in redacted and "'" in redacted) or "bearer" in redacted.lower())):
+            and ((":" in redacted and ("'" in redacted or '"' in redacted)) or "bearer" in redacted.lower())):
         redacted = _redact_python_diagnostic_repr_fields(redacted)
     return redacted

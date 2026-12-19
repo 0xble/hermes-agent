@@ -9,18 +9,18 @@ from unittest.mock import Mock
 import psutil
 import pytest
 
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 @pytest.fixture
 def local_registry(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr("tools.process_registry._checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
-    monkeypatch.setattr("tools.process_registry.worker_output_log", lambda _: None)
+    monkeypatch.setattr("terminal_backends.process_registry._checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
+    monkeypatch.setattr("terminal_backends.process_registry.worker_output_log", lambda _: None)
     # Use the platform's supported shell (macOS's bash 3.2 stays interactive).
     shell = shutil.which("zsh" if sys.platform == "darwin" else "bash")
     assert shell is not None
-    monkeypatch.setattr("tools.process_registry._find_shell", lambda: shell)
+    monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: shell)
     return ProcessRegistry()
 
 
@@ -56,6 +56,62 @@ def test_sleep_probe_tolerates_vanished_child(error):
     assert not _sleep_started(parent)
     parent.children.return_value = [vanished, sleeper]
     assert _sleep_started(parent)
+
+
+@pytest.mark.parametrize("probe", ["leaf", "children", "unavailable", "stale", "other_os"])
+def test_registry_skips_full_scan_only_for_confirmed_darwin_leaf(monkeypatch, probe):
+    from terminal_backends import process_registry_termination as termination
+    from tools import code_kernel_memory
+
+    parent = Mock(spec=psutil.Process, pid=123)
+    parent.is_running.return_value = probe != "stale"
+    parent.children.return_value = [object(), object()]
+    lookup = Mock(return_value=[456] if probe == "children" else [])
+    if probe == "unavailable":
+        lookup.side_effect = OSError("no kernel query")
+    monkeypatch.setattr(termination, "sys", Mock(platform="linux" if probe == "other_os" else "darwin"))
+    monkeypatch.setattr(code_kernel_memory, "darwin_child_pids", lookup)
+
+    snapshot = termination._descendant_snapshot(parent)
+    if probe == "leaf":
+        lookup.assert_called_once_with(parent.pid)
+        parent.children.assert_not_called()
+        assert snapshot == []
+    else:
+        parent.children.assert_called_once_with(recursive=True)
+        assert snapshot == parent.children.return_value
+    if probe == "other_os":
+        lookup.assert_not_called()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_kernel_zero_uses_only_current_call_errno(monkeypatch, failed):
+    import ctypes
+    import errno
+    from terminal_backends import process_registry_termination as termination
+    from tools import code_kernel_memory
+
+    def lookup(pid, buffer, size):
+        assert ctypes.get_errno() == 0
+        if failed:
+            ctypes.set_errno(errno.EIO)
+        return 0
+
+    parent = Mock(spec=psutil.Process, pid=123)
+    parent.is_running.return_value = True
+    monkeypatch.setattr(termination, "sys", Mock(platform="darwin"))
+    monkeypatch.setattr(code_kernel_memory, "_darwin_listchildpids", lambda: lookup)
+    previous = ctypes.set_errno(errno.EINVAL)
+    try:
+        snapshot = termination._descendant_snapshot(parent)
+        if failed:
+            assert snapshot is parent.children.return_value
+            parent.children.assert_called_once_with(recursive=True)
+        else:
+            assert snapshot == []
+            parent.children.assert_not_called()
+    finally:
+        ctypes.set_errno(previous)
 
 
 @pytest.mark.platforms("posix")
@@ -100,7 +156,7 @@ def test_recorded_outliving_exit_precedes_pid_reuse(local_registry, tmp_path, mo
     fate = Mock(return_value="reused")
     signal = Mock()
     stop_scope = Mock()
-    monkeypatch.setattr("tools.process_registry._stop_systemd_unit", stop_scope)
+    monkeypatch.setattr("terminal_backends.process_registry._stop_systemd_unit", stop_scope)
     if not late:
         local_registry = ProcessRegistry()
     monkeypatch.setattr(local_registry, "_detached_host_fate", fate)

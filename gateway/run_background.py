@@ -1,6 +1,6 @@
 """Finite background tasks launched by the gateway /bg command."""
 
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import logging
 import os
 from typing import Optional
@@ -50,6 +50,7 @@ class GatewayBackgroundMixin:
             return
         _thread_metadata = self._thread_metadata_for_source(source, event_message_id)
 
+        cleanup = ExitStack()
         try:
             user_config = _load_gateway_config()
             model, runtime_kwargs = self._resolve_session_agent_runtime(source=source, user_config=user_config)
@@ -81,7 +82,8 @@ class GatewayBackgroundMixin:
                     logger.warning("Background task vision enrichment failed: %s", e, exc_info=True)
 
             def run_sync():
-                from gateway.session_context import declare_stateless_channel
+                from gateway.session_context import declare_stateless_channel, engage_session_context
+                engage_session_context()  # /bg can construct the first agent before any regular turn.
                 # This finite /bg session has no route for a completion after its final reply.
                 declare_stateless_channel()
                 agent = AIAgent(
@@ -103,11 +105,11 @@ class GatewayBackgroundMixin:
                     provider_require_parameters=pr.get("require_parameters", False),
                     provider_data_collection=pr.get("data_collection"),
                     session_id=task_id,
-                    platform=platform_key,
+                    platform=platform_key, side_agent=True,
                     **{k: getattr(source, k) for k in (
                         "user_id", "user_id_alt", "user_name", "chat_id", "chat_name", "chat_type", "thread_id",
                     )},
-                    session_db=getattr(self._session_db, "_db", self._session_db),
+                    persistence=getattr(self, "persistence", None),
                     # Reload from disk — do not reuse the startup snapshot.
                     # See #60955.
                     fallback_model=self._refresh_fallback_model(),
@@ -137,8 +139,8 @@ class GatewayBackgroundMixin:
             if response:
                 media_files, response = adapter.extract_media(response)
                 media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
-                from gateway.platforms.docker_media_paths import hand_back_unreadable_media
-                await hand_back_unreadable_media([p for p, _ in media_files])
+                from gateway.platforms.docker_media_paths import stage_docker_media
+                media_files, _ = await stage_docker_media(media_files, [], cleanup)
                 images, text_content = adapter.extract_images(response)
                 text_content = restore_inline_copy_bodies(text_content, inline_bodies)
             if text_content:
@@ -193,3 +195,5 @@ class GatewayBackgroundMixin:
                         t("gateway.background.failed", preview=_bg_prompt_preview(prompt)),
                         metadata=_thread_metadata, logical_platform=source.platform,
                     )
+        finally:
+            cleanup.close()

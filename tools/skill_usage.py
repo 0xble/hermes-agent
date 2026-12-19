@@ -63,8 +63,12 @@ def _archive_dir() -> Path:
 def _flock(fd, lock: bool) -> None:
     if fcntl:
         return fcntl.flock(fd, fcntl.LOCK_EX if lock else fcntl.LOCK_UN)
-    fd.seek(0)
-    msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK if lock else msvcrt.LK_UNLCK, 1)
+    if msvcrt is not None:
+        fd.seek(0)
+        locking = getattr(msvcrt, "locking", None)
+        if callable(locking):
+            mode = getattr(msvcrt, "LK_LOCK" if lock else "LK_UNLCK", 0)
+            locking(fd.fileno(), mode, 1)
 
 
 _held_locks = threading.local()  # per thread: flock is NOT re-entrant across separate fds
@@ -392,9 +396,6 @@ def load_usage() -> dict[str, dict[str, Any]]:
 
 def save_usage(data: dict[str, dict[str, Any]]) -> bool:
     """Write the usage map atomically; True when it committed."""
-    from agent.incognito import is_incognito
-    if is_incognito():
-        return False
     path = _usage_file()
     try:
         atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False), tmp_prefix=".usage_")
@@ -737,7 +738,7 @@ def _find_external_skill_dir(skill_name: str) -> Optional[Path]:
 # lock stalled returns for minutes), so the view path enqueues and one daemon worker applies bumps in order.
 # Readers of the sidecar (reports, get_record) and process exit call flush_pending_bumps() so counts stay exact.
 _SLOW_BUMP_SECONDS = 2.0
-_pending: "queue.SimpleQueue[Any]" = queue.SimpleQueue()
+_pending: queue.SimpleQueue[Any] = queue.SimpleQueue()
 _worker_lock = threading.Lock()
 _worker: Optional[threading.Thread] = None
 
@@ -764,8 +765,7 @@ def _record_view_now(name: str, task_id: Optional[str], session_id: Optional[str
 
 
 def record_view_async(skill_name: str, *, task_id: Optional[str] = None, session_id: Optional[str] = None) -> None:
-    """Queue the view+use bumps for a skill_view and return at once. The caller's context is copied so the
-    incognito scope still gates the write."""
+    """Queue the view and use counts for a skill view in the caller’s context."""
     global _worker
     with _worker_lock:
         if _worker is None or not _worker.is_alive():

@@ -53,7 +53,7 @@ async def test_transient_retry_budget_is_configured_and_bounded(transport, async
 async def test_goal_judge_full_timeout_does_not_retry(transport, async_mode):
     from openai import APITimeoutError
     import httpx
-    from hermes_cli.goals import DEFAULT_JUDGE_TIMEOUT, _goal_judge_timeout
+    from hermes_cli.goals.manager import DEFAULT_JUDGE_TIMEOUT, _goal_judge_timeout
 
     (get_hermes_home() / "config.yaml").write_text("{}\n", encoding="utf-8")
     error = APITimeoutError(request=httpx.Request("POST", transport.base_url))

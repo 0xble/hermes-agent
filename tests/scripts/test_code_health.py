@@ -261,7 +261,7 @@ def test_crlf_blob_measures_like_lf(tmp_path, monkeypatch):
             ["git", "show", f"{head}:pkg/b.py"], cwd=repo, capture_output=True, timeout=60, check=True).stdout)
         with monkeypatch.context() as patch:
             patch.setattr(Path, "write_text", _windows_write_text)
-            measurer = Measurer(repo, resolve_ruff(repo), known_env=set())
+            measurer = Measurer(repo, resolve_ruff(repo), known_env=set(), first_party=frozenset())
             base_m, head_m = measurer.measure(base, []), measurer.measure(head, ["pkg/b.py"])
         findings = compare(base_m, head_m, gitio.changed_files(repo, base, head))
         apply_allows(findings, head_m)
@@ -322,10 +322,24 @@ def test_measure_in_blobless_clone_fetches_snapshot_blobs_in_one_pack(tmp_path):
     clone, head = _blobless_clone(tmp_path, {name: f"X = {i}\n" for i, name in enumerate(names)})
     before = _pack_count(clone)
 
-    measured = Measurer(clone, resolve_ruff(clone), known_env=set()).measure(head, names)
+    measured = Measurer(clone, resolve_ruff(clone), known_env=set(), first_party=frozenset()).measure(head, names)
 
     assert sorted(measured) == names
     assert _pack_count(clone) - before == 1
+
+
+def test_batch_measures_the_same_bytes_as_individual_reads(tmp_path):
+    repo, _ = _repo(tmp_path)
+    files = {f"pkg/space {i}.py": f"X = {i}\n" for i in range(257)}
+    files["pkg/empty.py"] = ""
+    files["pkg/bom.py"] = "\ufefftext = 'café'\n"
+    head = _commit(repo, files)
+    (repo / "pkg/bom.py").write_text("dirty", encoding="utf-8")
+    actual = gitio.read_files(repo, head, list(files))
+    assert actual == {p: text.removeprefix("\ufeff") for p, text in files.items()}
+    for path in ("pkg/space 256.py", "pkg/empty.py", "pkg/bom.py"):
+        assert actual[path] == gitio.read_file(repo, head, path)
+    assert gitio.read_files(repo, None, ["pkg/bom.py"]) == {"pkg/bom.py": "dirty"}
 
 
 def test_prefetch_hydrates_exactly_the_requested_paths(tmp_path):
@@ -360,11 +374,11 @@ def test_failed_prefetch_keeps_measurement_unchanged(tmp_path, monkeypatch, erro
     names = ["pkg/a.py", "pkg/sub/b.py"]
     files: dict[str, str | None] = {"pkg/a.py": "import os\nX = os.environ['UNKNOWN_KEY']\n", "pkg/sub/b.py": "Y = 1\n"}
     ok_clone, ok_head = _blobless_clone(tmp_path / "ok", files)
-    expected = Measurer(ok_clone, resolve_ruff(ok_clone), known_env=set()).measure(ok_head, names)
+    expected = Measurer(ok_clone, resolve_ruff(ok_clone), known_env=set(), first_party=frozenset()).measure(ok_head, names)
     clone, head = _blobless_clone(tmp_path / "failed", files)
     fetches = _fail_fetch(monkeypatch, error)
 
-    measured = Measurer(clone, resolve_ruff(clone), known_env=set()).measure(head, names)
+    measured = Measurer(clone, resolve_ruff(clone), known_env=set(), first_party=frozenset()).measure(head, names)
 
     assert len(fetches) == 1
     assert measured == expected

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -17,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+from tests.fixtures.child_env import hermes_child_env
 
 REPO = Path(__file__).resolve().parents[4]
 PY = sys.executable
@@ -97,8 +97,7 @@ class Board:
         # the child's native default HOME/.hermes so it gets its own label.
         os_home = self.home / "os-user"
         os_home.mkdir(exist_ok=True)
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith("HERMES_") and not k.endswith(("_API_KEY", "_TOKEN"))}
+        env = hermes_child_env(lambda k: not k.startswith("HERMES_") and not k.endswith(("_API_KEY", "_TOKEN")))
         env.pop("PYTEST_CURRENT_TEST", None)
         env.update({
             "HOME": str(os_home), "HERMES_HOME": str(self.hermes_home),
@@ -139,11 +138,13 @@ class Board:
         return res
 
     def kill_workers(self) -> None:
-        for pid in list(self.spawned_pids):
-            try:
-                os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux-gated (module skips off Linux)
-            except (ProcessLookupError, PermissionError):
-                pass
+        # Dispatch also starts a profile gateway. It outlives the submitters in
+        # spawned_pids, so reap the whole scratch profile after each case.
+        from tests.e2e.core.cli_tmux._classic import home_pids, kill_home_processes
+
+        assert self.hermes_home == self.root / "home" / ".hermes"
+        kill_home_processes(self.hermes_home)
+        assert not home_pids(self.hermes_home), "scratch Kanban gateway or worker survived teardown"
 
     # state readback --------------------------------------------------------
     @property

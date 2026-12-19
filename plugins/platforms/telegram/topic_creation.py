@@ -27,7 +27,7 @@ _FAILURE_MESSAGES = {
 
 @dataclass(frozen=True)
 class TopicCreationFailure:
-    """Only categories and known codes cross the incognito-safe request boundary."""
+    """Only categories and known codes cross the request boundary."""
 
     kind: Literal["bot_unavailable", "threaded_mode_disabled", "duplicate", "server_refused", "other"]
     code: str | None = None

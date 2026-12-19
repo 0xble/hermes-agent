@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from model_tools import _apply_dynamic_schemas
+from tools.schemas import _apply_dynamic_schemas
 from tools.registry import registry
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,7 +64,7 @@ def test_live_browser_schemas_and_bundled_guidance_allow_authorized_secret_entry
     assert not BANNED.search(text), "bundled computer-use forbids authorized secret entry"
     for value in ("may be typed", "1Password", "card number", "expiry", "CVC", "password", "code"):
         assert value in text, value
-    for path in (guidance, ROOT / "website/docs/user-guide/features/credential-vault.md",
+    for path in (guidance, ROOT / "apps/docs/content/en/user-guide/features/credential-vault.md",
                  ROOT / "maintenance/agent-secret-entry.md", ROOT / "MAINTENANCE.md"):
         doc = path.read_text(encoding="utf-8")
         assert "type_field" in doc, path
@@ -72,9 +72,9 @@ def test_live_browser_schemas_and_bundled_guidance_allow_authorized_secret_entry
     paths = [
         *ROOT.glob("tools/browser*.py"),
         ROOT / "evals/prefix_rediet/worker.py",
-        ROOT / "website/docs/user-guide/features/credential-vault.md",
-        ROOT / "website/docs/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-computer-use.md",
-        ROOT / "website/docs/user-guide/skills/optional/payments/payments-stripe-link-cli.md",
+        ROOT / "apps/docs/content/en/user-guide/features/credential-vault.md",
+        ROOT / "apps/docs/content/en/user-guide/skills/bundled/autonomous-ai-agents/autonomous-ai-agents-computer-use.md",
+        ROOT / "apps/docs/content/en/user-guide/skills/optional/payments/payments-stripe-link-cli.md",
     ]
     for path in paths:
         assert not BANNED.search(path.read_text(encoding="utf-8")), path

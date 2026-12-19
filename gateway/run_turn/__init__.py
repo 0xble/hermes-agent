@@ -6,7 +6,6 @@ are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.
 from __future__ import annotations
 
 # Imports are intentionally retained as compatibility exports for methods split into sibling mixins.
-# ruff: noqa: F401
 from pm import install_hint
 import logging
 from typing import TYPE_CHECKING
@@ -19,7 +18,6 @@ import queue
 import threading
 import time
 from agent.i18n import t
-from agent.incognito import log_private_failure
 from agent.notice_style import ContextNotice
 from agent.error_classifier import is_context_overflow_reason
 from agent.session_activity import AwakeIdleMeter, format_iteration_progress
@@ -37,7 +35,6 @@ from gateway.platforms.event import MessageEvent, turn_origin_for_event
 from gateway.platforms.typing_state import call_typing_with_metadata
 from gateway.session_context import bound_turn_origin, scoped_turn_actor, set_turn_origin
 from gateway.run_turn_hygiene import hygiene_no_commit_reason
-from gateway.run_turn_pending import _drain_leftover_steer
 from gateway.run_loop_wake import GatewayLoopWakeMixin
 from gateway.run_turn_persistence import GatewayTurnPersistenceMixin, _acp_launch
 from gateway.platforms.helpers import hash_for_log, typing_metadata_for_turn
@@ -47,16 +44,11 @@ from gateway.response_filters import (
     strip_edge_silence_markers,
 )
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
-from gateway.zero_cut_handover_drain import handover_runs_followups
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
     build_session_context,
 )
 from gateway.run_turn_stream_delivery import stream_confirmed_final_delivery
-from gateway.attended_model import (
-    _stamp_seconds, format_attended_switch_back_notice, format_attended_switch_notice,
-    is_active, parse_attended_config,
-)
 from gateway.session_transcript import TranscriptReadError
 from gateway.run_turn_bubble_cleanup import settle_turn_senders
 from gateway.run_turn_final_reconcile import edit_streamed_message, owns_reconcilable_preview
@@ -87,9 +79,8 @@ async def _run_temporary_cleanups(cleanups) -> None:
                 await result
         except Exception:
             logger.debug("Superseded turn's temporary cleanup failed", exc_info=True)
-_NO_ATTENDED_ACTIVITY_STAMP = object()
-# Bound on the hygiene gate's wait for a cooldown write scheduled by an unwinding or deferred attempt.
-_attended_notice_lock = threading.RLock()
+_NO_REASONING_OVERRIDE = object()
+_fallback_notice_lock = threading.RLock()
 
 
 def _failed_turn_copy_is_user_facing(event, display_kind) -> bool:
@@ -203,30 +194,94 @@ from gateway.run_background import GatewayBackgroundMixin
 from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
 
 
-from gateway.run_turn.run_turn_attended import GatewayAttendedMixin
 from gateway.run_turn.run_turn_execution import GatewayTurnExecutionMixin
 from gateway.run_turn_mcp import GatewayTurnMCPMixin
 
-class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayLoopWakeMixin, GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin, GatewayTurnMCPMixin):
+class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayLoopWakeMixin, GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin, GatewayTurnMCPMixin):
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
 
 
 
+    def _handoff_runtime_state(self, session_key: Optional[str], *, conversation=None, runner=None, wait=False) -> None:
+        """Publish worker-thread routing updates on the owning gateway loop."""
+        def apply() -> None:
+            if session_key and conversation:
+                state = self._session_state(session_key)
+                for name, value in conversation.items():
+                    setattr(state.conversation, name, value)
+            if runner:
+                for name, value in runner.items():
+                    setattr(self, name, value)
+
+        loop = getattr(self, "_gateway_loop", None)
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if loop is not None and loop.is_running() and current is not loop:
+            if not wait:
+                loop.call_soon_threadsafe(apply)
+                return
+            from concurrent.futures import Future
+            committed = Future()
+
+            def publish():
+                try:
+                    apply()
+                except BaseException as exc:
+                    committed.set_exception(exc)
+                else:
+                    committed.set_result(None)
+
+            loop.call_soon_threadsafe(publish)
+            # The worker's next routing step reads this state. Scheduling alone races it.
+            committed.result(timeout=30)
+        else:
+            apply()
+
+    def _expired_timed_pick(self, session_key):
+        from gateway.model_pick import model_pick_deadline
+        pick = self._session_model_override(session_key)
+        deadline = model_pick_deadline(pick)
+        if deadline and time.time() >= deadline and self._session_model_override_scope(session_key) == "temporary":
+            return pick
+        return None
+
+    async def _expire_timed_model_pick_async(self, session_key):
+        expected = self._expired_timed_pick(session_key)
+        if expected is not None:
+            await self._expire_session_model_pick(session_key, expected)
+
+    def _expire_timed_model_pick(self, session_key):
+        """A worker must wait for the owning loop's fenced write before resolving."""
+        expected = self._expired_timed_pick(session_key)
+        if expected is None:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            loop = getattr(self, "_gateway_loop", None)
+            expire = self._expire_session_model_pick(session_key, expected)
+            if loop is not None and loop.is_running():
+                asyncio.run_coroutine_threadsafe(expire, loop).result()
+            else:
+                asyncio.run(expire)
+        else:
+            logger.debug("Skipping synchronous model pick expiry on the gateway loop")
+
     def _snapshot_session_runtime_state(self, skey):
         override = self._session_model_override(skey) if skey else None
         state = self._peek_session_state(skey) if skey else None
         star = self._peek_session_state("*")
-        last_model = ((state.conversation.last_resolved_model if state else "")
-                      or (star.conversation.last_resolved_model if star else ""))
+        last_model = ((getattr(state.conversation, "last_resolved_model", "") if state else "")
+                      or (getattr(star.conversation, "last_resolved_model", "") if star else ""))
         epoch = self._session_model_override_epoch(skey) if skey else 0
         return dict(override) if override is not None else None, last_model, epoch
 
     def _commit_session_agent_runtime(self, skey, resolved):
         model, runtime, notice, cache_model = resolved
-        # Worker resolution normally never writes session state; an unavailable attended route must
-        # consume the staged switch-in line so the one fallback notice is the only notice for this turn.
-        handoff = getattr(self, "_handoff_attended_state", None)
+        handoff = getattr(self, "_handoff_runtime_state", None)
         if callable(handoff) and getattr(handoff, "__self__", None) is self:
             handoff(None, runner={"_pre_agent_fallback_notice": notice})
         else:
@@ -239,24 +294,24 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
             from gateway.run_turn_prepare import commit_stored_oauth_credentials
             commit_stored_oauth_credentials(conversation.model_override, runtime)
             if getattr(conversation, "model_pick_expired", False):
-                from gateway.attended_model import friendly_model_name
-                fields["pending_attended_notice"] = t("gateway.model.pick_expired", model=friendly_model_name(model))
+                from gateway.model_pick import friendly_model_name
+                fields["pending_pick_expiry_notice"] = t("gateway.model.pick_expired", model=friendly_model_name(model))
                 fields["model_pick_expired"] = False
             elif notice:
-                fields["pending_attended_notice"] = None
-            self._handoff_attended_state(skey, conversation=fields, wait=True)
-            with _attended_notice_lock:
+                fields["pending_pick_expiry_notice"] = None
+            self._handoff_runtime_state(skey, conversation=fields, wait=True)
+            with _fallback_notice_lock:
                 notices = getattr(self, "_pre_agent_fallback_notices", None)
                 if notices is None:
                     notices = self._pre_agent_fallback_notices = {}
                 notices[skey] = notice
         if cache_model:
-            self._handoff_attended_state(
+            self._handoff_runtime_state(
                 skey,
                 conversation={"last_resolved_model": model} if skey else None,
                 runner=None,
             )
-            self._handoff_attended_state(
+            self._handoff_runtime_state(
                 "*", conversation={"last_resolved_model": model},
             )
         return model, runtime
@@ -264,7 +319,7 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
     def _consume_pre_agent_fallback_notice(self, session_key: Optional[str]):
         """Consume the fallback notice for one session without crossing session boundaries."""
         if session_key:
-            with _attended_notice_lock:
+            with _fallback_notice_lock:
                 notices = getattr(self, "_pre_agent_fallback_notices", None)
                 if notices is not None and session_key in notices:
                     notice = notices.pop(session_key)
@@ -282,11 +337,11 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
         return notice
 
     @staticmethod
-    def _load_session_agent_runtime(*, runner=None, source, skey, user_config, config, override, last_model, attended_route=None):
+    def _load_session_agent_runtime(*, runner=None, source, skey, user_config, config, override, last_model, model_role=None):
         """Resolve a detached snapshot off-loop; all runner-state commits belong to the caller."""
         from gateway.run_turn_prepare import load_session_agent_runtime
         return load_session_agent_runtime(runner=runner, source=source, skey=skey, user_config=user_config, config=config,
-                                          override=override, last_model=last_model, attended_route=attended_route)
+                                          override=override, last_model=last_model, model_role=model_role)
 
     async def _resolve_session_agent_runtime_async(
         self, *, source: Optional[SessionSource] = None, session_key: Optional[str] = None,
@@ -308,68 +363,17 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
                 self._resolve_session_agent_runtime, source=source, session_key=session_key, user_config=user_config)
         skey = self._resolve_session_key_or_none(source, session_key)
         self._pre_agent_fallback_notice = None
-        activity_stamp = _NO_ATTENDED_ACTIVITY_STAMP
-        attended_snapshot = {}
-        attended_snapshot_epoch = None
         if skey:
             await self._rehydrate_session_model_selection_async(skey)
-            state = self._session_state(skey)
-            attended_enabled = parse_attended_config(user_config or {}).enabled
-            if attended_enabled:
-                state.conversation.pre_agent_fallback_notice = None
-            await self._rehydrate_session_model_override_async(skey)
-            if not attended_enabled:
-                await self._expire_attended_temporary_picks_async(skey, user_config)
-            # A role hold resolves through the same route decision with attended routing off, so it
-            # takes the same off-loop snapshot rather than reading the session store on the loop.
-            if attended_enabled or state.conversation.model_role:
-                current_override = self._session_model_override(skey) or {}
-                attended_cfg = parse_attended_config(user_config or {})
-                attended_snapshot_epoch = self._session_model_override_epoch(skey)
-                attended_snapshot = await asyncio.to_thread(
-                    self._load_attended_resolution_snapshot,
-                    skey, str(current_override.get("model") or ""), attended_cfg.model, user_config,
-                )
-                activity_stamp = attended_snapshot.get("activity_stamp")
-                if attended_enabled:
-                    if state.conversation.last_user_activity_at is None:
-                        state.conversation.last_user_activity_at = activity_stamp
-                    await self._expire_attended_temporary_picks_async(
-                        skey, user_config, activity_stamp=activity_stamp,
-                    )
-                if state.conversation.reasoning_override is None:
-                    attended_snapshot["reasoning_override"] = None
-                    attended_snapshot["reasoning_scope"] = "session"
+            await self._expire_timed_model_pick_async(skey)
+        from gateway.model_pick import selected_role
         while True:
             override, last_model, epoch = self._snapshot_session_runtime_state(skey)
-            if attended_snapshot and epoch != attended_snapshot_epoch:
-                # /attend can race credential loading just like /model. Retry with a fresh
-                # off-loop snapshot rather than committing the pin from the prior epoch.
-                attended_snapshot_epoch = epoch
-                attended_snapshot = await asyncio.to_thread(
-                    self._load_attended_resolution_snapshot,
-                    skey, str((override or {}).get("model") or ""), attended_cfg.model, user_config,
-                )
-                continue
-            attended_route = self._attended_route_for_session(
-                source=source, session_key=skey, user_config=user_config, override=override,
-                last_model=last_model, activity_stamp=activity_stamp,
-                new_session=attended_snapshot.get("new_session", False) if attended_snapshot else False,
-                reasoning_override=(attended_snapshot.get("reasoning_override", _NO_ATTENDED_ACTIVITY_STAMP)
-                                    if attended_snapshot else _NO_ATTENDED_ACTIVITY_STAMP),
-                reasoning_scope=attended_snapshot.get("reasoning_scope") if attended_snapshot else None,
-                default_reasoning=attended_snapshot.get("default_reasoning") if attended_snapshot else None,
-                attended_reasoning=attended_snapshot.get("attended_reasoning") if attended_snapshot else None,
-                attended_pinned=attended_snapshot.get("attended_pinned", False),
-                attended_pin_until=attended_snapshot.get("attended_pin_until") if attended_snapshot else None,
-                durable_activity_stamp=attended_snapshot.get(
-                    "durable_activity_stamp", _NO_ATTENDED_ACTIVITY_STAMP),
-                route_active=attended_snapshot.get("route_active", _NO_ATTENDED_ACTIVITY_STAMP),
-            )
+            model_role = selected_role(self, skey)
             from gateway.run_turn_prepare import load_runtime_for_source
             resolved = await asyncio.to_thread(
                 load_runtime_for_source, self, source=source, skey=skey, user_config=user_config,
-                override=override, last_model=last_model, attended_route=attended_route,
+                override=override, last_model=last_model, model_role=model_role,
             )
             # Credential resolution can also yield to /model or a boundary. Retry
             # against live memory, not disk, so a pending durable clear cannot revive it.
@@ -781,7 +785,6 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
                 recovery_id=getattr(event, "_hermes_recovery_id", None),
                 recovery_session_key=getattr(event, "_hermes_recovery_session_key", None),
                 channel_prompt=_turn_channel_prompt, internal=event.internal, event_metadata=dict(event.metadata or {}),
-                moa_config=getattr(event, "_moa_config", None),
                 title_user_message=prepared.title_user_message,
                 persist_user_message=prepared.persist_user_message,
                 persist_user_timestamp=prepared.persist_user_timestamp,
@@ -812,6 +815,8 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
                 _terminal_inbound = agent_result.get("queued_terminal_inbound_id")
                 if _terminal_inbound:
                     event.ledger_message_id = str(_terminal_inbound)
+                if "queued_terminal_reply_private" in agent_result:
+                    event._reply_private = agent_result["queued_terminal_reply_private"]
                 if "queued_terminal_notification_category" in agent_result:
                     event.metadata["notification_category"] = agent_result["queued_terminal_notification_category"]
                 if agent_result.get("queued_terminal_notification_origin"):
@@ -1054,10 +1059,12 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
         For non-editing adapters ``on_missing_cursor="fallback"`` streams with an empty cursor;
         ``"raise"`` raises ``RuntimeError`` so the caller skips streaming entirely."""
         from gateway.stream_consumer import StreamConsumerConfig
-        _pause_typing_before_finalize = None
+        pause_typing_before_finalize = None
         if source.platform == Platform.TELEGRAM and hasattr(adapter, "pause_typing_for_chat"):
-            def _pause_typing_before_finalize(_adapter=adapter, _chat_id=source.chat_id) -> None:
+            def pause_typing(_adapter=adapter, _chat_id=source.chat_id) -> None:
                 call_typing_with_metadata(_adapter.pause_typing_for_chat, _chat_id, metadata=self._thread_metadata_for_source(source))
+
+            pause_typing_before_finalize = pause_typing
         # Non-editing platforms (QQ, WeChat) skip streaming — the partial first message could never
         # be updated — unless they have a native-streaming transport (WeCom msgtype "stream").
         _adapter_supports_edit = getattr(adapter, "SUPPORTS_MESSAGE_EDITING", True)
@@ -1083,7 +1090,7 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
             chat_type=getattr(source, "chat_type", "") or "",
             strip_trailing_silence_markers=(source.platform != Platform.WEBHOOK),
         )
-        return _consumer_cfg, _pause_typing_before_finalize
+        return _consumer_cfg, pause_typing_before_finalize
 
     def _run_still_current_fn(self, session_key: Optional[str], run_generation: Optional[int]) -> Callable[[], bool]:
         """Predicate: does this run's generation still own ``session_key``? (always True when untracked)."""
@@ -1558,7 +1565,6 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
         status_anchor_id: Optional[str] = None,
         recovery_id: Optional[str] = None, recovery_session_key: Optional[str] = None,
         channel_prompt: Optional[str] = None, internal: bool = False, event_metadata: Optional[dict] = None,
-        moa_config: Optional[dict] = None,
         persist_user_message: Optional[Any] = None, persist_user_timestamp: Optional[float] = None,
         persist_user_display_kind: Optional[str] = None, message_type: Optional[str] = None,
         persist_user_display_metadata: Optional[dict] = None,
@@ -1599,7 +1605,7 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
         from gateway.session_policy import policy_for_source
         if session_key and policy_for_source(self, source) is None:
             await self._rehydrate_session_model_selection_async(session_key)
-            await self._expire_attended_temporary_picks_async(session_key, disp.user_config)
+            await self._expire_timed_model_pick_async(session_key)
         if quiet_activity:
             # An unattended turn doesn't need activity chrome. Leave final replies, approval
             # callbacks, local tool logs and actionable failures on their existing paths.
@@ -1625,7 +1631,7 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
             session_id=session_id, _interrupt_depth=_interrupt_depth,
             event_message_id=event_message_id, inbound_message_id=inbound_message_id,
             status_anchor_id=status_anchor_id, recovery_id=recovery_id,
-            channel_prompt=channel_prompt, moa_config=moa_config, internal=internal,
+            channel_prompt=channel_prompt, internal=internal,
             event_metadata=dict(event_metadata or {}),
             title_user_message=title_user_message,
             persist_user_message=persist_user_message,
@@ -1641,7 +1647,8 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
         )
         turn_ctx.quiet_progress = quiet_activity
-        if not (quiet_activity or turn_ctx.mute_notification_reply):
+        self._voice_consult_mark_turn(turn_ctx, message_type)
+        if not (quiet_activity or turn_ctx.mute_notification_reply or turn_ctx.voice_consult_turn):
             self._run_agent_start_streaming_tts(
                 source, message_type, _status_thread_metadata, turn_ctx.streaming_tts_consumer_holder,
             )
@@ -1651,7 +1658,8 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
         progress_task = spawn(turn_runner.send_progress_messages()) if disp.needs_progress_queue else None
         log_task = spawn(self._run_agent_write_tool_log(disp.log_queue)) if disp.log_mode_enabled else None
         # The stream consumer is created inside run_sync; this task polls for it.
-        stream_task = spawn(self._run_agent_stream_consumer_task(turn_ctx.stream_consumer_holder))
+        from gateway.run_turn_runner import run_turn_stream_consumer
+        stream_task = spawn(run_turn_stream_consumer(turn_ctx.stream_consumer_holder, turn_ctx.session_id))
         tracking_task = spawn(self._run_agent_track_agent(turn_ctx))
         _interrupt_detected = asyncio.Event()  # shared with backup check
         interrupt_monitor = spawn(self._run_agent_monitor_for_interrupt(turn_ctx, _interrupt_detected))
@@ -1678,7 +1686,8 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
             adapter = self._delivery_adapter_for(source)
             await self._run_agent_finalize_streaming_tts(turn_ctx, adapter)
             # A queued successor already supplies a fresh turn; drain it before considering recovery.
-            pending_event, pending = await self._run_agent_drain_pending(result, adapter, source, session_key)
+            pending_event, pending = await self._run_agent_drain_pending(
+                result, adapter, source, session_key, run_generation=turn_ctx.run_generation)
             from gateway.run_turn_silence_recovery import apply_terminal_reply_metadata, silence_recovery_due
             apply_terminal_reply_metadata(turn_ctx, response, result)
             if pending_event or pending:

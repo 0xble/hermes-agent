@@ -5,7 +5,6 @@ import signal
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import psutil
@@ -13,8 +12,8 @@ import pytest
 
 from tests.waiting import kill_if_alive
 
-from tools import mcp_tool_lifecycle as lifecycle
-from tools import mcp_tool_transport as transport
+import tools.mcp.runtime as lifecycle
+from tools.mcp import transport
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +24,7 @@ def isolated_ledger(monkeypatch):
         monkeypatch.setattr(lifecycle, name, value)
         if hasattr(transport, name):
             monkeypatch.setattr(transport, name, value)
+    monkeypatch.setattr(transport, "register_child", lambda *args: None)
     monkeypatch.setattr(transport, "own_process_groups", lambda *args: None)
     monkeypatch.setattr(transport, "release_process_groups", lambda *args: None)
     monkeypatch.setattr(lifecycle, "release_process_groups", lambda *args: None)
@@ -81,9 +81,7 @@ def test_reaper_skips_wait_and_signals_without_a_live_owned_incarnation(monkeypa
         original.create_time.return_value = 100.0
         monkeypatch.setattr(psutil, "Process", lambda _: original)
         monkeypatch.setattr(lifecycle.os, "getpgid", lambda _: os.getpgrp(), raising=False)
-        monkeypatch.setattr("hermes_cli.process_identity.register_child", lambda *args: None)
-        server = SimpleNamespace(name="test")
-        transport.MCPServerTransportMixin._track_spawned_children(server, {pid})
+        transport._track_spawned_children("test", {pid})
         # A handle whose (pid, create-time) no longer matches must be discarded.
         original.is_running.return_value = False
         original.send_signal.side_effect = AssertionError("reused PID was signalled")
@@ -167,8 +165,7 @@ def test_recycled_setsid_group_with_recorded_leader_is_not_signalled(monkeypatch
 
     # Release sees the recycled setsid leader and rejects its changed create-time;
     # after that leader exits, its same-session survivor must remain untouched.
-    server = type("Server", (transport.MCPServerTransportMixin,), {"name": "test"})()
-    transport.MCPServerTransportMixin._release_spawned_children(server, {pid})
+    transport._release_spawned_children("test", {pid})
     lifecycle._kill_orphaned_mcp_children()
 
     killpg.assert_not_called()
@@ -204,9 +201,8 @@ def test_exited_replacement_leader_cannot_authorize_unwitnessed_survivor(monkeyp
 
     monkeypatch.setattr(lifecycle, "release_process_groups", record_release)
     monkeypatch.setattr(transport, "release_process_groups", record_release)
-    server = SimpleNamespace(name="test")
 
-    transport.MCPServerTransportMixin._release_spawned_children(server, {pid})
+    transport._release_spawned_children("test", {pid})
     lifecycle._kill_orphaned_mcp_children()
 
     killpg.assert_not_called()
@@ -288,9 +284,8 @@ def test_reaper_preserves_two_second_grace_only_for_live_owned_survivors(monkeyp
     try:
         # Child announces readiness only after installing its signal disposition.
         assert child.stdout.readline().strip() == "ready"
-        server = SimpleNamespace(name="test")
-        transport.MCPServerTransportMixin._track_spawned_children(server, {child.pid})
-        transport.MCPServerTransportMixin._release_spawned_children(server, {child.pid})
+        transport._track_spawned_children("test", {child.pid})
+        transport._release_spawned_children("test", {child.pid})
         real_wait = psutil.wait_procs
         waits, exit_codes = [], []
 
@@ -348,12 +343,11 @@ else:
     try:
         grandchild = psutil.Process(int(parent.stdout.readline()))
         grandchild.create_time()
-        server = SimpleNamespace(name="test")
-        transport.MCPServerTransportMixin._track_spawned_children(server, {parent.pid})
+        transport._track_spawned_children("test", {parent.pid})
         if leader_already_exited:
             parent.terminate()
             parent.wait(timeout=10)
-        transport.MCPServerTransportMixin._release_spawned_children(server, {parent.pid})
+        transport._release_spawned_children("test", {parent.pid})
         assert parent.pid in lifecycle._orphan_stdio_pids
         lifecycle._kill_orphaned_mcp_children()
         parent.wait(timeout=10)
