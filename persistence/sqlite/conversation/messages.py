@@ -3,15 +3,9 @@
 from __future__ import annotations
 
 import json
-import logging
-import sqlite3
 from contextlib import contextmanager
 from typing import Any, ContextManager, Generator, Iterator, Literal, Mapping, Optional, Sequence
 
-from session_rules.reply_anchor import MAX_ANCHOR_CANDIDATES, bind_reply_anchor, is_reply_anchor
-from persistence.sqlite._schema_ddl import (
-    _MERGE_DISPLAY_META, REPLY_ANCHOR_BUILD_HINT, REPLY_ANCHOR_INDEX, REPLY_ANCHOR_ROWS_SQL,
-)
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence import (
     CooldownRestoreRefused, PersistenceError, RewindRefused, RowVisibility, SessionRowMissing,
@@ -801,8 +795,7 @@ class SQLiteMessageRepository:
                 "AND content = ?" + timestamp_clause + " LIMIT 1", params) is not None
 
     def record_outbound_platform_message(self, session_id: SessionId, platform_message_id: str, content: str,
-                                         message_uid: str | None = None,
-                                         metadata: Mapping[str, str] | None = None) -> bool:
+                                         message_uid: str | None = None) -> bool:
         if not message_uid:
             return False
 
@@ -814,34 +807,11 @@ class SQLiteMessageRepository:
                 return False
             if row[1] is not None:
                 return True  # the exact row already has its primary receipt; never overwrite it
-            if metadata:
-                return bool(conn.execute(
-                    f"UPDATE messages SET platform_message_id = ?, display_metadata = {_MERGE_DISPLAY_META} WHERE id = ?",
-                    (str(platform_message_id), json.dumps(dict(metadata)), row[0])).rowcount)
             return bool(conn.execute("UPDATE messages SET platform_message_id = ? WHERE id = ?",
                                      (str(platform_message_id), row[0])).rowcount)
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return holder._execute_write(_write, session_id=session_id)
-
-    def reply_anchor_binding(self, name: str) -> dict[str, Any] | None:
-        from persistence.sqlite.conversation._store.compression import get_compression_chain
-        from ._store.retirement import RETIRED_PREFIX
-        if not is_reply_anchor(name):
-            return None
-        holder = self._store.holder()
-        with _refusals(holder):
-            try:
-                rows = holder._read_all(
-                    REPLY_ANCHOR_ROWS_SQL, (RETIRED_PREFIX, name, MAX_ANCHOR_CANDIDATES))
-            except sqlite3.OperationalError as exc:
-                if str(exc) != f"no such index: {REPLY_ANCHOR_INDEX}":
-                    raise
-                logging.getLogger(__name__).warning(
-                    "Reply binding disabled for %s: %s is missing. Close every holder, then run %s",
-                    holder.db_path, REPLY_ANCHOR_INDEX, REPLY_ANCHOR_BUILD_HINT)
-                return None
-            return bind_reply_anchor(name, rows, lambda sid: get_compression_chain(holder, sid))
 
     _LATEST_USER_METADATA_SQL = (
         "AND role='user' AND display_kind=? AND json_valid(display_metadata) "

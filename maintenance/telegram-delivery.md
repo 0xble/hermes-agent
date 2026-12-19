@@ -19,41 +19,6 @@ are owned by [Telegram rendering](telegram-rendering.md).
 - Synthetic gateway event IDs may identify notifications but never become Telegram reply
   anchors. Numeric Telegram message IDs still anchor ordinary DM-topic replies.
 
-## Reply anchor lookup on existing stores
-
-`SessionDB.reply_anchor_binding` needs `idx_messages_reply_anchor` to prove
-which receipt an anchor names without scanning history. Without the index it
-logs a warning naming the database path and the build command below, and returns
-no binding. A writable open creates the index for an empty store or a message
-rowid range spanning at most 2,000 slots. On a larger store it logs the same
-warning and leaves the index for an offline build.
-
-The binding rules live in `gateway.reply_anchor.bind_reply_anchor`, shared by
-every storage reader. A binding needs an active, non-summary assistant row with
-a decimal Telegram message ID, a string Telegram chat ID, and an existing
-`telegram` session whose `chat_id` is unset or equal. Any malformed or foreign
-candidate denies. Copies of 1 receipt bind only along 1 compression chain, and
-the newest segment's copy wins because that is the row the conversation shows.
-A copy in a reset, branch or other sibling conversation denies.
-
-For larger stores, stop every holder of the database (gateway, desktop app,
-dashboard, cron and any reader) and run this once per database from the
-release checkout with its Python interpreter and the absolute database path:
-
-```sh
-python -c 'from pathlib import Path; import sys; from hermes_state_schema import build_reply_anchor_index; build_reply_anchor_index(Path(sys.argv[1]))' /absolute/path/to/state.db
-```
-
-The helper refuses while any process, this one included, holds the database
-or its `-wal`/`-shm` sidecars, or when it cannot inspect them, and names the
-holders. SQLite then holds the writer lock for 1 pass over `messages`, checked
-against a 600-second budget every 1,000 SQLite instructions. Pass
-`budget_seconds=` to fit the downtime window. An interrupted build leaves no
-partial index, so retry offline after resolving the cause. Rollback needs no
-schema change: older releases ignore the index. Verify a known binding through
-a read-only `SessionDB` before restarting holders. SQLite maintains the index on
-later writes, including compaction.
-
 ## Root fallback is not topic recovery
 
 Fork patch identity: `telegram-delivery`.
