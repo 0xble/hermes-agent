@@ -24,15 +24,69 @@ def address(source, session_id):
     return f"hermes:{source.profile or 'default'}/{session_id}"
 
 
-# A Hermes relay is normally `posted` until the target session stores it, so
-# reconcile for a bounded time instead of failing a retirement that is about to
+# A handoff note goes through the session-relay plugin's mailbox, which the gateway drains
+# and answers with one receipt per note. A note is often `pending` until the target's next
+# turn, so reconcile for a bounded time instead of failing a retirement that is about to
 # confirm. Each pass is bounded; housekeeping resumes receipts still in flight.
-# The subprocess deadline must outlast relay's own wait.
 RELAY_CONFIRM_WAIT = 60
+RECEIPT_POLL_SECONDS = 1
 
 
 class HandoffPending(RuntimeError):
-    """The same relay receipt needs reconciliation on a later retirement pass."""
+    """The same mailbox note needs reconciliation on a later retirement pass."""
+
+
+def mailbox_root(runner, source):
+    from pathlib import Path
+    return Path(runner._resolve_profile_home_for_source(source)) / "session-relay"
+
+
+def note_id(key, text):
+    """A note's id is its key and text, so a retry of the same handoff is the same note."""
+    return hashlib.sha256(json.dumps([key, text]).encode("utf-8")).hexdigest()[:32]
+
+
+def _read_json(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def _publish(root, request):
+    """Queue the note once: never over a queued, claimed or settled copy of the same id."""
+    import os
+    from datetime import datetime, timezone
+    rid = request["id"]
+    inbox = root / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    if ((inbox / f"{rid}.json").exists() or (root / "claimed" / f"{rid}.json").exists()
+            or (root / "receipts" / f"{rid}.json").exists()):
+        return
+    record = {**request, "created_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds")}
+    tmp = inbox / f".{rid}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    try:
+        os.link(tmp, inbox / f"{rid}.json")  # exclusive: a concurrent copy wins, this one is dropped
+    except FileExistsError:
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+async def publish_note(runner, source, request):
+    await asyncio.to_thread(_publish, mailbox_root(runner, source), request)
+
+
+async def read_receipt(runner, source, rid, wait):
+    """The note's receipt once the gateway writes one, or None if none came within `wait`."""
+    path = mailbox_root(runner, source) / "receipts" / f"{rid}.json"
+    deadline = asyncio.get_running_loop().time() + wait
+    while True:
+        receipt = await asyncio.to_thread(_read_json, path)
+        if receipt is not None or asyncio.get_running_loop().time() >= deadline:
+            return receipt
+        await asyncio.sleep(RECEIPT_POLL_SECONDS)
 
 
 async def cli(runner, source, *args, timeout=30):
@@ -176,7 +230,7 @@ async def destination(runner, source, selector):
     return candidate
 
 def handoff_key(state, item):
-    # Relay accepts a <=200-character plain token, not task/route addresses.
+    # A plain token: the mailbox note id derives from it with the note's text.
     binding = json.dumps([state.get("handoff_generation", state["generation"]), item["id"]])
     return "retire-" + hashlib.sha256(binding.encode("utf-8")).hexdigest()
 
@@ -304,12 +358,12 @@ async def receipt(runner, source, state, item, dest):
         body = ("📨 Topic merged\nThe retired topic's lasting subject now lives here. "
                 "This context transfer requests no new work or reply.\n---\n"
                 + json.dumps(item["record"], ensure_ascii=False))
-        return await send_receipt(runner, source, state, item, dest, body, ("--fyi",))
+        return await send_receipt(runner, source, state, item, dest, body, {"fyi": True})
     if item["kind"] == "task":
         task_id = str(item["record"]["id"])
     else:
-        # tasks handoff reports to its sender, and relay refuses a self-send.
-        # Create/assign under the destination, then relay from the source.
+        # tasks handoff reports to its sender, and the mailbox refuses a self-send.
+        # Create/assign under the destination, then send the note from the source.
         owner_source = replace(source, thread_id=str(dest["thread_id"]))
         owner_key = runner._session_key_for_source(owner_source)
         if (owner_key != dest["session_key"]
@@ -363,33 +417,20 @@ async def receipt(runner, source, state, item, dest):
                 "reporting assignment cannot be transferred. It stays in the task ledger; take ownership "
                 "of it from there. This note requests no reply.")
         handoff["unassigned_task"] = task_id
-        return await send_receipt(runner, source, state, item, dest, body, ("--fyi",))
+        return await send_receipt(runner, source, state, item, dest, body, {"fyi": True})
     # The full resumption context is already in the canonical ledger.
     body = f"📦 Topic handoff\nContinue task {task_id} from the retiring topic. Read its current ledger context before acting."
-    return await send_receipt(runner, source, state, item, dest, body, ("--task", task_id))
+    return await send_receipt(runner, source, state, item, dest, body, {"task_id": task_id})
 
 
 async def send_receipt(runner, source, state, item, dest, body, intent):
     """Use the same idempotency and exact-transcript receipt gate for either intent."""
     target = address(source, dest["session_id"])
-    from pathlib import Path
-    from tempfile import NamedTemporaryFile
-    from hermes_constants import get_hermes_home
-    scratch = get_hermes_home() / "cache" / "scratch"
-    scratch.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=scratch, suffix=".txt", delete=False) as payload:
-        payload.write(body)
-        path = Path(payload.name)
-    try:
-        sent = await cli(runner, source, "relay", "--json", "send", target, *intent,
-                         "--key", handoff_key(state, item), "--body-file", str(path))
-    finally:
-        await asyncio.to_thread(path.unlink, missing_ok=True)
-    receipt_id = sent.get("id")
-    if not receipt_id:
-        raise RuntimeError("Handoff did not return a relay receipt")
-    # Persist before the bounded wait, including when polling fails or the turn
-    # is interrupted. Recovery must read this receipt, not send the handoff again.
+    receipt_id = note_id(handoff_key(state, item), body)
+    await publish_note(runner, source, {"id": receipt_id, "target": target,
+                                        "sender": address(source, state["session_id"]), "text": body, **intent})
+    # Persist before the bounded wait, including when the read fails or the turn is
+    # interrupted. Recovery must read this receipt, not send the handoff again.
     handoff = state.setdefault("handoffs", {}).setdefault(item["id"], {"item": item, "moved": False})
     handoff.update(receipt_id=receipt_id, address=target, destination=dest)
     await save(runner, source, state)
@@ -401,15 +442,19 @@ async def confirm_receipt(runner, source, handoff, dest):
     receipt_id = handoff["receipt_id"]
     if handoff.get("address") != target:
         raise RuntimeError("Handoff receipt destination changed")
-    readback = await cli(runner, source, "relay", "--json", "status", "--wait", f"{RELAY_CONFIRM_WAIT}s",
-                         str(receipt_id), timeout=RELAY_CONFIRM_WAIT + 30)
+    readback = await read_receipt(runner, source, str(receipt_id), RELAY_CONFIRM_WAIT)
+    if readback is None:
+        raise HandoffPending(f"Handoff note {receipt_id} is not confirmed at {target}: no receipt yet")
     if readback.get("id") != receipt_id or readback.get("target") != target:
         raise RuntimeError(f"Handoff receipt {receipt_id} is not confirmed at {target}: receipt identity mismatch")
     status = readback.get("status")
-    if status in {"pending", "posted", "sent_unconfirmed"}:
+    # pending: the gateway delivers at the target's next turn. unconfirmed: injected but not
+    # read back, so it is never resent and stays for a later pass to reconcile.
+    if status in {"pending", "unconfirmed"}:
         raise HandoffPending(f"Handoff receipt {receipt_id} is not confirmed at {target}: {status}")
-    if status not in {"delivered", "replied"} or readback.get("error"):
-        raise RuntimeError(f"Handoff receipt {receipt_id} is not confirmed at {target}: {status}")
+    if status != "delivered":
+        reason = readback.get("reason") or readback.get("error") or ""
+        raise RuntimeError(f"Handoff receipt {receipt_id} is not confirmed at {target}: {status} {reason}".rstrip())
     return {"receipt_id": receipt_id, "address": target, "destination": dest}
 
 

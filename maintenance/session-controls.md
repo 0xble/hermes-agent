@@ -129,8 +129,12 @@ override that hold, even when cancelling without an explicit generation.
 Existing tasks retain their original assigner and report recipient. Self-owned
 work reports in the destination topic. Task creation and assignment use the
 ledger APIs, with exact task/context and typed-assignment readbacks before a
-source-origin relay. This avoids both an unreportable `assigned_by != report_to`
-row and relay's self-send refusal. Stable, bounded plain-token relay keys and
+source-origin note through the session-relay plugin's mailbox
+(`$HERMES_HOME/session-relay`), which the gateway drains. This avoids both an
+unreportable `assigned_by != report_to` row and the mailbox's self-send refusal.
+A note's id is the hash of its stable plain-token key and text, so a retry is the
+same note, and only a `delivered` receipt moves the item. `pending` and
+`unconfirmed` keep it for a later pass, and a refusal fails closed. Note ids and
 assignment reconciliation prevent duplicate offers during recovery.
 A changed session binding holds retirement for an explicit cancel/retry instead
 of guessing which session owns a compacted turn's work. The existing live
