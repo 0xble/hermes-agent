@@ -52,6 +52,7 @@ def _verified_receipt(path, *, age_hours=1, verified=True, matching_size=True, s
 def _full_readback(receipt):
     data = json.loads(receipt.read_text())
     data.update(source="hermes", snapshot_id="a" * 64, snapshot_tags=["source:hermes"],
+                repository="test-store", snapshot_root=str(receipt.parent / "current"),
                 remote_verification={"status": "verified", "mode": "full_restore_sha256",
                                      "sha256": {"state.db": data["state_db"]["sha256"]}})
     receipt.write_text(json.dumps(data))
@@ -68,6 +69,8 @@ def test_full_readback_requires_this_snapshot_and_store(tmp_path):
     remote = original["remote_verification"]
     for change in (
         {"source": "other"}, {"snapshot_tags": ["source:other"]}, {"snapshot_id": ""},
+        {"repository": None}, {"snapshot_root": None}, {"snapshot_root": "current"},
+        {"snapshot_root": "/other/../current"}, {"snapshot_root": "/wrong"},
         {"remote_verification": {**remote, "snapshot_id": "b" * 64}},
         {"remote_verification": {**remote, "mode": "other"}},
         {"remote_verification": {**remote, "status": "pending"}},

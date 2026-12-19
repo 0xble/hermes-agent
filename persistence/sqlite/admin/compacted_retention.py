@@ -46,8 +46,11 @@ def _remote_db_verified(receipt: dict) -> bool:
     if verified.get("mode") == "full_restore_sha256":
         # The backup producer verifies the exact Restic snapshot and hashes all
         # restored files. Only sampled readbacks duplicate the ID and file sizes.
+        root = Path(receipt["snapshot_root"])
         return (verified["status"] == "verified"
                 and receipt["source"] == "hermes" and receipt["snapshot_tags"] == ["source:hermes"]
+                and isinstance(receipt["repository"], str) and bool(receipt["repository"].strip())
+                and root.is_absolute() and ".." not in root.parts and root.name == "current"
                 and re.fullmatch(r"[0-9a-f]{64}", snapshot) is not None
                 and verified.get("snapshot_id", snapshot) == snapshot
                 and verified["sha256"]["state.db"] == db["sha256"])
