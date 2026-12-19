@@ -129,7 +129,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         record = json.loads(journal.read_text(encoding='utf-8-sig'))
         if record['params'] != params:
             raise CronExecutionUnknown('cron admission identity conflict')
-    attempted = journal.exists()
+    attempted = prior_journal = journal.exists()
     owner = owner_for_home(get_hermes_home())
 
     def write_journal():
@@ -151,13 +151,20 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     def cancelled():
         return cancel_event is not None and cancel_event.is_set()
 
+    class _CancelledBeforeSubmit(Exception):
+        pass
+
     async def submit(call):
+        if cancelled():
+            # Checked after the journal save, right before the first send: no admission may follow
+            # a cancel, and nothing has been sent by this attempt yet.
+            raise _CancelledBeforeSubmit()
         for delay in (*STORAGE_RETRY_DELAYS, None):
             try:
                 return await call('submit', params)
             except Exception as exc:
                 # A cancel that lands during the backoff ends the resubmits: no admission may
-                # follow it. The refusal then settles like any other (recover decides).
+                # follow it. The last refusal then settles like any other (recover decides).
                 if delay is None or not _storage_refusal(exc) or cancelled():
                     raise
                 await asyncio.sleep(delay)
@@ -174,6 +181,14 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         await save()
         try:
             receipt = await submit(call)
+        except _CancelledBeforeSubmit:
+            if prior_journal:
+                raise  # an earlier process may have sent this request: recovery decides
+            error = 'cancelled before submit'
+            result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
+            record['refusal'], record['job'] = result, dict(job)
+            await save()
+            return tuple(result)
         except Exception as exc:
             from hermes_cli.gateway_client import GatewayRPCError
             # A returned owner exception is definite; a transport disconnect is not. Even an

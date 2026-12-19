@@ -718,3 +718,24 @@ def test_cancelled_attach_lost_fire_is_never_restored(occurrence_home, monkeypat
         scheduler_worker_failure.record_external_worker_outcome(claimed, execution_id=fire, worker_exited=True)
     assert executions.get_execution(fire)['delivery_outcome'] != 'deferred'
     assert not jobs.get_job(claimed['id']).get('pending_slot')
+
+
+def test_cancel_after_committed_restore_still_settles_once(occurrence_home, monkeypatch):
+    """Restore committed, process died before the ledger write, then an operator cancel arrived."""
+    from cron import cancellation, executions as executions_module, scheduler_worker_failure
+
+    jobs, executions, _scheduler, _counter = occurrence_home
+    claimed, journal = _prebody_journal(occurrence_home, monkeypatch, 'recurring', 'none')
+    fire = claimed['execution_id']
+    with monkeypatch.context() as patch:
+        patch.setattr(executions_module, 'mark_deferred_execution',
+                      lambda _id: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            scheduler_worker_failure.defer_proven_unstarted_worker(claimed, executions.get_execution(fire))
+    slot = jobs.get_job(claimed['id'])['pending_slot']
+    cancellation.request_cancel(fire, reason='operator stop')
+    scheduler_authority.reconcile_pending(allow_connect=False)
+    assert executions.get_execution(fire)['delivery_outcome'] == 'deferred'
+    assert jobs.get_job(claimed['id'])['pending_slot'] == slot
+    assert not jobs.get_job(claimed['id']).get('failure_streak')
+    assert not journal.exists()

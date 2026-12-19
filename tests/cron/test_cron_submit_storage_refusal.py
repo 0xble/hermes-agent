@@ -268,3 +268,52 @@ def test_cancel_before_submit_sends_nothing(tmp_path, monkeypatch):
         assert not scheduler_authority.journal_path(job['id'], 'fire').exists()
     assert calls == [] and result[0] is False
     assert scheduler_authority.NOT_STARTED_FLAG not in job
+
+
+def test_cancel_during_journal_save_sends_nothing(tmp_path, monkeypatch):
+    """A cancel that lands while the journal is being written still blocks the first send."""
+    calls, _sleeps = _owner(monkeypatch, refusals=0)
+
+    class Cancel:
+        flag = False
+
+        def is_set(self):
+            return self.flag
+
+    cancel = Cancel()
+    import utils
+    real_save = utils.atomic_json_write
+
+    def save(*args, **kwargs):
+        cancel.flag = True
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(utils, 'atomic_json_write', save)
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        result = scheduler_authority.run_canonical_job(job, execution_id='fire', cancel_event=cancel)
+    assert calls == [] and result[0] is False and 'cancelled before submit' in result[3]
+    assert scheduler_authority.NOT_STARTED_FLAG not in job
+
+
+def test_cancel_after_a_refused_send_still_asks_recover(tmp_path, monkeypatch):
+    """Once a submit was sent, a cancel in the backoff is not proof nothing was admitted."""
+    calls, _sleeps = _owner(monkeypatch, refusals=99)
+
+    class Cancel:
+        flag = False
+
+        def is_set(self):
+            return self.flag
+
+    cancel = Cancel()
+
+    async def sleep(_delay):
+        cancel.flag = True
+
+    monkeypatch.setattr(scheduler_authority.asyncio, 'sleep', sleep)
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        result = scheduler_authority.run_canonical_job(job, execution_id='fire', cancel_event=cancel)
+    assert calls == ['cron.submit', 'cron.recover']
+    assert result[0] is False and 'storage_unavailable' in result[3]
