@@ -253,3 +253,18 @@ def test_in_process_authority_refusal_is_classified_by_reason(reason, busy):
     """An in-process owner refuses a deferred maintenance write with AuthorityRefusal itself."""
     from persistence.core.errors import AuthorityRefusal
     assert scheduler_authority._storage_refusal(AuthorityRefusal(reason)) is busy
+
+
+def test_cancel_before_submit_sends_nothing(tmp_path, monkeypatch):
+    calls, _sleeps = _owner(monkeypatch, refusals=0)
+
+    class Cancelled:
+        def is_set(self):
+            return True
+
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        result = scheduler_authority.run_canonical_job(job, execution_id='fire', cancel_event=Cancelled())
+        assert not scheduler_authority.journal_path(job['id'], 'fire').exists()
+    assert calls == [] and result[0] is False
+    assert scheduler_authority.NOT_STARTED_FLAG not in job

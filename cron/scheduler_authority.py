@@ -166,6 +166,10 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
 
     async def observe(call):
         nonlocal attempted
+        if cancelled() and not attempted:
+            # Stopped before anything was sent: no admission may follow the cancel, and with no
+            # journal there is nothing to recover. The caller books the cancel or the lost claim.
+            return False, '', '', 'cancelled before submit'
         attempted = True
         await save()
         try:
