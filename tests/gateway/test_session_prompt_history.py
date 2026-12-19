@@ -9,6 +9,7 @@ from prompt_toolkit.history import FileHistory
 from gateway.session_authority import SessionAuthority
 from gateway.session_controls import AuthorityConnection
 from persistence_assembly import open_persistence, profile_scope
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.fixture
@@ -16,7 +17,7 @@ def connect(tmp_path):
     home = tmp_path / 'home'
     home.mkdir()
     with open_persistence(profile_scope(home=tmp_path)) as db:
-        epoch = db.runtime.begin_epoch(instance_id='current')
+        epoch = begin_runtime_epoch(db, instance_id='current')
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(home),
                                      instance_id='current', persistence=db, epoch=epoch)
 

@@ -742,21 +742,9 @@ def _spawn_deferred_launchd_reload(
 def refresh_launchd_plist_if_needed() -> bool | str:
     """Rewrite the installed plist when the generated one differs, then bootout/bootstrap so launchd
     re-reads it immediately."""
-    plist_path = _gw().get_launchd_plist_path()
-    if not plist_path.exists() or _gw().launchd_plist_is_current():
+    if not _rewrite_stale_launchd_plist():
         return False
-    # Runs on every gateway start/restart: a plist pinning another home is another install's gateway.
-    from hermes_cli.gateway_service_owner import definition_belongs_to_home
-    if not definition_belongs_to_home(plist_path, _gw().get_hermes_home(), "rewrite"):
-        return False
-
-    new_plist = _gw().generate_launchd_plist()
-    if gateway_service_owner.refuse_temp_home_service_write(new_plist, "launchd plist"):
-        return False
-
-    _gw()._prepare_service_launcher()
-    plist_path.write_text(new_plist, encoding="utf-8")
-    return _reload_installed_launchd_plist(plist_path)
+    return _reload_installed_launchd_plist(_gw().get_launchd_plist_path())
 
 
 def _bootout_drain_and_rebootstrap(domain, plist_path, label, old_pid, budget: float) -> bool:

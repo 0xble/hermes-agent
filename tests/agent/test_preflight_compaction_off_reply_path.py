@@ -19,6 +19,7 @@ _MESSAGES = [{"role": "user", "content": "first"}, {"role": "assistant", "conten
 
 def _agent(platform="telegram"):
     return SimpleNamespace(
+        _compression_feasibility_checked=True,
         compression_enabled=True, platform=platform, _oneshot_session=False, _delegate_depth=0,
         _persist_disabled=False, api_mode="chat_completions", codex_responses_native_compaction=False,
     )
@@ -52,6 +53,7 @@ def _running(prepared):
 _CASES = {
     "flag_off": (False, "none", {}, {}, 240_436),
     "request_near_window": (False, "idle", {}, {}, 600_000),
+    "unchecked_summarizer": (False, "idle", {"_compression_feasibility_checked": False}, {}, 240_436),
     "summary_ready": (False, "ready", {}, {}, 240_436),  # splices at once, so compacting now is cheap
     "summary_running": (True, "running", {}, {}, 240_436),
     "fallback_streak": (False, "idle", {}, {"_fallback_compression_streak": 2}, 240_436),

@@ -42,7 +42,14 @@ def test_worker_retries_real_busy_before_ack_and_runs_once(tmp_path, monkeypatch
             raise
 
     monkeypatch.setattr(executions, "adopt_claimed_execution", adopt)
-    run = Mock(return_value=True)
+    def finish(job, **_kwargs):
+        assert json.loads(ack.read_text(encoding="utf-8-sig"))["execution_id"] == record["id"]
+        assert job["execution_id"] == record["id"]
+        assert executions.get_execution(record["id"])["status"] == "running"
+        assert executions.finish_execution(record["id"], success=True, require_running=True)
+        return True
+
+    run = Mock(side_effect=finish)
     monkeypatch.setattr(scheduler, "run_one_job", run)
     try:
         try:
@@ -55,7 +62,7 @@ def test_worker_retries_real_busy_before_ack_and_runs_once(tmp_path, monkeypatch
     assert result is True, "worker abandoned occurrence on recoverable SQLite contention"
     run.assert_called_once()
     assert json.loads(ack.read_text(encoding="utf-8-sig"))["execution_id"] == record["id"]
-    assert executions.get_execution(record["id"])["status"] == "running"
+    assert executions.get_execution(record["id"])["status"] == "completed"
     assert real_adopt(record["id"]) is None
 
 

@@ -32,7 +32,14 @@ def test_rebuilt_child_env_keeps_the_no_fetch_rule(tmp_path):
 @pytest.mark.parametrize("lifted", ["in-parent", "in-child"])
 def test_a_test_that_lifts_the_rule_still_gets_a_fetching_child(tmp_path, monkeypatch, lifted):
     if lifted == "in-parent":
-        monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS")
+        monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "0")
         assert _child(tmp_path) == "True"
     else:
         assert _child(tmp_path, HERMES_DISABLE_LAZY_INSTALLS="0") == "True"
+
+
+def test_unset_bridge_keeps_the_child_guard(tmp_path, monkeypatch):
+    # Removing the parent's variable is indistinguishable from a scrubbed
+    # environment. A test can opt in to fetching by explicitly passing 0.
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS")
+    assert _child(tmp_path) == "False"

@@ -45,8 +45,22 @@ def _open_link_bracket(text: str) -> int:
     return open_at
 
 
+def _final_chunk(prefix: str, remaining: str, carry_lang: Optional[str], budget: int,
+                 measure: Callable[[str], int], close: str) -> Optional[str]:
+    """Only scan the remaining fence state when the whole suffix could fit."""
+    size = measure(prefix) + measure(remaining)
+    if size > budget:
+        return None
+    if carry_lang is not None and fence_state_after(remaining, True, carry_lang)[0]:
+        if size + measure(close) > budget:
+            return None
+        return prefix + remaining + close
+    return prefix + remaining
+
+
 def chunk_markdown_message(content: str, max_length: int = 4096,
-                           len_fn: Optional[Callable[[str], int]] = None) -> list[str]:
+                           len_fn: Optional[Callable[[str], int]] = None, *,
+                           indicator_overhead: int = 0) -> list[str]:
     """Split *content* into chunks of at most *max_length* ``len_fn`` units (``utf16_len`` for
     Telegram). A split inside a fence closes it and reopens it (same language tag) in the next
     chunk; splits retreat out of inline code spans and Markdown links; a pipe table moves whole
@@ -56,7 +70,8 @@ def chunk_markdown_message(content: str, max_length: int = 4096,
     _len = len_fn or len
     if _len(content) <= max_length:
         return [content]
-    INDICATOR_RESERVE = 12   # room for " (XXX/XXX)" once MarkdownV2-escaped to " \(XXX/XXX\)"
+    # Every split consumes a codepoint. Both counters fit in this many digits.
+    INDICATOR_RESERVE = _len(f" ({len(content)}/{len(content)})") + indicator_overhead
     FENCE_CLOSE = "\n```"
     chunks: list[str] = []
     remaining = content
@@ -71,12 +86,9 @@ def chunk_markdown_message(content: str, max_length: int = 4096,
         headroom = max_length - INDICATOR_RESERVE - _len(prefix) - _len(FENCE_CLOSE)
         if headroom < 1:
             headroom = max(1, max_length // 2)
-        # Remainder fits in one final chunk; close a reopened fence if still open.
-        if _len(prefix) + _len(remaining) <= max_length - INDICATOR_RESERVE:
-            final_chunk = prefix + remaining
-            if carry_lang is not None and fence_state_after(remaining, True, carry_lang)[0]:
-                final_chunk += FENCE_CLOSE
-            chunks.append(final_chunk)
+        final = _final_chunk(prefix, remaining, carry_lang, max_length - INDICATOR_RESERVE, _len, FENCE_CLOSE)
+        if final is not None:
+            chunks.append(final)
             break
         # Natural split (newline, then space); a custom _len budget maps to a codepoint offset.
         _cp_limit = (
@@ -150,37 +162,3 @@ def chunk_markdown_message(content: str, max_length: int = 4096,
     if len(chunks) > 1:
         chunks = [f"{chunk} ({i + 1}/{len(chunks)})" for i, chunk in enumerate(chunks)]
     return chunks
-
-
-def safe_markdown_split(remaining: str, split_at: int, cp_limit: int) -> int:
-    # Don't split inside an inline code span or an open Markdown link:
-    # an unpaired backtick breaks MarkdownV2, and a cut between "[" and
-    # its closing ")" strands a half link in each chunk. One guard's
-    # retreat can re-expose the other's hazard in the shorter candidate
-    # (retreating past the "[" may also cross a backtick), so the guards
-    # settle split_at to a fixed point; it strictly decreases per move,
-    # which guarantees termination.
-    while True:
-        candidate = remaining[:split_at]
-        moved = False
-        backtick_count = candidate.count("`") - candidate.count("\\`")
-        if backtick_count % 2 == 1:
-            last_bt = candidate.rfind("`")
-            while last_bt > 0 and candidate[last_bt - 1] == "\\":
-                last_bt = candidate.rfind("`", 0, last_bt)
-            if last_bt > 0:
-                safe_split = max(
-                    candidate.rfind(" ", 0, last_bt), candidate.rfind("\n", 0, last_bt))
-                if safe_split > cp_limit // 4:
-                    split_at = safe_split
-                    moved = True
-        link_lb = _open_link_bracket(candidate)
-        if link_lb > 0:
-            safe_split = max(
-                candidate.rfind(" ", 0, link_lb), candidate.rfind("\n", 0, link_lb))
-            if safe_split > cp_limit // 4:
-                split_at = safe_split
-                moved = True
-        if not moved:
-            break
-    return split_at

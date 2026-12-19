@@ -257,6 +257,8 @@ async def test_spawned_gateway_stream_binds_the_turn_task(monkeypatch):
                       result_holder=[result], stream_consumer_holder=[SimpleNamespace(run=consume)],
                       mute_notification_reply=True)
     _stub_turn(runner, monkeypatch, ctx, result)
+    # The drain-generation fixture stubs this worker. Here its real task binding is under test.
+    monkeypatch.setattr("gateway.run_turn_runner.run_turn_stream_consumer", run_turn_stream_consumer)
 
     async def await_worker(*args):
         await asyncio.wait_for(asyncio.shield(seen_task), timeout=5)

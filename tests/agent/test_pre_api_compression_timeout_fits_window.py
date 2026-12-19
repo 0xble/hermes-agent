@@ -44,6 +44,7 @@ def _make_agent(*, context_length: int):
     agent.save_trajectories = False
     agent.compression_enabled = True
     compressor = agent.context_compressor
+    compressor.prepared_compaction = None  # force an inline pass that can time out
     compressor.protect_first_n = 0
     compressor.protect_last_n = 0
     compressor._threshold_tokens = 1

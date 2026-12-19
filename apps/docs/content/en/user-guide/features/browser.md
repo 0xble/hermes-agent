@@ -543,7 +543,7 @@ browser:
 
 Then fully restart Hermes so the new config is picked up.
 
-:::warning Nested path matters
+:::warning[Nested path matters]
 Hermes reads `browser.camofox.managed_persistence`, **not** a top-level `managed_persistence`. A common mistake is writing:
 
 ```yaml

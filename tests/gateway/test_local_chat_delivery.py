@@ -72,6 +72,7 @@ async def _kanban_wakes_into_a_local_chat(tmp_path, monkeypatch, *extra_events):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_kanban_wakes")
 async def test_kanban_wake_into_a_local_chat_opens_an_idle_classic_cli_turn(tmp_path, monkeypatch):
     task_id, [notification] = await _kanban_wakes_into_a_local_chat(tmp_path, monkeypatch)
     assert notification.display_text == f'[kanban] Task {task_id} completed.'
@@ -79,6 +80,7 @@ async def test_kanban_wake_into_a_local_chat_opens_an_idle_classic_cli_turn(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("settled_kanban_wakes")
 async def test_each_kanban_wake_of_a_split_batch_names_its_own_receipt(tmp_path, monkeypatch):
     from gateway import warning_notifications
     monkeypatch.setattr(warning_notifications, 'warning_notifications_enabled', lambda *_a, **_k: False)

@@ -242,6 +242,7 @@ def _await_foreground_discovery(manager, timeout: float = 30.0) -> bool:
 
 def _callback_identity(cb: Callable) -> str:
     """An attributable callback label without inspecting its arguments or instance state."""
+    cb = _unwrap_callback(cb)
     module = getattr(cb, "__module__", type(cb).__module__)
     name = getattr(cb, "__qualname__", type(cb).__qualname__)
     return f"{module}.{name} [pid={os.getpid()}]"
@@ -546,6 +547,14 @@ class PluginDispatchMixin:
             )
         return _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
 
+    def _skipped_hook_block_message(self, hook_name: str, cb: Callable, reason: str) -> str:
+        if hook_name == "pre_tool_call" and reason in {"callback_timeout", "callback_already_running"}:
+            return self._pre_tool_call_timeout_block_message(hook_name, cb)
+        message = _fail_closed_block_message(hook_name, reason)
+        if owner := self._tracked_hook_owner(hook_name, cb):
+            message += f" (plugin '{owner}')"
+        return message
+
     def _run_hook_callbacks(self, hook_name: str, callbacks: Any, kwargs: dict[str, Any],
                             failed: Optional[list] = None) -> list[Any]:
         """:meth:`invoke_hook`'s loop over ``callbacks``; each one that raised or timed out is
@@ -581,11 +590,8 @@ class PluginDispatchMixin:
                         if failed is not None:
                             failed.append(cb)
                         if cb_fail_closed:  # policy hook: fail closed with a block directive
-                            results.append({"action": "block",
-                                            "message": (self._pre_tool_call_timeout_block_message(hook_name, cb)
-                                                        if hook_name == "pre_tool_call" and ret.reason in
-                                                        {"callback_timeout", "callback_already_running"} else
-                                                        _fail_closed_block_message(hook_name, ret.reason))})
+                            message = self._skipped_hook_block_message(hook_name, cb, ret.reason)
+                            results.append({"action": "block", "message": message})
                         continue
                 else:
                     ret = self._invoke_hook_callback(cb, kwargs)
@@ -637,6 +643,8 @@ class PluginDispatchMixin:
         under the same lock as completion, including workers not constructed/started yet.
         """
         callback_name = _callback_identity(cb)
+        if owner := self._tracked_hook_owner(hook_name, cb):
+            callback_name += f" (plugin '{owner}')"
         callback_key = (hook_name, id(cb))
         token = object()
         # Independent inserts on different boards can overlap without a session or tool call ID.

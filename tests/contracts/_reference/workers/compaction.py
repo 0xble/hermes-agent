@@ -7,6 +7,7 @@ Reference limits: an append's compression lock holder is accepted and checked bu
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
@@ -141,7 +142,7 @@ def _check_publication(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _move_automation(meta: dict[str, str], parent: str, child: str) -> None:
-    """Live state moves to the child unless the child has its own (a cleared heartbeat there may be replaced); the parent's copy is marked cleared. Both are written through the state class, so each holds every field of its ``to_json``."""
+    """Live state moves to the child unless the child has its own (a cleared heartbeat there may be replaced); the parent's copy is marked cleared. Preserve producer fields that the shared state classes do not yet recognize."""
     for family, state_type in _AUTOMATION:
         old_key, new_key = f"{family}:{parent}", f"{family}:{child}"
         if old_key not in meta:
@@ -151,9 +152,8 @@ def _move_automation(meta: dict[str, str], parent: str, child: str) -> None:
             continue
         if new_key in meta and (family != "heartbeat" or state_type.from_json(meta[new_key]).status != "cleared"):
             continue
-        meta[new_key] = state.to_json()
-        state.status = "cleared"
-        meta[old_key] = state.to_json()
+        meta[new_key] = meta[old_key]
+        meta[old_key] = json.dumps({**json.loads(meta[old_key]), "status": "cleared"}, ensure_ascii=False)
 
 
 def _publish(step: Step, payload: dict[str, Any]) -> dict[str, Any]:

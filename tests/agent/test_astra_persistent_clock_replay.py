@@ -218,6 +218,6 @@ def test_codex_summary_attempt_downgrades_persistent(monkeypatch):
                                                       "summary": "auto"}},
         _interruptible_api_call=lambda kw: sent.update(kw) or NS(),
     )
-    monkeypatch.setattr(cch, "_summary_text", lambda agent, resp, **k: "summary")
+    monkeypatch.setattr(cch, "_summary_text", lambda agent, resp, started, **k: "summary")
     assert cch._codex_summary_attempt(agent, [], "rid")(0) == "summary"
     assert sent["reasoning"] == {"summary": "auto", "effort": "max"} and "tools" not in sent

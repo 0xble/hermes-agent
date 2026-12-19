@@ -79,8 +79,9 @@ def test_gateway_passes_a_profile_gate_to_the_cron_ticker(tmp_path, monkeypatch)
     from cron import scheduler_thread
 
     monkeypatch.setattr(scheduler_thread, "SupervisedTickerThread", _Thread)
-    monkeypatch.setattr(gw_run, "_start_gateway_housekeeping_thread", lambda *_a, **_k: None,
-                        raising=False)
+    from gateway.runtime_ownership import process_ownership
+    writers = []
+    monkeypatch.setattr(process_ownership, "start_writer", writers.append)
 
     runner = types.SimpleNamespace(
         config={}, adapters={}, _profile_adapters=None, _primary_profile_name="default",
@@ -90,6 +91,7 @@ def test_gateway_passes_a_profile_gate_to_the_cron_ticker(tmp_path, monkeypatch)
         return gw_run._start_gateway_start_cron_and_housekeeping(runner)
 
     asyncio.run(_go())
+    assert any(isinstance(thread, _Thread) for thread in writers)
 
     gate = captured.get("profile_gate")
     assert callable(gate), "the gateway must pass a profile_gate to the cron ticker"

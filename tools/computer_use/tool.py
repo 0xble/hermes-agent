@@ -28,6 +28,7 @@ from agent.image_eviction_policy import image_dimensions_from_bytes
 from tools.computer_use.backend import ActionResult, CaptureResult, ComputerUseBackend, UIElement
 from tools.nodes import Node
 from tools.computer_use.cua_backend_parse import _positive_int
+from tools.computer_use.node_routing import cache_key, current_node, handle_on_node, owns_remote_key
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +161,6 @@ def _reset_screenshot_dedup(session_id: Optional[_CacheKey] = None) -> None:
 def reset_screenshot_dedup(session_id: str) -> None:
     """Compaction boundary hook (mirrors ``reset_file_dedup``): the summary may have dropped the frame an
     "unchanged" note would point at, so the next capture of this session must deliver pixels again."""
-    from tools.computer_use.node_routing import owns_remote_key
     _reset_screenshot_dedup(_scoped_sid(session_id))
     with _screenshot_dedup_lock:
         for key in list(_last_screenshot_state):
@@ -196,7 +196,6 @@ def _cua_permission_mode(session_id: str) -> str:
     return configured
 
 def _new_backend(permission_mode: str) -> ComputerUseBackend:
-    from tools.computer_use.node_routing import current_node
     if node := current_node():
         from tools.computer_use.ssh_backend import SSHCuaDriverBackend
         return SSHCuaDriverBackend(node, permission_mode=permission_mode)
@@ -308,7 +307,6 @@ def _scoped_sid(session_id: str, device_task: Optional[str] = None) -> _CacheKey
     Every cache path — lookup, install, release — goes through this, so release finds what lookup made."""
     from hermes_constants import get_hermes_home_override, hermes_home_key
     sid = str(session_id or "")
-    from tools.computer_use.node_routing import cache_key
     local_sid = sid + (f"#{device_task}" if device_task else "")
     local_key = local_sid if get_hermes_home_override() is None else f"{local_sid}@{hermes_home_key()}"
     return cache_key(sid, local_key)
@@ -392,7 +390,6 @@ def release_computer_use_session(session_id: str) -> bool:
     grants are not touched here: they live in the shared store and die with ``approval.gate.clear_session``."""
     sid = _scoped_sid(session_id)
     _reset_screenshot_dedup(sid)  # the next capture of a re-created session must deliver pixels
-    from tools.computer_use.node_routing import owns_remote_key
     # The session's backends on the user's computer (``#<device task>`` keys) go with it.
     head, _, scope = (sid if isinstance(sid, str) else "").partition("@")
     with _backend_lock:
@@ -430,11 +427,20 @@ def _shutdown_backend_atexit() -> None:
 
 # ── Dispatch ────────────────────────────────────────────────────────────────
 def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
-    from tools.computer_use.node_routing import handle_on_node
-    return handle_on_node(args, _handle_computer_use, **kwargs)
+    # health: allow PLC0415 -- the device binding reaches terminal_tool's POSIX-only chain; computer_use import stays light
+    from tools.user_device.binding import device_task_for
+
+    # An authorized Desktop app call already has a destination. The node
+    # default applies only to calls without that binding.
+    if device_task := device_task_for(kwargs.get("task_id")):
+        if args.get("node") is not None or current_node() is not None:
+            return json.dumps({"ok": False, "code": "conflicting_targets",
+                               "error": 'Choose either device="user" or a named node.'})
+        return _handle_computer_use(args, device_task=device_task, **kwargs)
+    return handle_on_node(args, _handle_computer_use, device_task=None, **kwargs)
 
 
-def _handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
+def _handle_computer_use(args: dict[str, Any], *, device_task: Optional[str], **kwargs) -> Any:
     """Main entry point (tools.registry): a JSON string (text-only) or a dict marked `_multimodal`. Order: hard
     blocks (_reject_unsafe) -> approval scopes (destructive action, then 'bring_to_front' — persistent focus is a
     separate visible side effect with its own scope) -> backend -> dispatch under the session call lock."""
@@ -447,12 +453,7 @@ def _handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     from bots.desktop.runtime import ensure_started_for_tool as _bd_ensure_started
     def _refused(e: Exception) -> str:
         return json.dumps({"ok": False, "action": action, "code": "human_has_control", "error": str(e)})
-    from tools.computer_use.node_routing import current_node
-    # health: allow PLC0415 -- the device binding reaches terminal_tool's POSIX-only chain; computer_use import stays light
-    from tools.user_device.binding import device_task_for
-    # A node call drives that node's screen, device="user" the user's own: this machine's Bot Desktop lease and
-    # screen say nothing about either.
-    device_task = None if current_node() is not None else device_task_for(kwargs.get("task_id"))
+    # Neither a bound device nor a named node uses this machine's Bot Desktop.
     local_desktop = current_node() is None and not device_task
     try:
         admitted = _bd_lease.assert_agent_may_act() if local_desktop else None
@@ -523,7 +524,6 @@ def _request_approval(action: str, args: dict[str, Any]) -> Optional[str]:
     from approval.gate import _run_approval_gate
 
     mode = "foreground" if args.get("delivery_mode") == "foreground" else "background"
-    from tools.computer_use.node_routing import current_node
     target = current_node()
     suffix = f" on node {target.name}" if target else ""
     description = f"Allow computer_use to perform `{action}`{suffix}?"

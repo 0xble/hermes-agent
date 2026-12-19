@@ -60,7 +60,8 @@ def test_anthropic_review_parity_is_bound_to_the_voice_runtime(changed):
     parent = SimpleNamespace(
         provider="anthropic", model="claude-sonnet-5-5", base_url="https://api.anthropic.com",
         api_mode="anthropic_messages", reasoning_config={"enabled": False},
-        _voice_route_state={"reasoning_config": {"enabled": True, "effort": "high"}},
+        _voice_route_state={"reasoning_config": {"enabled": True, "effort": "high"},
+                            "reasoning_override": None, "_pre_fallback_reasoning_override": None},
         _turn_received_provider_response=True,
     )
     voice = build_anthropic_kwargs(parent.model, [{"role": "user", "content": "voice"}], None,
@@ -175,7 +176,8 @@ def test_unmatched_voice_turn_leaves_review_on_session_effort(turn):
     parent = SimpleNamespace(
         provider="custom", model="fallback-model", base_url="http://fallback.invalid/v1",
         api_mode="chat_completions", reasoning_config={"enabled": False},
-        _voice_route_state={"reasoning_config": {"enabled": True, "effort": "high"}},
+        _voice_route_state={"reasoning_config": {"enabled": True, "effort": "high"},
+                            "reasoning_override": None, "_pre_fallback_reasoning_override": None},
         _turn_received_provider_response=turn != "no_response", _fallback_activated=turn == "fallback",
     )
     end_voice_turn_route(parent)

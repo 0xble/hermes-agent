@@ -754,82 +754,6 @@ class GatewayNotificationsMixin(
         except RuntimeError:
             logger.debug("Skipping update notification watcher: no running event loop")
 
-    @classmethod
-    def _update_paths(cls) -> GatewayNotificationsMixin._UpdatePaths:
-        from gateway.run import _hermes_home
-        return cls._UpdatePaths(
-            pending=_hermes_home / ".update_pending.json",
-            claimed=_hermes_home / ".update_pending.claimed.json", output=_hermes_home / ".update_output.txt",
-            exit_code=_hermes_home / ".update_exit_code",
-            prompt=_hermes_home / ".update_prompt.json", response=_hermes_home / ".update_response",
-        )
-
-    @staticmethod
-    def _marker_profile(data: dict) -> Optional[str]:
-        """Owning profile of a persisted restart/update marker: explicit ``profile``, else the
-        ``agent:<profile>:`` lane of its ``session_key`` (markers written before ``profile`` was
-        persisted); ``None`` = default profile."""
-        profile = str(data.get("profile") or "").strip()
-        if profile:
-            return profile
-        from gateway.session import profile_from_session_key_namespace
-        parts = str(data.get("session_key") or "").split(":")
-        if len(parts) >= 5 and parts[0] == "agent" and parts[1] not in ("main", ""):
-            return profile_from_session_key_namespace(parts[1])
-        return None
-
-    @staticmethod
-    def _marker_age_seconds(data: dict) -> Optional[float]:
-        """Age of a persisted update marker, from the ``timestamp`` stamped by its writer.
-
-        ``None`` when the marker carries no parseable stamp — the field is absent on markers
-        written before it existed, and callers keep the old retry behavior rather than guess.
-        """
-        raw = str(data.get("timestamp") or "").strip()
-        if not raw:
-            return None
-        try:
-            stamped = datetime.fromisoformat(raw)
-        except ValueError:
-            return None
-        # The writer stamps a naive local ``datetime.now()``; tolerate a tz-aware one too.
-        now = datetime.now(stamped.tzinfo) if stamped.tzinfo else datetime.now()
-        return (now - stamped).total_seconds()
-
-    def _resolve_update_target(self, paths: _UpdatePaths) -> Optional[_UpdateTarget]:
-        """Resolve adapter/chat/session for update watcher messages from the pending marker."""
-        for path in (paths.claimed, paths.pending):
-            if not path.exists():
-                continue
-            with suppress(Exception):
-                pending = json.loads(path.read_text(encoding="utf-8-sig"))
-                platform_str = pending.get("platform")
-                chat_id = pending.get("chat_id")
-                session_key = pending.get("session_key")
-                if not (platform_str and chat_id):
-                    continue  # BASE: an incomplete marker falls through to the next path, not "unresolved"
-                platform = Platform(platform_str)
-                # The requester's OWN profile bot (marker ``profile``, else the ``agent:<profile>:`` key
-                # lane); a bare self.adapters lookup is the default bot under multiplex.
-                profile = self._marker_profile(pending)
-                adapter = self._authorization_adapter(platform, profile)
-                if not adapter:
-                    return None
-                metadata = self._pending_marker_metadata(platform, chat_id, pending, adapter)
-                # Fallback session key if not stored (old pending files)
-                return self._UpdateTarget(
-                    adapter, chat_id, session_key or f"{platform_str}:{chat_id}", metadata, platform,
-                    resolve_adapter=lambda: self._authorization_adapter(platform, profile),
-                )
-        return None
-
-    def _pending_marker_metadata(self, platform, chat_id, data: dict, adapter):
-        """Thread metadata for a persisted update/restart marker (thread_id/chat_type/message_id keys)."""
-        return self._thread_metadata_for_target(
-            platform, chat_id, data.get("thread_id"), chat_type=data.get("chat_type"),
-            reply_to_message_id=data.get("message_id"), adapter=adapter,
-        )
-
     @staticmethod
     def _current_update(paths: _UpdatePaths, original: dict) -> Optional[tuple[Path, dict]]:
         """A notice must not adopt state belonging to a later admission."""
@@ -1152,7 +1076,7 @@ class GatewayNotificationsMixin(
         age = self._marker_age_seconds(pending)
         if age is None or age <= _UPDATE_NOTIFY_MAX_ADAPTER_WAIT_SECONDS:
             return False
-        if platform is not None and self._authorization_adapter(platform, self._marker_profile(pending)):
+        if platform is not None and self._authorization_adapter(platform, self._marker_bot_profile(pending)):
             return False
         if not self._clear_update_markers(paths, pending.get("session_key"), pending):
             return False

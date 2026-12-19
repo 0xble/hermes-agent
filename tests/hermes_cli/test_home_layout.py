@@ -223,6 +223,11 @@ def test_initialize_creates_skeleton_and_refuses_tombstoned_profile(tmp_path, mo
     """Explicit initialize() creates REQUIRED_SUBDIRS and refuses deleted named profiles."""
     root = tmp_path / "root"
     root.mkdir()
+    # Container mounts intentionally retain their host's modes. Exercise
+    # owner-only permissions on an ordinary unmanaged home, even in Docker CI.
+    for key in ("HERMES_CONTAINER", "HERMES_SKIP_CHMOD", "HERMES_HOME_MODE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("hermes_constants._detect_container", lambda: False)
     monkeypatch.setenv("HERMES_HOME", str(root))
 
     root_layout = HomeLayout.for_home(root)

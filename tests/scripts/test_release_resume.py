@@ -7,8 +7,7 @@ import subprocess
 
 import pytest
 
-from scripts.releases import lanes as lane_set, resume, sequencer, stable
-from scripts.releases.workflow_jobs import ROOT, WORKFLOWS
+from scripts.releases import lanes as lane_set, resume, sequencer, stable, workflow_jobs
 
 COMMIT = "a" * 40
 OTHER = "b" * 40
@@ -91,7 +90,7 @@ def test_a_chained_retry_reads_a_reused_job_from_the_run_that_ran_it():
 
 
 def test_job_names_come_from_the_checked_in_workflow():
-    names = resume.job_names((WORKFLOWS / ROOT).read_text(encoding="utf-8-sig"))
+    names = resume.job_names((workflow_jobs.WORKFLOWS / workflow_jobs.ROOT).read_text(encoding="utf-8-sig"))
     assert names["ci"] == "Full CI pipeline"
     assert names["smoke-darwin-arm64"] == "Smoke macOS arm64 dmg/zip"
     assert names["nix"] == "nix"

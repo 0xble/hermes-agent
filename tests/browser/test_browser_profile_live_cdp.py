@@ -21,7 +21,10 @@ def profiles(tmp_path, monkeypatch):
     b.mkdir()
     (b / "config.yaml").write_text("browser:\n  cdp_url: ws://b.invalid/devtools/browser/PROFILE-B\n")
     monkeypatch.delenv("BROWSER_CDP_URL", raising=False)
-    monkeypatch.setattr(bt_cdp, "_live_overrides", {})
+    from browser import session_cdp
+
+    monkeypatch.setattr(session_cdp, "_live_overrides", {})
+    monkeypatch.setattr(session_cdp, "_live_generations", {})
     return a, b
 
 

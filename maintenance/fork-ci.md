@@ -8,6 +8,16 @@ The cross-surface prompt-prefix journey runs in its own file so the default 300-
 
 Contract tests: `tests/e2e/core/history/test_prefix_stability.py`, `tests/e2e/core/history/test_prefix_stability_surface_switch.py`.
 
+## Portable release checks
+
+Use the pinned release as the reference for upstream Node warnings during a sync. The first parent also contains fork changes, so it cannot identify which diagnostics the release already emitted. Outside a release sync the normal comparison still applies.
+
+The Linux release checks require Git and OpenSSH. Use the same pinned Node image and Debian packages for the merge batch and nightly run. A minimal container with a systemctl executable but no bus must be able to start a local conversation without contacting a service manager. Keep probing when a user or system bus is available.
+
+The upstream boundary check counts optional interfaces in addition to imports. Inspect new sites, remove speculative retries and record remaining integration points in the PR before updating the counts. A callback raising TypeError must never cause a second delivery.
+
+Contract tests: `tests/hermes_cli/test_gateway.py`, `tests/e2e/core/upgrade/test_fresh_process_entrypoints.py`, `tests/scripts/test_boundary_lint.py`.
+
 ## Reset cleanup fixture scope
 
 The reset resource-cleanup probe has a cached agent but no persisted old

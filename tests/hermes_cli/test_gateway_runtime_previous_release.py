@@ -114,6 +114,10 @@ def test_default_plugins_spawn_install_survives_v0236_subprocess_compat(tmp_path
     spawned: list[list[str]] = []
     monkeypatch.setattr(default_plugins, "_popen_detached", lambda argv: spawned.append(list(argv)) or object())
 
+    monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
+    assert default_plugins.spawn_install() is False
+    assert spawned == []
+    monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "0")
     assert default_plugins.spawn_install() is True
     assert len(spawned) == 1
 

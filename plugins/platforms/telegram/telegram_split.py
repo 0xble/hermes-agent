@@ -88,8 +88,7 @@ def quotable_text(text: str, *, mdv2: bool = False) -> str:
 
 def _strip_mdv2(text: str) -> str:
     """Strip MarkdownV2 escapes and formatting markers for the plain-text fallback."""
-    from gateway.copy_blocks import protect_inline_copy_bodies, restore_inline_copy_bodies
-    from .copy_quotes import protect_quote_fallback
+    from .copy_quotes import protect_inline_copy_bodies, protect_quote_fallback, restore_inline_copy_bodies
 
     text, bodies = protect_inline_copy_bodies(text)
     text, quote_bodies = protect_quote_fallback(text)

@@ -1,14 +1,15 @@
-"""A thread that already holds a pooled reader searches without a search permit; every other search on a writable
-WAL handle waits for one, however long the searches holding them run."""
-
-import threading
+"""The file's bounded search queue reserves capacity for ordinary reads, including across holders."""
+from concurrent.futures import ThreadPoolExecutor
+import sqlite3
 
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store import search_runtime as runtime
 from persistence.sqlite.conversation._store.messages import append_message
 from persistence.sqlite.conversation._store.search import search_messages
 from persistence.sqlite.conversation._store.sessions import create_session
+from tests.waiting import wait_until
 
 
 def _store(tmp_path, **kw):
@@ -18,70 +19,54 @@ def _store(tmp_path, **kw):
     return holder
 
 
-def _take_every_search_permit(holder):
-    permits = holder._read_budget.search_permits
-    taken = 0
-    while permits.acquire(blocking=False):
-        taken += 1
-    return permits, taken
-
-
 @pytest.mark.requires_wal
-def test_a_search_on_a_thread_holding_a_reader_is_not_admitted_again(tmp_path):
+def test_nested_search_reuses_the_outer_reader_without_another_slot(tmp_path, monkeypatch):
     holder = _store(tmp_path)
-    permits, taken = _take_every_search_permit(holder)
+    monkeypatch.setattr(runtime, "_MAX_ACTIVE_SEARCHES", 1)
+    monkeypatch.setattr(runtime, "_READER_WAIT_S", 0)
     try:
-        result = []
-        done = threading.Event()
-
-        def nested_search():
+        with runtime.search_operation(holder) as outer:
+            assert runtime.active_searches(holder) == 1
             with holder._read_ctx():
-                result.append(search_messages(holder, "needle"))
-            done.set()
-
-        threading.Thread(target=nested_search, daemon=True).start()
-        assert done.wait(5), "a search reusing the thread's reader must not wait for a search permit"
-        assert result[0][0]["session_id"] == "s1"
+                assert search_messages(holder, "needle")[0]["session_id"] == "s1"
+                assert runtime.current_search(holder) is outer
+        assert runtime.active_searches(holder) == 0
     finally:
-        for _ in range(taken):
-            permits.release()
         holder.close()
 
 
 @pytest.mark.requires_wal
-def test_a_search_waits_for_a_permit_with_no_deadline(tmp_path, monkeypatch):
-    """Long searches outlast any read patience (#161937 reports 5 to 30 s), so the wait for a permit has no deadline:
-    a search that went ahead without one could take the last reader and put the next read on the writer."""
-    holder = _store(tmp_path, read_patience_s=0.2)
-    permits, taken = _take_every_search_permit(holder)
-    waiting = threading.Event()
-    acquires = []
-
-    class _RecordingPermits:
-        def __enter__(self):
-            acquires.append("blocking, no timeout")
-            waiting.set()
-            permits.acquire()
-            return self
-
-        def __exit__(self, *exc):
-            permits.release()
-            return False
-
-    monkeypatch.setattr(holder._read_budget, "search_permits", _RecordingPermits())
+@pytest.mark.parametrize("read_only", [False, True])
+def test_search_waits_for_another_holder_and_never_falls_back_to_the_writer(tmp_path, monkeypatch, read_only):
+    holder = _store(tmp_path)
+    other = StoreHolder(holder.db_path, read_only=read_only)
+    monkeypatch.setattr(runtime, "_MAX_ACTIVE_SEARCHES", 1)
+    queue = runtime._queue_for(holder)
     try:
-        done = threading.Event()
-        result = []
-        threading.Thread(target=lambda: (result.append(search_messages(holder, "needle")), done.set()),
-                         daemon=True).start()
-        assert waiting.wait(5), "the search never asked for a permit"
-        assert acquires == ["blocking, no timeout"]
-        assert not done.is_set(), "every permit is taken, so the search cannot have run"
-        permits.release()
-        taken -= 1
-        assert done.wait(5)
-        assert result[0][0]["session_id"] == "s1"
+        assert runtime._queue_for(other) is queue
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with runtime.search_operation(holder):
+                future = pool.submit(search_messages, other, "needle")
+                wait_until(lambda: len(queue.waiters) == 1, timeout=3, what="search waiting for admission")
+                assert not future.done() and queue.active == 1
+            assert future.result(timeout=5)[0]["session_id"] == "s1"
+        assert not queue.waiters and queue.active == 0
     finally:
-        for _ in range(taken):
-            permits.release()
+        other.close()
+        holder.close()
+
+
+@pytest.mark.requires_wal
+def test_search_admission_expires_without_taking_an_ordinary_reader(tmp_path, monkeypatch):
+    holder = _store(tmp_path)
+    monkeypatch.setattr(runtime, "_MAX_ACTIVE_SEARCHES", 1)
+    monkeypatch.setattr(runtime, "_READER_WAIT_S", 0.05)
+    queue = runtime._queue_for(holder)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool, runtime.search_operation(holder):
+            with pytest.raises(sqlite3.OperationalError, match="queue wait expired"):
+                pool.submit(search_messages, holder, "needle").result(timeout=3)
+            assert queue.active == 1 and not queue.waiters
+        assert search_messages(holder, "needle")[0]["session_id"] == "s1"
+    finally:
         holder.close()

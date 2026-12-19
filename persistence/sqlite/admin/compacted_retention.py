@@ -16,7 +16,7 @@ from ..conversation._store.sessions import _LINEAGE_CTE_SQL
 from .prune_budget import PruneBudget, PruneBudgetExpired, prune_budget, prune_sql, run_prune_write
 from .prune_pacing import PruneInProgressError, PrunePacer, prune_pass
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("hermes_state")
 _PROGRESS = "sessions.compacted_history_retention.v1"
 _AGE_S = 14 * 86400
 _INTERVAL_S = 7 * 86400

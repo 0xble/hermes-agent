@@ -57,7 +57,6 @@ async def test_relay_registration_precedes_relay_adapter_prefilter(monkeypatch, 
     monkeypatch.setattr(GatewayRunner, "_start_secondary_profiles", _async_return_one_pair)
     monkeypatch.setattr(GatewayRunner, "_start_handle_no_connections", lambda self, *args: False)
     monkeypatch.setattr(GatewayRunner, "_start_prime_session_db_after_ready", _async_noop)
-    monkeypatch.setattr(GatewayRunner, "_wire_teams_pipeline_runtime", lambda self: None)
     monkeypatch.setattr(GatewayRunner, "_install_plugin_message_injector", lambda self: None)
     monkeypatch.setattr(GatewayRunner, "_update_runtime_status", lambda self, *args: None)
     monkeypatch.setattr(GatewayRunner, "_start_finish_wiring", _async_noop)

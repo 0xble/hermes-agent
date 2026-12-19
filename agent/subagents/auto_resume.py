@@ -47,7 +47,7 @@ EXPIRED = "gave up: its record expired (delegation.resumable_ttl_hours) before i
 # A continue refused for one of these reasons ran nothing and can succeed on a later tick: the attempt is refunded.
 # A depth-limit refusal is not one: the child's depth does not change between ticks.
 _TRANSIENT_REFUSALS = ("still running", "being continued", "still stopping", "paused", "capacity", CANCELLED,
-                       STAND_IN_FAILED)
+                       "the background pool could not take it", STAND_IN_FAILED)
 # A give-up's completion is built from its unit row and lands only while that row is unchanged; a row that moved is
 # read again.
 _ROUTE_TRIES = 8

@@ -66,10 +66,17 @@ def test_gateway_apply_reasoning_refuses_persistent_off_astra(monkeypatch):
     import gateway.session_setting_commands as ssc
     monkeypatch.setattr(ssc, "local_live_for_route", lambda *a, **k: None)
     pins = []
-    runner._set_session_reasoning_override = lambda key, v: pins.append(v)
-    runner._evict_cached_agent = lambda key: None
+    agent = SimpleNamespace()
+
+    def pin(key, value, *, scope, persist):
+        assert (key, scope, persist) == ("k", None, True)
+        pins.append(value)
+
+    runner._set_session_reasoning_override = pin
+    runner._live_agent_for_session_control = lambda key: agent
     reply = runner._apply_reasoning_selection("k", "telegram", "persistent")
     assert "GPT-6.3 Astra" in reply and pins == []
     route["r"] = ("openai-codex", "gpt-6.3-astra", "auto", None)
     runner._apply_reasoning_selection("k", "telegram", "persistent")
     assert pins == [{"enabled": True, "effort": "persistent"}]
+    assert agent.reasoning_override == agent.reasoning_config == pins[0]

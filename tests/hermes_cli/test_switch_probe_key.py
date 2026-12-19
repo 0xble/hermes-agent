@@ -32,7 +32,7 @@ def test_gateway_preflight_probe_never_sends_the_old_key_to_the_new_host(monkeyp
     agent = SimpleNamespace(compression_enabled=True, api_key="old-key", base_url=A, _custom_providers=None,
                             context_compressor=SimpleNamespace(context_length=200_000))
     result = SimpleNamespace(success=True, new_model="mb", target_provider="custom", base_url=B, api_key="",
-                             model_info=None, warning_message="")
+                             api_mode="chat_completions", model_info=None, warning_message="")
     guard.merge_preflight_compression_warning(result, agent=agent, messages=[])
     assert seen == {"base_url": B, "api_key": ""}
 

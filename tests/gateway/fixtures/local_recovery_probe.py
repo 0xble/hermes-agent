@@ -66,7 +66,8 @@ def child_env():
     # selected CI venv can install optional audio extras during a voice-routing RPC, while
     # a foreign developer/test interpreter refuses that sync and hides the escaped install.
     runtime = _child_socket_dirs.enter_context(short_socket_dir('hermes-gw-' + 'x' * 16 + '.sock'))
-    return hermes_child_env(CHILD_ENV_KEYS, TMPDIR=str(runtime), XDG_RUNTIME_DIR=str(runtime))
+    return hermes_child_env(CHILD_ENV_KEYS, TMPDIR=str(runtime), XDG_RUNTIME_DIR=str(runtime),
+                            HERMES_DISABLE_LAZY_INSTALLS="1")
 
 
 

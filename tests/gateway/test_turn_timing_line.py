@@ -73,7 +73,8 @@ async def test_an_admission_ending_early_leaves_no_trace_in_the_drain_task(monke
     unwound, so the drain task's next row never inherits it."""
     from gateway import session_completion_notes, session_ingress
 
-    async def noted(*_args):
+    async def noted(*_args, re_offer):
+        assert re_offer is False
         return "noted"
 
     monkeypatch.setattr(session_completion_notes, "note_if_unviewed", noted)

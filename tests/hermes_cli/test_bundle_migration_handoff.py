@@ -14,6 +14,8 @@ from tests.hermes_cli.bundle_migration_test_support import (
     _seed_hermes_home,
 )
 
+pytestmark = pytest.mark.usefixtures("isolated_machine_home")
+
 
 def test_failed_service_removal_or_reregister_preserves_checkout_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -153,7 +155,7 @@ def test_macos_launchd_osascript_jxa_wrapper_is_discovered_and_respects_boundari
 ) -> None:
     import plistlib
     import shutil
-    from hermes_cli.gateway_launchd import launchd_program_arguments
+    from hermes_cli.gateway_launchd_runtime import launchd_program_arguments
 
     fake_home, hermes_home = _seed_hermes_home(tmp_path, monkeypatch)
     bundle_root = _fake_bundle_root(tmp_path)

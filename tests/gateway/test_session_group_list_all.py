@@ -11,6 +11,7 @@ from gateway.session_controls import AuthorityConnection
 from persistence.core.errors import StoreUnavailable
 from persistence.gateway.hosted_rooms import HostedOwnerClaim
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.fixture
@@ -66,7 +67,7 @@ def test_profile_bound_socket_cannot_list_the_host(group_host):
 
 def test_listing_does_not_disclose_unclaimed_or_foreign_rooms(group_host):
     primary, sibling = group_host
-    epoch = sibling.persistence.runtime.begin_epoch(instance_id=sibling.instance_id)
+    epoch = begin_runtime_epoch(sibling.persistence, instance_id=sibling.instance_id)
     subject = principal_subject({'user_id': 'reader'})
     _room(sibling, 'mine', owner=HostedOwnerClaim(epoch=epoch, actor=subject, rule=None))
     _room(sibling, 'foreign', owner=HostedOwnerClaim(epoch=epoch, actor='another-owner', rule=None))

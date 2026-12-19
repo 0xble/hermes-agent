@@ -225,24 +225,9 @@ class CLIInitMixin:
         _model_config = CLI_CONFIG["model"]
         # A dict-valued default carries its own provider, which must feed requested_provider
         # instead of being replaced by the merged model.provider (typically "auto").
-        # Upstream alias labels resolve through the shared default route so
-        # startup never treats the reference itself as a model id.
-        from hermes_cli.model_alias_runtime import resolve_default_route
-        from hermes_cli.model_alias_runtime import ModelAliasError
-
-        _route = None
-        try:
-            _route = resolve_default_route(CLI_CONFIG)
-        except ModelAliasError:
-            _route = None
-        if _route is not None and _route.name and _route.model:
-            _config_model, _nested_provider = _route.model, _route.provider
-            if _nested_provider and _nested_provider != _model_config.get("provider"):
-                _model_config["provider"] = _nested_provider
-        else:
-            _config_model, _nested_provider = _split_model_config_default(
-                _model_config.get("default") or _model_config.get("model") or ""
-            )
+        _config_model, _nested_provider = _split_model_config_default(
+            _model_config.get("default") or _model_config.get("model") or ""
+        )
         # resume must not clobber an explicit -m with the session's stored model.
         self._explicit_model_override = bool(model)
         self.model = model or _config_model or ""
@@ -257,6 +242,7 @@ class CLIInitMixin:
                 current_provider=(provider or _nested_provider or _cfg_provider or ""),
                 user_providers=CLI_CONFIG.get("providers"),
                 custom_providers=CLI_CONFIG.get("custom_providers"),
+                alias_config=None if model else CLI_CONFIG,
             )
             if _startup_route is not None:
                 self.model = _startup_route.model

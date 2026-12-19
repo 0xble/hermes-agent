@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import sys
 import threading
 import time
 from collections.abc import Iterable
@@ -577,6 +578,11 @@ def cleanup_profile_browsers(home_key: str) -> None:
         keys = [key for key, info in bs._active_sessions.items() if info.get("home_key") == home_key]
     for key in keys:
         cleanup_single_session(key)
+
+    # The agent-browser adapter owns task sockets and protected tabs. Its records
+    # require its own close path before either side changes the live endpoint.
+    if legacy := sys.modules.get("tools.browser_tool_lifecycle"):
+        legacy.cleanup_profile_sessions(home_key)
 
     def _stop_supervisors():
         from browser.supervisor import SUPERVISOR_REGISTRY

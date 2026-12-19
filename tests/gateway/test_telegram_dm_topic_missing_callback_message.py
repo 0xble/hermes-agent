@@ -21,7 +21,7 @@ def adapter(monkeypatch):
     monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", f"{USER},55555")
     # Real keyboard shapes (the gateway telegram mock's markup has no inline_keyboard rows).
     monkeypatch.setattr("plugins.platforms.telegram.adapter.InlineKeyboardButton",
-                        lambda text, callback_data: SimpleNamespace(text=text, callback_data=callback_data))
+                        lambda text, callback_data, *, style=None: SimpleNamespace(text=text, callback_data=callback_data, style=style))
     monkeypatch.setattr("plugins.platforms.telegram.adapter.InlineKeyboardMarkup",
                         lambda rows: SimpleNamespace(inline_keyboard=rows))
     a = TelegramAdapter(PlatformConfig(enabled=True, token="t", extra={}))

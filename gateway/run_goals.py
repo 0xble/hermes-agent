@@ -14,7 +14,7 @@ import functools
 import logging
 import time
 import uuid
-from contextlib import nullcontext, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Dict, Optional, cast
 
@@ -104,6 +104,15 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
     """Goal/heartbeat continuation, post-turn hooks and loop-wakeup watcher methods for GatewayRunner."""
 
     # ── /goal — persistent cross-turn goals (Ralph-style loop) ──────────
+    @asynccontextmanager
+    async def _goal_profile_scope(self, source):
+        """Prepare a routed profile off-loop, preserving the Desktop owner during deferred work."""
+        from gateway.session_policy import local_desktop_turn
+
+        async with self._async_profile_scope_for_source(source):
+            with local_desktop_turn(self, source, nullcontext()):
+                yield
+
     def _goal_max_turns_from_config(self) -> int:
         """Configured /goal turn budget. GatewayRunner.config is a GatewayConfig dataclass, so the
         top-level ``goals`` block is only reachable via hermes_cli.config.load_config()."""
@@ -256,7 +265,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
         """Wake each idle watched session once; leave busy sessions' ticks unclaimed."""
         for quick_key, (source, session_id) in list(watch.items()):
             try:
-                with self._profile_scope_for_source(source):
+                async with self._goal_profile_scope(source):
                     await self._heartbeat_poll_watch(watch, quick_key, source, session_id)
             except Exception as exc:
                 logger.debug("heartbeat poll for %s failed: %s", quick_key, exc)
@@ -457,7 +466,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
         async def _deliver() -> None:
             try:
                 # Adapters invoke post-delivery callbacks after the turn's profile scope exits.
-                with self._profile_scope_for_source(source):
+                async with self._goal_profile_scope(source):
                     await self._send_goal_status_notice(source, message, section=section)
             except Exception as exc:
                 logger.warning("goal continuation: status send failed: %s", exc, exc_info=True)
@@ -538,7 +547,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             mgr.pause(reason=_GOAL_STOP_PAUSE_REASON)
             return mgr.state.goal
 
-        with self._profile_scope_for_source(source):
+        async with self._goal_profile_scope(source):
             await self._warm_goals_session_db("goal stop")
             if not is_current():
                 return False
@@ -617,7 +626,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             return
         from hermes_cli.goals import GoalManager
 
-        with self._profile_scope_for_source(source):
+        async with self._goal_profile_scope(source):
             await self._warm_goals_session_db("goal recovery")
             # A warm handle still takes the writer lock for metadata reads/writes.
             max_turns = self._goal_max_turns_from_config()
@@ -826,7 +835,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             token = execution_result.set(captured)
             delivered_token = _post_turn_delivered.set(True)
             try:
-                with self._profile_scope_for_source(source):
+                async with self._goal_profile_scope(source):
                     await self._run_post_turn_hooks(
                         agent_result=agent_result, source=source, is_internal=is_internal, event=event,
                         invalidation_epoch=invalidation_epoch, existing_session_only=deferred)
@@ -867,10 +876,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             await finish()
             return
         delivered = asyncio.Event()
-        try:
-            registered = register(session_key, delivered.set, generation=generation, first=True)
-        except TypeError:  # an adapter double without the ``first`` keyword
-            registered = register(session_key, delivered.set, generation=generation)
+        registered = register(session_key, delivered.set, generation=generation, first=True)
         if registered is not True:
             logger.info("post-turn bookkeeping inline for %s: post-delivery callback not registered",
                         session_key)

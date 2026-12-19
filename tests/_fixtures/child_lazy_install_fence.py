@@ -9,9 +9,9 @@ dependencies and provisions a toolchain under ``HERMES_HOME/tools``. That detach
 the test and writes into the temp home while it is removed (``[Errno 39] Directory not empty``).
 
 Every ``subprocess.Popen`` (``run``, ``check_output`` and asyncio's subprocess transport go through
-it) given an explicit ``env`` without the kill-switch gets the parent's value. A test that has
-lifted the switch in its own process (``monkeypatch.delenv``) is left alone, and a child that must
-fetch for real says so with an explicit value (``HERMES_DISABLE_LAZY_INSTALLS="0"``).
+it) given an explicit ``env`` without the kill-switch gets the parent's value. A missing value still leaves
+the child under PM's pytest ancestry guard. To allow a fetch, set
+``HERMES_DISABLE_LAZY_INSTALLS="0"`` explicitly in the parent or child.
 """
 
 from __future__ import annotations

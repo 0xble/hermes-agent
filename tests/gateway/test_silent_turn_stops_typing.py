@@ -61,7 +61,8 @@ async def test_typing_stops_once_a_silent_turn_returns(monkeypatch, tmp_path, an
     adapter.gateway_runner = runner
     runner._delivery_adapter_for = lambda _source: adapter
     adapter._typing_paused = paused = _CountingPaused(adapter._typing_paused)
-    adapter.typing_refresh_interval = 0.05
+    keep_typing = adapter._keep_typing
+    adapter._keep_typing = lambda chat_id, **kw: keep_typing(chat_id, interval=0.05, **kw)  # fast ticks
     ticks, in_hook, release_hook, release_agent = [], asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def send_typing(chat_id, metadata=None):
@@ -106,7 +107,8 @@ async def test_a_silent_topic_leaves_another_topics_typing_on(monkeypatch, tmp_p
     adapter.gateway_runner = runner
     runner._delivery_adapter_for = lambda _source: adapter
     adapter._typing_paused = paused = _CountingPaused(adapter._typing_paused)
-    adapter.typing_refresh_interval = 0.05
+    keep_typing = adapter._keep_typing
+    adapter._keep_typing = lambda chat_id, **kw: keep_typing(chat_id, interval=0.05, **kw)
     ticks, in_hook, release_hook, release_agent = [], asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def send_typing(chat_id, metadata=None):

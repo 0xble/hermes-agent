@@ -287,7 +287,10 @@ def test_multipart_standalone_failure_queues_every_unsent_part(monkeypatch, gate
 
     monkeypatch.setattr(sd, "_standalone_send", standalone)
     delivery_errors = []
-    assert not sd._deliver_standalone(t, "the report", [], [], delivery_errors, copy_blocks=["first", "second"])
+    # True prevents the caller echoing a report that has landed or is already queued.
+    assert sd._deliver_standalone(t, "the report", [], [], delivery_errors, copy_blocks=["first", "second"])
+    assert sent == ([] if fail_on == "the report" else ["the report"])
+    assert any("queued" in error for error in delivery_errors)
     claimed = dl.sweep_failed_for_runtime("telegram", profile="satellite")
     assert sorted(row["content"] for row in claimed) == sorted(expected)
     assert t.job["_delivery_deferred_targets"] == ["telegram:-100:42"]

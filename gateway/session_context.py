@@ -177,7 +177,7 @@ def preserved_session_context() -> Iterator[None]:
     """Restore an inline caller after a fresh turn clears and rebinds its own scope."""
     from agent.runtime_cwd import reset_session_cwd, scoped_session_cwd, set_session_cwd
 
-    variables = (*_VAR_MAP.values(), _SESSION_ASYNC_DELIVERY, _SESSION_HISTORY_DELIVERY)
+    variables = (*_VAR_MAP.values(), _SESSION_ASYNC_DELIVERY, _SESSION_HISTORY_DELIVERY, _SESSION_TURN_EVENT)
     tokens = [(var, var.set(var.get())) for var in variables]
     cwd_token = set_session_cwd(scoped_session_cwd())
     try:

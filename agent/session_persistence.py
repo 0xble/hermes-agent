@@ -225,6 +225,14 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
     return row
 
 
+def turn_lease_guards(agent) -> dict[str, Any]:
+    """Use the same active lease, if any, for every durable turn write."""
+    return {
+        "turn_lease_holder": getattr(agent, "_active_session_turn_lease_holder", None),
+        "turn_lease_ttl_seconds": getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0,
+    }
+
+
 def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any]) -> int:
     """Carry an end-of-batch rewrite of already-flushed tool results (the turn budget's spill
     stubs) onto their durable rows; returns the rows rewritten.
@@ -250,8 +258,7 @@ def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any
     rows = [(_db_flush_row(agent, {**msg, "content": before}, False), _db_flush_row(agent, msg, False))
             for msg, before in changed]
     from persistence.core.errors import PruneRowUnresolved, TurnLeaseLost
-    lease = dict(turn_lease_holder=getattr(agent, "_active_session_turn_lease_holder", None),
-                 turn_lease_ttl_seconds=getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0)
+    lease = turn_lease_guards(agent)
     try:
         with _persist_lock(agent):
             if store is not None:
@@ -355,10 +362,7 @@ def _db_flush_write(agent, batch_rows: list[dict[str, Any]], batch_msgs: list[di
     if not batch_rows:
         return
     from agent.agent_init_session import agent_interface
-    guards = {
-        "turn_lease_holder": getattr(agent, "_active_session_turn_lease_holder", None),
-        "turn_lease_ttl_seconds": getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0,
-    }
+    guards = turn_lease_guards(agent)
     if (store := agent_interface(agent)) is not None:
         result = store.messages.append_batch(agent.session_id, [_new_message(row) for row in batch_rows], **guards)
         # Stamp each row with the state the write gave it, as the store's own writer stamps the dicts it takes. A

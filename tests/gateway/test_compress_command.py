@@ -701,7 +701,9 @@ async def test_codex_app_server_dispatch_forwards_compaction_trigger(trigger):
     agent = MagicMock()
     agent.context_compressor.compression_count = 0
     agent._compress_context.side_effect = lambda *a, **kw: setattr(agent.context_compressor, "compression_count", 1)
-    runner._resolve_session_agent_runtime = lambda **kw: ("test-model", {"api_mode": "codex_app_server"})
+    runner._resolve_session_agent_runtime_async = AsyncMock(
+        return_value=("test-model", {"api_mode": "codex_app_server"}),
+    )
     runner._cached_agent_for = lambda *a, **kw: agent
 
     await runner._run_manual_compression(_make_source(), entry, history, CompressRequest(), trigger=trigger)

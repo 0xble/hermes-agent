@@ -55,7 +55,7 @@ def main() -> int:
     # git ls-files still names tracked files deleted from the working tree.
     files = [p for p in plain_sources(read_paths(sys.stdin.buffer.read())) if os.path.isfile(p)]
     compile_quietly = functools.partial(compileall.compile_file, quiet=2)
-    with ProcessPoolExecutor() as pool:
+    with ProcessPoolExecutor(max_workers=int(os.environ.get("HERMES_TEST_WORKERS", "4"))) as pool:
         results = list(pool.map(compile_quietly, files, chunksize=64))
     failed = [f for f, ok in zip(files, results) if not ok]
     elapsed = time.monotonic() - started

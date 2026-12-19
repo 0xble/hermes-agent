@@ -48,7 +48,12 @@ def test_owned_spawn_uses_private_pipe_and_marker(monkeypatch, tmp_path):
 def test_reused_runtime_is_never_owned(monkeypatch, tmp_path):
     from hermes_cli import gateway_runtime as runtime
     from hermes_cli.gateway_client_lifetime import ClientGatewayLease
-    ready = runtime.GatewayDiscovery('ready', Mock())
+    endpoint = runtime.GatewayEndpoint(
+        profile_id=str(tmp_path), instance_id="existing", authority_epoch=1,
+        runtime_protocol=1, api_origin="http://127.0.0.1:1",
+        supervisor="none", capabilities=frozenset(),
+    )
+    ready = runtime.GatewayDiscovery("ready", endpoint)
     monkeypatch.setattr(runtime, '_observe_replacing_stale', lambda *a: ready)
     spawn = Mock(side_effect=AssertionError('borrowed runtime must not spawn'))
     monkeypatch.setattr('hermes_cli.gateway_runtime_start.spawn_unmanaged_gateway', spawn)

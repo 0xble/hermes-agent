@@ -35,7 +35,7 @@ describe('PanelRowMenu', () => {
     expect(onSelect).toHaveBeenCalledOnce()
     await waitFor(() => {
       expect(screen.queryByRole('menu')).toBeNull()
-      expect(document.activeElement).toBe(trigger)
+      expect(trigger.ownerDocument.activeElement).toBe(trigger)
     })
   })
 })

@@ -489,7 +489,7 @@ def _normalize_dollar_entities(text: str) -> str:
     HTML-escaped its dollars to dodge LaTeX still reaches the user as ``$``."""
     if "&#" not in text:
         return text
-    from gateway.copy_blocks import map_outside_copy_blocks
+    from .copy_quotes import map_outside_copy_blocks
     return map_outside_copy_blocks(
         text, lambda outside: _RICH_DOLLAR_ENTITY_RE.sub(
             lambda match: "$" if match.group(0).startswith("&#") else match.group(0), outside),
@@ -1676,7 +1676,7 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
     def _rich_content_ok(self, content: str, *, check_size: bool = True) -> bool:
         """Shape checks shared by rich sends and rich drafts (non-blank, no Desktop crash/garble
         shapes, under the cap, async-capable bot)."""
-        from gateway.copy_blocks import protect_inline_copy_bodies
+        from .copy_quotes import protect_inline_copy_bodies
         prose, _ = protect_inline_copy_bodies(content)
         return bool(
             content and content.strip()
@@ -4581,7 +4581,7 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
             if not is_entity_parse_error(fmt_err):
                 raise
             logger.warning(warn_fmt, self.name, _redact_telegram_error_text(fmt_err))
-            from gateway.copy_blocks import render_copy_blocks_inline
+            from .copy_quotes import render_copy_blocks_inline
             await self._edit_text(chat_id, message_id, render_copy_blocks_inline(plain))
         return False
 
@@ -4687,8 +4687,8 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
         # Previews edit in the final's parse mode (#49536): a plain -> MarkdownV2 flip on the same message makes
         # clients draw the old layout over the new text. A rejected preview retries as raw text (nothing lost).
         formatted = self.format_message(content)
-        from gateway.copy_blocks import _has_copy_markers
-        plain = _strip_mdv2(content) if finalize or _has_copy_markers(content) else content
+        from .copy_quotes import has_copy_markers
+        plain = _strip_mdv2(content) if finalize or has_copy_markers(content) else content
         warn = "[%s] MarkdownV2 edit failed, falling back to plain text: %s"
         try:
             await self._edit_markdown_or_plain(chat_id, message_id, formatted, plain, warn)
@@ -4710,7 +4710,7 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
                 truncated = self._truncate_stream_overflow_preview(content)
                 if self._last_overflow_preview.get(_preview_key) == truncated:
                     return SendResult(success=True, message_id=message_id)
-                await self._edit_text(chat_id, message_id, _strip_mdv2(truncated) if _has_copy_markers(truncated) else truncated)
+                await self._edit_text(chat_id, message_id, _strip_mdv2(truncated) if has_copy_markers(truncated) else truncated)
                 self._last_overflow_preview[_preview_key] = truncated
                 return SendResult(success=True, message_id=message_id)
             # Flood control: short waits retry inline; long waits fail immediately so streaming falls back
@@ -4774,8 +4774,8 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
         """Send a continuation, recovering a lost anchor or private topic one constraint at a time.
         Returns the sent message, a flood-cap result, or None."""
         base = {**self._link_preview_kwargs(), **self._notification_kwargs(metadata)}
-        from gateway.copy_blocks import _has_copy_markers, render_copy_blocks_inline
-        has_copy = _has_copy_markers(chunk)
+        from .copy_quotes import has_copy_markers, render_copy_blocks_inline
+        has_copy = has_copy_markers(chunk)
         plain = render_copy_blocks_inline(_strip_mdv2(chunk) if finalize else chunk)
         for use_markdown in (True, False) if (finalize or has_copy) else (False,):
             cooldown = self._send_flood_cooldown_remaining(chat_id)
@@ -4835,8 +4835,8 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
                     chat_id, message_id, _separate_chunk_indicator_from_fence(self.format_message(first_chunk)), _strip_mdv2(first_chunk),
                     "[%s] Overflow split: MarkdownV2 first-chunk edit failed, falling back to plain text: %s")
             else:
-                from gateway.copy_blocks import _has_copy_markers
-                if _has_copy_markers(first_chunk):
+                from .copy_quotes import has_copy_markers
+                if has_copy_markers(first_chunk):
                     await self._edit_markdown_or_plain(
                         chat_id, message_id, self.format_message(first_chunk), _strip_mdv2(first_chunk),
                         "[%s] Copy overflow preview MarkdownV2 rejected, using plain text: %s")
@@ -6075,7 +6075,7 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
 
     @staticmethod
     def _caption_1024(caption: Optional[str]) -> Optional[str]:
-        from gateway.copy_blocks import render_copy_blocks_inline
+        from .copy_quotes import render_copy_blocks_inline
         return render_copy_blocks_inline(caption)[:1024] if caption else None
 
     async def _send_voice_bubble(self, audio_file, chat_id, reply_to, metadata, caption, duration_secs,

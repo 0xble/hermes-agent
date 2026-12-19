@@ -114,9 +114,11 @@ async def test_midstream_steer_starts_a_new_editor_reply(monkeypatch, tmp_path, 
     owner = object.__new__(SessionAuthority)
     owner.epoch, owner.profile_id = 1, "p"
     owner.sessions, owner.executing, owner._api_observers = {"s": live}, {}, {}
+    owner.queued_preemptions = {"a": object()}
     owner.adopt_agent = lambda *args: None
     owner._publish_pending = lambda ref: None
     owner._stamp_claim(SimpleNamespace(session_id="s"), live, {"generation": 1, "admission_id": "a"})
+    assert "a" not in owner.queued_preemptions
     monkeypatch.setattr(TurnRunner, "_approval_owner", (owner, "s", 1))
     runner = _make_runner(LocalSessionAdapter(owner))
     result = await runner._run_agent(message="first", context_prompt="", history=[], source=source,

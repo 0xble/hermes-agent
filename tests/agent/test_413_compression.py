@@ -709,6 +709,7 @@ class TestPreflightCompression:
         """When loaded history exceeds the model's context threshold, compress before API call."""
         agent.compression_enabled = True
         agent.context_compressor.note_usage_less_response()  # provider omits usage: the estimate decides
+        agent.context_compressor.prepared_compaction = None  # exercise inline preflight
         # Set a small context so the history is "oversized", but large enough
         # that the compressed result (2 short messages) fits in a single pass.
         agent.context_compressor.context_length = 2000
@@ -762,6 +763,7 @@ class TestPreflightCompression:
         """LCM-style engines can keep routine automatic preflight maintenance silent."""
         agent.compression_enabled = True
         agent.context_compressor.note_usage_less_response()  # provider omits usage: the estimate decides
+        agent.context_compressor.prepared_compaction = None  # exercise inline preflight
         agent.context_compressor.context_length = 200_000
         agent.context_compressor.threshold_tokens = 100_000
         agent.context_compressor.emit_automatic_compaction_status = False
@@ -807,6 +809,7 @@ class TestPreflightCompression:
         """Plugin engines can replace generic built-in-compressor wording."""
         agent.compression_enabled = True
         agent.context_compressor.note_usage_less_response()  # provider omits usage: the estimate decides
+        agent.context_compressor.prepared_compaction = None  # exercise inline preflight
         agent.context_compressor.context_length = 200_000
         agent.context_compressor.threshold_tokens = 100_000
 
@@ -860,6 +863,7 @@ class TestPreflightCompression:
         rough estimate over threshold with no anchor defers ONE request; the provider's real
         prompt count then drives the next gate — over threshold compresses, under does not."""
         agent.compression_enabled = True
+        agent.context_compressor.prepared_compaction = None  # exercise inline preflight on both turns
         agent.context_compressor.context_length = 200_000
         agent.context_compressor.threshold_tokens = 100_000
 

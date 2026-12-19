@@ -102,7 +102,9 @@ def test_resolution_fallback_is_announced_once_while_the_primary_stays_benched(d
     from gateway.run_turn_runner import TurnRunner
 
     runner = _runner_with_real_runtime_resolution()
+    from gateway.run_agent_cache import GatewayAgentCacheMixin
     runner._agent_cache_lock = threading.Lock()  # a real cache, so turn two can reuse turn one's agent
+    runner._pop_cached_agent_for_eviction = GatewayAgentCacheMixin._pop_cached_agent_for_eviction.__get__(runner)
     if displaced_provider:  # turn one replaces an agent whose run already fell back (and said so) to that route
         displaced = SimpleNamespace(provider=displaced_provider, model="fb-model", _provider_fallback_active=True)
         runner._agent_cache["test-session-key"] = (displaced, ("primary-sig",), None, "sid")

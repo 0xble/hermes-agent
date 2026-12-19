@@ -211,7 +211,18 @@ _UPDATE_NO_RESTART = ("check", "plan", "list_venv_holders", "post_swap", "no_gat
 def for_gateway_restart(handler):
     """``hermes gateway restart``: resolve the reason, write the reason file, then restart."""
     def run(args):
-        written = record(resolve("gateway restart", getattr(args, "reason", None)), "gateway restart")
+        from hermes_cli import gateway as gw, gateway_service_owner as owner
+
+        reason = resolve("gateway restart", getattr(args, "reason", None))
+        # The reason file is itself a write. Classify the unit before creating
+        # even the sidecar lock when the caller selected another user's home.
+        with owner.service_operation():
+            if gw.supports_systemd_services() and gw._select_systemd_scope(getattr(args, "system", False)):
+                pinned = gw._hermes_home_from_systemd_unit_file(system=True)
+                if pinned:
+                    owner.note_system_unit_home(pinned)
+            foreign = owner.foreign_service_home_account(_home(None))
+        written = None if foreign else record(reason, "gateway restart")
         return _guarded(handler, args, written)
     return run
 

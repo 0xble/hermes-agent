@@ -56,6 +56,11 @@ def _run(tmp_path, monkeypatch, capsys, argv, previous_owner):
     unit.write_text("[Service]\nType=simple\nExecStart=/usr/bin/true\n", encoding="utf-8")
     (home / "gateway.pid").write_text("4242", encoding="utf-8")  # stale: no such gateway runs
     monkeypatch.setenv("HERMES_HOME", str(home))
+    # Model an installed, reachable user systemd service even in a CI container.
+    monkeypatch.setattr(gw, "is_container", lambda: False)
+    monkeypatch.setattr(gw, "supports_systemd_services", lambda: True)
+    monkeypatch.setattr(gw, "_user_systemd_socket_ready", lambda: True)
+    monkeypatch.setattr(gw, "run_gateway", lambda *a, **k: pytest.fail("unexpected manual gateway start"))
     for name, value in {"has_legacy_hermes_units": lambda: False, "has_conflicting_systemd_units": lambda: False,
                         "get_systemd_unit_path": lambda **k: unit, "_ensure_user_systemd_env": lambda: None,
                         "systemd_unit_is_current": lambda **k: True, "_ensure_linger_enabled": lambda: None,

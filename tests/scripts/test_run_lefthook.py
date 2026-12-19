@@ -14,6 +14,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -150,12 +151,16 @@ def test_hook_job_requires_explicit_roots_before_sync(checkout: Path, just_on_pa
     if not just_on_path and shutil.which("just", path="/usr/bin:/bin"):
         pytest.skip("a system just would take the on-PATH branch")
     runner = checkout / "scripts" / "run-in-hermes-env"
-    for script in (runner.name, "_activation.sh"):
+    for script in (runner.name, "_activation.sh", "_setup_guard.sh", "setup_guard.py"):
         shutil.copy2(REPO_ROOT / "scripts" / script, checkout / "scripts" / script)
+    shutil.copy2(REPO_ROOT / "hermes_constants.py", checkout)
+    shutil.copytree(REPO_ROOT / "pm", checkout / "pm", ignore=shutil.ignore_patterns("__pycache__"))
     if just_on_path:
         _shim(bindir / "just", f'exec "{posix(runner)}" python')
     home = checkout.parent / "home"
     home.mkdir()
+    # The real setup guard resolves both scratch roots with the bootstrap interpreter.
+    _shim(home / "test-tools/python-test/bin/python3", f'exec "{posix(Path(sys.executable))}" "$@"')
     setup_calls = checkout.parent / "setup-calls"
     (checkout / "setup-hermes.sh").write_text(f'echo sync >> "{posix(setup_calls)}"; exit 1\n', encoding="utf-8")
     env = {**os.environ, "HOME": posix(home), "PATH": f"{posix(bindir)}:/usr/bin:/bin"}
@@ -171,9 +176,10 @@ def test_hook_job_requires_explicit_roots_before_sync(checkout: Path, just_on_pa
         assert not setup_calls.exists(), run.stderr
         assert "source ./activate" in run.stderr
 
-    subprocess.run(command, cwd=checkout, env=env | {"HERMES_HOME": posix(home / "test-home"),
+    run = subprocess.run(command, cwd=checkout, env=env | {"HERMES_HOME": posix(home / "test-home"),
                                                     "HERMES_RUNTIME_DIR": posix(home / "test-tools")},
                    capture_output=True, text=True, timeout=60, check=False)
+    assert run.returncode != 0 and setup_calls.exists(), run.stderr
     assert setup_calls.read_text(encoding="utf-8").splitlines() == ["sync"]
 
 

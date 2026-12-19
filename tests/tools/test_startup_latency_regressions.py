@@ -37,6 +37,8 @@ class TestAuxProbeMode:
             "with aux.aux_probe_mode():\n"
             "    merged = aux._apply_user_default_headers({'x-grok-client-version': '1.0.67'})\n"
             "assert merged == {'X-Grok-Client-Version': '1.0.99'}, merged\n"
+            "stub = aux._AuxProbeClientStub()\n"
+            "assert aux._to_async_client(stub, 'probe') == (stub, 'probe')\n"
             "assert 'openai' not in sys.modules\n"
         )
         result = subprocess.run(

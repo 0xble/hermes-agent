@@ -21,11 +21,13 @@ def test_tui_goal_notice_policy_preserves_continuation(monkeypatch, enabled):
     manager.evaluate_after_turn.return_value = {
         "message": "Goal judged", "should_continue": True, "continuation_prompt": "Continue work",
     }
-    monkeypatch.setattr(server, "_active_goal_manager", lambda session: manager)
+    lookup = Mock(return_value=manager)
+    monkeypatch.setattr(server, "_active_goal_manager", lookup)
     session = {"session_key": "notice-policy", "agent": SimpleNamespace(session_id="notice-policy")}
 
     prompt = server._goal_followup_after_turn("view", session, {}, "complete", "Completed work")
 
+    lookup.assert_called_once_with(session, judging=True)
     manager.evaluate_after_turn.assert_called_once()
     assert prompt == "Continue work"
     assert emitted == ([("status.update", "view", {"kind": "goal", "text": "Goal judged"})] if enabled else [])

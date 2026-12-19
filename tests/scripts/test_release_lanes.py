@@ -49,8 +49,9 @@ def test_commit_policy_admits_only_bundle_and_smoke_lanes():
     assert with_termux == frozenset({"windows", "macos-arm64", "smoke", "termux"})
     runs = lane_set.jobs_to_run(with_termux, "commit")
     assert {job for job, active in runs.items() if active} == {
-        "candidates-darwin-arm64", "candidates-win32-arm64", "candidates-win32-x64",
+        "archive-inputs", "candidates-darwin-arm64", "candidates-win32-arm64", "candidates-win32-x64",
         "candidates-win32-bundle", "candidates-termux", "candidate-manifest", "publish-commit",
+        "smoke-darwin-arm64", "smoke-win32-arm64", "smoke-win32-x64",
     }
 
 

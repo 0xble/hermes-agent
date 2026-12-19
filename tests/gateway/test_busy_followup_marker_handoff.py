@@ -85,7 +85,7 @@ async def test_unsettled_reply_identity_stays_with_the_owed_answer():
     from gateway.outbound_reply import reply_uid_for_final
     from gateway.session_ingress import _hand_over_turn_marker, retain_unsettled_delivery
 
-    execution = SimpleNamespace(_transcript_message_uid='assistant-row')
+    execution = SimpleNamespace(_transcript_message_uid='assistant-row', voice_reply_consumed=False)
     waiter = SimpleNamespace()
     delivery = (object(), execution, 'route', 'captured answer', None)
     authority = SimpleNamespace(marker_adopters={'turn': waiter}, waiter_replies={'turn': delivery})

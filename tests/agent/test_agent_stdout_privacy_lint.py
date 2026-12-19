@@ -32,9 +32,11 @@ ALLOWED = {
     ('agent/agent_init.py', '_init_moa_client'): ('startup, non-quiet only: preset name', frozenset({
         "f'🤖 AI Agent initialized with MoA preset: {agent",
     })),
-    ('agent/agent_init.py', '_init_openai_client'): ('startup, non-quiet only: model and base URL', frozenset({
-        "f'🔗 Using custom base URL: {base_url}'",
+    ('agent/agent_init.py', '_init_openai_client'): ('startup, non-quiet only: preset name', frozenset({
         "f'🤖 AI Agent initialized with MoA preset: {agent",
+    })),
+    ('agent/agent_init.py', '_construct_openai_client'): ('startup, non-quiet only: model and base URL', frozenset({
+        "f'🔗 Using custom base URL: {base_url}'",
         "f'🤖 AI Agent initialized with model: {agent.mode",
     })),
     ('agent/agent_init.py', '_load_tools'): ('startup, non-quiet only: tool and toolset names', frozenset({

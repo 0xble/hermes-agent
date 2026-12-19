@@ -414,6 +414,7 @@ def test_all_verbs_return_with_the_callers_home_not_the_host_scopes(service_acco
 def test_a_later_user_unit_command_at_a_once_adopted_home_records_and_checks(service_account, monkeypatch):
     _install(False)
     monkeypatch.setenv("HERMES_HOME", str(service_account.caller_home))
+    monkeypatch.setattr(gw, "is_container", lambda: False)  # real user units are refused in a container
     _cli("status", "--system")  # adopts the service account's home for that command
     monkeypatch.setenv("HERMES_HOME", str(service_account.target_home))
     gw.get_systemd_unit_path(system=True).unlink()

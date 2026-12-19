@@ -23,7 +23,14 @@ def test_a_device_action_ignores_this_machines_bot_desktop(monkeypatch):
     monkeypatch.setattr(cu, "_backend_for_call", backend_for_call)
     monkeypatch.setattr(cu, "_dispatch", lambda backend, action, args, **_: json.dumps({"ok": True}))
 
-    assert json.loads(cu.handle_computer_use({"action": "capture"}, task_id="dev")) == {"ok": True}
+    def no_node_lookup(*args, **kwargs):
+        raise AssertionError("a device action must not consult nodes.default")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr("tools.computer_use.node_routing.resolve_node", no_node_lookup)
+        assert json.loads(cu.handle_computer_use({"action": "capture"}, task_id="dev")) == {"ok": True}
+        conflict = json.loads(cu.handle_computer_use({"action": "capture", "node": "other"}, task_id="dev"))
+        assert conflict["code"] == "conflicting_targets"
     assert seen == ["device-task"]
     refused = json.loads(cu.handle_computer_use({"action": "capture"}, task_id="agent"))
     assert refused.get("code") == "human_has_control"  # this machine's own screen is still gated

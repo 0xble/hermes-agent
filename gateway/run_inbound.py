@@ -1385,9 +1385,9 @@ class GatewayInboundMixin(
         command = get_command()
         if not isinstance(command, str) or not command:
             return None
-        from hermes_cli.commands import registered_command_key, resolve_command
-        if resolve_command(command) is not None:
-            return None  # built-ins keep precedence over aliases
+        from hermes_cli.commands import registered_command_key, should_bypass_active_session
+        if should_bypass_active_session(command):
+            return None  # Built-in commands and retired names take precedence over aliases.
         if not profile_name:
             source = getattr(event, "source", None)
             profile_name = str(getattr(source, "profile", "") or "").strip() or None
@@ -2250,17 +2250,13 @@ class GatewayInboundMixin(
         from gateway.reply_latency import bind_agent_start
         bind_agent_start(event)
         self._persist_active_agents()
-        # The admission context is set by the durable executor, not by direct legacy dispatch.
-        from gateway.session_ingress import executing_admission
         _preserve_lease_wait_on_shutdown = False
         try:
             from gateway.session_moa_turn import arm_admitted_moa
             arm_admitted_moa(self, _quick_key, event)  # restored by the finally below
-            if not is_internal and not executing_admission.get():  # fail-open plugin consume, inside the claimed slot (#129958)
-                from gateway.run_inbound_consumer import run_post_admission_hook
-                _consumed, _consumer_reply = await run_post_admission_hook(self, event, source, _quick_key)
-                if _consumed:
-                    return _consumer_reply
+            _ended, _early_reply = await self._hm_before_turn(event, source, _quick_key, is_internal, _run_generation)
+            if _ended:
+                return _early_reply
             try:
                 _agent_result = await self._handle_message_with_agent(event, source, _quick_key, _run_generation)
             except TurnLeaseTimeoutError as exc:

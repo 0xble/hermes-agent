@@ -34,9 +34,11 @@ def test_fallback_config_refresh_respects_cooldown_until_its_real_deadline(monke
     config = {"model": {"context_length": 128000}, "fallback_providers": live}
     atomic_config_write(config_path, config)
 
-    # Model a suspend gap without replacing Python's execution clock: drive only
-    # this host's native expiry-clock input.
-    clock_value = [time.monotonic() + 3600]
+    # Suspension advances the shared record's wall clock and the local expiry clock
+    # together. Keep Python's execution clock running normally.
+    wall, base = time.time(), time.monotonic() + 3600
+    clock_value = [base]
+    monkeypatch.setattr(time, "time", lambda: wall + (clock_value[0] - base))
     monkeypatch.setattr(
         time,
         "clock_gettime",
@@ -71,7 +73,9 @@ def test_fallback_config_refresh_respects_cooldown_until_its_real_deadline(monke
         config["fallback_providers"] = edited
         atomic_config_write(config_path, config)
 
-        clock_value[0] += 30
+        # Custom routes can have a short first cooldown. Refresh strictly inside the actual window.
+        assert clock_value[0] < deadline
+        clock_value[0] += (deadline - clock_value[0]) / 2
         _refresh_chain(agent, config_path, monkeypatch)
         assert agent._fallback_chain == live
         assert agent._fallback_model == live[0]
@@ -79,7 +83,7 @@ def test_fallback_config_refresh_respects_cooldown_until_its_real_deadline(monke
         assert agent._unavailable_fallback_keys == {unavailable}
         assert agent._restore_primary_runtime() is False
 
-        clock_value[0] += 8 * 3600 - 30  # an eight-hour suspend
+        clock_value[0] = base + 8 * 3600  # an eight-hour suspend
         assert clock_value[0] >= deadline
         _refresh_chain(agent, config_path, monkeypatch)
         assert agent._fallback_chain == edited

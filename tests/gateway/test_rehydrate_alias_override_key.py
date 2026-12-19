@@ -12,22 +12,16 @@ OPENROUTER = "https://openrouter.ai/api/v1"
 
 
 def _rehydrate(tmp_path, monkeypatch, config, persisted):
-    from gateway.run_agent_cache import GatewayAgentCacheMixin
+    from gateway.run import GatewayRunner
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
-    conversation = SimpleNamespace(model_override=None)
-
-    class Runner(GatewayAgentCacheMixin):
-        session_store = SimpleNamespace(get_model_override=lambda key: persisted)
-
-        def _session_model_override(self, key):
-            return None
-
-        def _session_state(self, key):
-            return SimpleNamespace(conversation=conversation)
-
-    Runner()._rehydrate_session_model_override("k")
-    return conversation.model_override
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.session_store = SimpleNamespace(
+        get_model_override=lambda key: persisted,
+        get_model_override_scope=lambda key: "session",
+    )
+    runner._rehydrate_session_model_override("k")
+    return runner._session_model_override("k")
 
 
 @pytest.mark.parametrize("persisted_url,alias_key_env", [

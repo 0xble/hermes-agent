@@ -470,8 +470,10 @@ def _approval_paths_by_key(home: str) -> dict[str, str]:
     ``~/.bashrc`` (or vice versa)."""
     # _realpath, not os.path.realpath: on a named node these are the node's paths and resolve there,
     # never on the controller's filesystem. With no node selected the two are the same call.
-    _prefetch_realpaths([os.path.join(home, ".ssh", "config"), *(os.path.join(home, name) for name in SHELL_RC_FILES)])
+    # SSH config alone can exempt a credential path from the hard deny.
+    # Resolve that anchor directly before batching the other approval paths.
     paths = {_realpath(os.path.join(home, ".ssh", "config")): "ssh_config_write"}
+    _prefetch_realpaths(os.path.join(home, name) for name in SHELL_RC_FILES)
     paths.update({_realpath(os.path.join(home, name)): "shell_rc_write" for name in SHELL_RC_FILES})
     return paths
 

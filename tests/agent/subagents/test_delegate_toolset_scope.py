@@ -38,3 +38,11 @@ class TestEmitParentConsole:
         stdout_stderr = capsys.readouterr()
         assert stdout_stderr.out == ""
         assert stdout_stderr.err == ""
+
+    def test_fallback_cannot_write_unframed_output(self, capsys):
+        def broken_printer(line):
+            raise OSError("output closed")
+
+        for parent in (None, SimpleNamespace(_safe_print=broken_printer)):
+            _emit_parent_console(parent, "completion")
+        assert capsys.readouterr().out == ""

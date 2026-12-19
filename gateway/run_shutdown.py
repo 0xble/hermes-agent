@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import inspect
 import json
 import logging
 import os
@@ -2604,21 +2603,12 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         )
         pre_teardown_cancelled = False
         try:
-            finalize = self._finalize_shutdown_agents
-            try:
-                parameters = inspect.signature(finalize).parameters
-            except (TypeError, ValueError):
-                parameters = {}
-            finalize_kwargs = {}
-            if "interrupted" in parameters and ctx.timed_out and (
-                bounded_stop_requested(self)
-            ):
-                finalize_kwargs["interrupted"] = True
-            if "stop_event" in parameters:
-                finalize_kwargs["stop_event"] = stop_event
-            if "deadline" in parameters:
-                finalize_kwargs["deadline"] = agent_deadline if agent_deadline is not None else deadline
-            await finalize(ctx.active_agents, **finalize_kwargs)
+            await self._finalize_shutdown_agents(
+                ctx.active_agents,
+                interrupted=ctx.timed_out and bounded_stop_requested(self),
+                stop_event=stop_event,
+                deadline=agent_deadline if agent_deadline is not None else deadline,
+            )
             if stop_event is not None and stop_event.is_set():
                 return
         except asyncio.CancelledError:

@@ -6,7 +6,7 @@ import pytest
 
 from agent.context_compressor import SUMMARY_PREFIX
 from persistence.sqlite.conversation._store import messages
-from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.conversation._store.sessions import create_session, end_session
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 
@@ -16,13 +16,15 @@ def test_a_compaction_between_a_resume_reads_two_selects_drops_nothing(tmp_path,
     store = open_persistence(profile_scope(home=tmp_path))
     try:
         db = raw_holder(store)
-        create_session(db, "s", source="cli")
+        if projection == "lineage_page":
+            create_session(db, "parent", source="cli")
+            end_session(db, "parent", "compression")
+            create_session(db, "s", source="cli", parent_session_id="parent")
+        else:
+            create_session(db, "s", source="cli")
         for i in (1, 2):
             messages.append_message(db, "s", "user", f"question {i}")
             messages.append_message(db, "s", "assistant", f"answer {i}")
-        if projection == "lineage_page":
-            create_session(db, "parent", source="cli")
-            monkeypatch.setattr(messages, "_resume_lineage_ids", lambda _holder, _sid: ["parent", "s"])
         original, fired = messages._with_removed_identities, []
 
         def compaction_lands_between(holder, rows, session_ids, conn=None):

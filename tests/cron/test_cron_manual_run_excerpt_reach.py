@@ -17,8 +17,12 @@ from tools.cronjob_tools import _manual_run_completion
 GOOD, BAD = "-100111", "-100222"
 
 
-def test_manual_run_waits_for_its_own_failed_delivery_before_echoing(monkeypatch):
-    from cron import jobs, scheduler
+@pytest.mark.parametrize("outcome, echoed", [
+    ({"error": "chat not found", "delivery": "none"}, True),
+    ({"error": "answer lost"}, False),  # legacy envelope, the report may have arrived
+])
+def test_manual_run_waits_for_its_own_failed_delivery_before_echoing(monkeypatch, outcome, echoed):
+    from cron import delivery_queue, jobs, scheduler
     from gateway.config import GatewayConfig
 
     deliver = f"telegram:{BAD}"
@@ -34,7 +38,7 @@ def test_manual_run_waits_for_its_own_failed_delivery_before_echoing(monkeypatch
     monkeypatch.setattr("gateway.config.load_gateway_config", lambda: config)
 
     async def refused(*args, **kwargs):
-        return {"error": "chat not found"}
+        return outcome
 
     monkeypatch.setattr("gateway.outbound.send._send_to_platform", refused)
     assert scheduler.run_one_job(job)
@@ -46,8 +50,14 @@ def test_manual_run_waits_for_its_own_failed_delivery_before_echoing(monkeypatch
     pending = summary()
     assert "THE REPORT" not in pending
     assert "queued" in pending and "prior failure" not in pending
-    assert scheduler.drain_delivery_queue({}, None) == 1
-    assert "THE REPORT" in summary()
+    # A failed result owes one owner notice. Its own failure to find an origin
+    # says nothing about whether the report reached the original destination.
+    assert scheduler.drain_delivery_queue({}, None) == 2
+    assert delivery_queue.get_status(job["execution_id"])["status"] == "failed"
+    notice = delivery_queue.get_status("delivery-failed:" + job["execution_id"])
+    assert notice["for_failure"] and notice["status"] == "failed"
+    assert scheduler.drain_delivery_queue({}, None) == 0
+    assert ("THE REPORT" in summary()) is echoed
     # The next run can start between releasing the job and posting the completion.
     from cron import executions
     executions.create_execution(job["id"], source="manual")

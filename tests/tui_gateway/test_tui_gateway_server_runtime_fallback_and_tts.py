@@ -13,6 +13,7 @@ import threading
 import time
 import types
 from tests.tui_gateway import test_tui_gateway_server as _base
+from tests.tui_gateway._thread_fixtures import patch_server_threads
 
 _neuter_agent_prewarm_timer = _base._neuter_agent_prewarm_timer
 _reap_leaked_notification_pollers = _base._reap_leaked_notification_pollers
@@ -236,15 +237,21 @@ class TestResolveRuntimeWithFallback:
         monkeypatch.setattr(server, "_load_enabled_toolsets", lambda *_a, **_kw: ["file"])
         monkeypatch.setattr(server, "_get_db", lambda: None)
 
+        override = {
+            "model": "gpt-5.5",
+            "provider": "openai-codex",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "api_key": "stale-codex-token",
+        }
+        # An explicit pick must not silently cross to a different model.
+        with pytest.raises(AuthError, match="No Codex credentials stored"):
+            server._make_agent("sid", "session-key", model_override=override)
+        assert captured == {}
+
+        # Restored defaults are not user picks. They may use a complete fallback,
+        # without leaking the old provider's endpoint or key.
         agent = server._make_agent(
-            "sid",
-            "session-key",
-            model_override={
-                "model": "gpt-5.5",
-                "provider": "openai-codex",
-                "base_url": "https://chatgpt.com/backend-api/codex",
-                "api_key": "stale-codex-token",
-            },
+            "sid", "session-key", model_override={**override, "_model_pinned": False},
         )
 
         assert agent.model == "deepseek-v4-pro"
@@ -823,7 +830,7 @@ def test_prompt_submit_passes_persist_user_message_to_agent(monkeypatch):
 
     server._sessions["sid"] = _session(agent=_Agent())
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        patch_server_threads(monkeypatch, server, _ImmediateThread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: None)
@@ -1207,7 +1214,7 @@ def test_personality_marker_does_not_shift_truncate_ordinal(monkeypatch):
         history_before = list(session["history"])
         third_index = history_before.index({"role": "user", "content": "third"})
 
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        patch_server_threads(monkeypatch, server, _ImmediateThread)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_get_db", lambda: stub_db)
@@ -1297,7 +1304,7 @@ def test_prompt_submit_truncation_archives_instead_of_deleting(monkeypatch):
     )
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        patch_server_threads(monkeypatch, server, _ImmediateThread)
         monkeypatch.setattr(server, "_session_info", lambda *a, **k: {})
         monkeypatch.setattr(server, "_emit", lambda *a: None)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})

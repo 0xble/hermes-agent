@@ -62,7 +62,8 @@ async def test_a_receipt_carrying_a_key_this_build_dropped_restores_on_restart(t
         assert restore_local_session(second, ref.session_id) == ref
         assert restore_local_session(second, ref.session_id) == ref
         # A different dropped-key set is named on its own line.
-        restore_policy({**receipt['policy'], 'some_future_field': 1})
+        policy = second.persistence.bindings.receipt(ref.session_id).policy
+        restore_policy({**policy, 'some_future_field': 1})
     lines = [record.getMessage() for record in caplog.records]
     assert not any('receipt refused' in line for line in lines), lines
     adopted = [line for line in lines if 'keys this build dropped' in line]

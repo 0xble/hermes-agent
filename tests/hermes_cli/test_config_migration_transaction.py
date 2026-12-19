@@ -150,6 +150,11 @@ def test_a_readonly_home_dir_still_runs_v49_env_cleanup(tmp_path, monkeypatch):
     if os.name == "nt" or os.geteuid() == 0:
         return
     live_cfg = sys.modules["hermes_cli.config"]
+    # Container mounts intentionally retain their host's modes. Exercise
+    # owner-only permissions on an ordinary unmanaged home, even in Docker CI.
+    for key in ("HERMES_CONTAINER", "HERMES_SKIP_CHMOD", "HERMES_HOME_MODE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("hermes_constants._detect_container", lambda: False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text("_config_version: 30\n", encoding="utf-8")
     (tmp_path / ".env").write_text("TERMINAL_VERCEL_RUNTIME=node24\n", encoding="utf-8")

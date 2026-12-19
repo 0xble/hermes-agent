@@ -434,7 +434,9 @@ def test_close_sessions_for_transport_closes_flagged_repoints_rest(monkeypatch):
     try:
         server._close_sessions_for_transport(transport, end_reason="ws_disconnect")
         assert seen == [("a", "ws_disconnect")]  # only the flagged one closed
-        assert server._sessions["b"]["transport"] is server._detached_ws_transport  # re-pointed
+        parked = server._sessions["b"]
+        assert server._ws_session_is_detached(parked)
+        assert parked["transport"].transports() == []
     finally:
         server._sessions.clear()
 
@@ -494,7 +496,8 @@ def test_close_sessions_for_transport_skips_session_rebound_before_claim(
         assert reaped == 0
         assert detached == 0
         assert server._sessions["rebound"] is session
-        assert session["transport"] is new_transport
+        assert session["transport"].transports() == [new_transport]
+        assert not server._ws_session_is_detached(session)
         assert teardowns == []
         assert reaps == []
     finally:

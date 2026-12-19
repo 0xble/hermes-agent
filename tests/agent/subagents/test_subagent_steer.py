@@ -257,7 +257,8 @@ class TestMissedSteerRetention:
                 "messages": [],
             }
 
-        def steer(text: str) -> bool:
+        def steer(text: str, *, human: bool) -> bool:
+            assert human is False
             steer_entered.set()
             assert allow_steer.wait(5)
             pending.append(text)

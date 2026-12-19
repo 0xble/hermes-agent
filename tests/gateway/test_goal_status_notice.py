@@ -33,7 +33,7 @@ class FakeAdapter:
         )
         return self.results.pop(0) if self.results else SimpleNamespace(success=True)
 
-    def register_post_delivery_callback(self, session_key, callback, *, generation=None):
+    def register_post_delivery_callback(self, session_key, callback, *, generation=None, first=False):
         self.callback_registrations.append((session_key, generation, callback))
         self.callbacks[session_key] = (generation, callback)
 

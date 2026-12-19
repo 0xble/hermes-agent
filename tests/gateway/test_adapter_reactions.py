@@ -74,37 +74,6 @@ def _buzz_reaction_transport(adapter, module, target, routing, monkeypatch):
     return transport, expected_args, expected_kwargs
 
 
-def _feishu_reaction_transport(adapter, module, target, routing, monkeypatch):
-    # Keep the optional SDK at its transport boundary, including lazy request construction.
-    from unittest.mock import MagicMock
-    import sys
-    sdk = MagicMock()
-    monkeypatch.setitem(sys.modules, "lark_oapi.api.im.v1", sdk)
-    transport = AsyncMock(return_value=SimpleNamespace(success=lambda: True, data=SimpleNamespace(reaction_id="reaction")))
-    adapter._run_blocking = transport
-    api = object()
-    adapter._client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message_reaction=SimpleNamespace(create=api))))
-    target.emoji = "THUMBSUP"
-    request = sdk.CreateMessageReactionRequest.builder.return_value.message_id.return_value.request_body.return_value.build.return_value
-    expected_args, expected_kwargs = (api, request), {}
-    return transport, expected_args, expected_kwargs
-
-
-def _dingtalk_reaction_transport(adapter, module, target, routing, monkeypatch):
-    transport = AsyncMock(return_value=SimpleNamespace(body=SimpleNamespace(success=True)))
-    adapter._sdk_call = transport
-    adapter._get_access_token = AsyncMock(return_value="test-token")
-    adapter._robot_code = "robot"
-    api = object()
-    adapter._robot_sdk = SimpleNamespace(robot_reply_emotion_with_options_async=api)
-    models = SimpleNamespace(**{name: SimpleNamespace for name in (
-        "RobotReplyEmotionRequestTextEmotion", "RobotReplyEmotionRequest", "RobotReplyEmotionHeaders",
-    )})
-    monkeypatch.setattr(module, "dingtalk_robot_models", models, raising=False)
-    expected_args, expected_kwargs = None, {}
-    return transport, expected_args, expected_kwargs
-
-
 _REACTION_TRANSPORTS = {
     "telegram": _telegram_reaction_transport,
     "slack": _slack_reaction_transport,
@@ -113,8 +82,6 @@ _REACTION_TRANSPORTS = {
     "photon": _photon_reaction_transport,
     "matrix": _matrix_reaction_transport,
     "buzz": _buzz_reaction_transport,
-    "feishu": _feishu_reaction_transport,
-    "dingtalk": _dingtalk_reaction_transport,
 }
 
 
@@ -130,8 +97,7 @@ async def test_unsupported_adapter_reactions_are_false():
     ("telegram", "TelegramAdapter"), ("slack", "SlackAdapter"),
     ("discord", "DiscordAdapter"), ("signal", "SignalAdapter"),
     ("photon", "PhotonAdapter"), ("matrix", "MatrixAdapter"),
-    ("buzz", "BuzzAdapter"), ("feishu", "FeishuAdapter"),
-    ("dingtalk", "DingTalkAdapter"),
+    ("buzz", "BuzzAdapter"),
 ])
 async def test_public_reaction_delivers_exact_target_and_reports_failure(monkeypatch, platform, class_name):
     monkeypatch.setenv(f"{platform.upper()}_REACTIONS", "false")
@@ -149,26 +115,16 @@ async def test_public_reaction_delivers_exact_target_and_reports_failure(monkeyp
     chat, message, emoji = target.chat, target.message, target.emoji
 
     assert await adapter.add_reaction(chat, message, emoji, **routing) is True
-    if platform == "dingtalk":
-        args = transport.await_args.args
-        assert args[0] is adapter._robot_sdk.robot_reply_emotion_with_options_async
-        assert (args[1].open_msg_id, args[1].open_conversation_id, args[1].emotion_name) == (message, chat, emoji)
-    else:
-        transport.assert_awaited_once_with(*expected_args, **expected_kwargs)
+    transport.assert_awaited_once_with(*expected_args, **expected_kwargs)
     if platform == "slack":
         adapter._get_client.assert_called_once_with(chat, team_id="T2")
     if platform == "discord":
         adapter._client.fetch_channel.assert_awaited_once_with(789)
         adapter._client.fetch_channel.return_value.fetch_message.assert_awaited_once_with(456)
-    if platform == "feishu":
-        sdk = import_module("lark_oapi.api.im.v1")
-        sdk.CreateMessageReactionRequest.builder.return_value.message_id.assert_called_once_with(message)
-        sdk.CreateMessageReactionRequestBody.builder.return_value.reaction_type.assert_called_once_with({"emoji_type": emoji})
 
     failures = {
         "telegram": False, "signal": None, "matrix": None,
-        "buzz": (1, "", "rejected"), "feishu": SimpleNamespace(success=lambda: False),
-        "dingtalk": SimpleNamespace(body=SimpleNamespace(success=False)),
+        "buzz": (1, "", "rejected"),
     }
     if platform == "telegram":
         transport.reset_mock()

@@ -305,7 +305,7 @@ class GatewayNotificationsMixin:
             if profile_name == primary:
                 continue
             try:
-                with _profile_runtime_scope(Path(profile_home), {}):
+                with _profile_runtime_scope(Path(profile_home)):
                     count = fn()
             except Exception:
                 logger.warning("Could not replay async completions for profile %r", profile_name, exc_info=True)
@@ -370,7 +370,7 @@ class GatewayNotificationsMixin:
             try:
                 if home is None:
                     return self._collect_profile_retry_actions(profile)
-                with _profile_runtime_scope(Path(home), {}):
+                with _profile_runtime_scope(Path(home)):
                     return self._collect_profile_retry_actions(profile)
             except Exception:
                 logger.warning("Delegation retry sweep failed for profile %s", profile, exc_info=True)

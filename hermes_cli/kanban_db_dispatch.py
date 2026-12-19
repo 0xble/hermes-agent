@@ -2173,6 +2173,7 @@ def _launch_check_parks(
     parked until its chain's earliest reset instead of launching. Never raises: a check that
     cannot run launches the card, as before the check existed."""
     from hermes_cli import kanban_launch_check as klc
+    from hermes_cli.config_backend import ConfigBackendUnavailable
     try:
         with _assignee_scope(assignee) as config:
             if not klc.enabled(config):
@@ -2196,6 +2197,10 @@ def _launch_check_parks(
         if not verdict.overload_only:
             klc.notify_pool_empty(conn, task, verdict, cfg, deadline)
         return True
+    except ConfigBackendUnavailable:
+        # This optional capacity probe runs before the claim. The worker's
+        # mandatory profile preflight turns an outage into a retry-free deferral.
+        return False
     except Exception:
         import logging
         logging.getLogger(__name__).warning(

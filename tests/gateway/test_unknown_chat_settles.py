@@ -47,6 +47,7 @@ async def test_lost_chat_turn_recovers_in_place(tmp_path, monkeypatch, loss, pol
     runner._is_user_authorized_for_source = lambda source, **kwargs: not (denied and source.user_id == 'lost-user')
     runner._adapter_flag = lambda *args: False
     runner._adapter_profile_for_source = lambda source: None
+    runner._authorization_home_for_source = lambda source: None
     seed_session(db, 's', 'telegram')
     authority = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
     monkeypatch.setattr(store, 'lookup_by_session_key',
