@@ -1027,7 +1027,7 @@ class TestSlashRestartRecovery:
         marks = []
         gateway, _ = make_restart_runner(adapter)
         gateway.adapters = {Platform.SLACK: adapter}
-        gateway.session_store.mark_turn_active = lambda _sk, *, human: marks.append("active") or "tok"
+        gateway.session_store.mark_turn_active = lambda _sk, *, human, person_input=None: marks.append("active") or "tok"
         gateway.session_store.mark_resume_pending_many = lambda rows, _why: marks.extend("shutdown" for _ in rows)
         monkeypatch.setattr(ledger, "ledger_enabled", lambda: True)
         monkeypatch.setattr(ledger, "record_obligation", lambda **_kw: marks.append("ledger"))
@@ -1056,7 +1056,7 @@ class TestSlashRestartRecovery:
 
         authority, wire, find, gates, _failing = await _shared_session_drain(adapter, monkeypatch)
         runner, stand_in, marks = authority.runner, authority.runner._handle_message, []
-        runner.session_store.mark_turn_active = lambda _sk, *, human: marks.append("active") or "tok"
+        runner.session_store.mark_turn_active = lambda _sk, *, human, person_input=None: marks.append("active") or "tok"
         runner.session_store.mark_resume_pending_many = lambda rows, _why: marks.extend("shutdown" for _ in rows)
         monkeypatch.setattr(ledger, "ledger_enabled", lambda: True)
         monkeypatch.setattr(ledger, "record_obligation", lambda **_kw: marks.append("ledger"))

@@ -2781,6 +2781,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         if existing is None:
             existing = self._pending_text_batches[key] = event
         else:
+            existing.remember_merged_authorship(event)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             if event.media_urls:

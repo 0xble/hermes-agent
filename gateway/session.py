@@ -612,6 +612,10 @@ class SessionEntry:
     # Metadata copies and compression advances keep this in-memory identity.
     # A conversation switch replaces the entry with a new identity.
     _route_version: int = field(default_factory=_route_versions.__next__, compare=False, repr=False)
+    # Restart activity and resend eligibility can differ, e.g. a loop with a person's follow-up.
+    # A missing verdict on an older marker falls back to its attended flag.
+    active_turn_person_input: Optional[bool] = None
+    resume_person_input: Optional[bool] = None
 
     # Fields (de)serialized verbatim, in wire order (``from_dict`` reads them with
     # ``data.get(name, <dataclass default>)``), split around the three ISO-datetime/token keys.
@@ -622,6 +626,7 @@ class SessionEntry:
         "resume_turn_id", "resume_predecessor_turn_id", "resume_human", "restart_note_message_id",
         "restart_note_marker_token",
         "restart_note_turn_id", "restart_note_reconcile_attempts", "restart_notes", "active_turn_human",
+        "active_turn_person_input", "resume_person_input",
         "yolo",
     )
     _RESET_FIELDS = (

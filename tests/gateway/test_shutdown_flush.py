@@ -349,29 +349,22 @@ def test_empty_pending_text_is_never_spooled(tmp_path, monkeypatch):
     assert json.loads(files[0].read_text())["data"]["text"] == "kept"
 
 
-def test_draining_follow_up_is_spooled_for_startup_recovery(tmp_path, monkeypatch):
-    from gateway.run_busy import GatewayBusySessionMixin
-    from gateway.run_turn import GatewayTurnMixin
+def _draining_runner():
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
 
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig()
+    runner._draining = True
+    return runner
+
+
+def test_draining_follow_up_is_spooled_for_startup_recovery(tmp_path, monkeypatch):
     flush_dir = _make_flush_dir(tmp_path)
     monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
 
-    class Runner(GatewayTurnMixin, GatewayBusySessionMixin):
-        _draining = True
-
-        def _take_wake_admitted_before_drain(self, key, adapter):
-            return None
-
-        def _promote_queued_event(self, key, adapter, event):
-            return event
-
-        def _pending_event_audio_paths(self, event):
-            return []
-
     monkeypatch.setattr("gateway.run._dequeue_pending_event", lambda adapter, key: _overflow_event("next turn"))
-    import asyncio
-    runner = Runner()
-    event, text = asyncio.run(runner._run_agent_drain_pending(
+    event, text = asyncio.run(_draining_runner()._run_agent_drain_pending(
         {"final_response": "done"}, object(), MagicMock(), "agent:main:telegram:dm:1"))
     assert event is None and text is None
     db = MagicMock()
@@ -389,29 +382,15 @@ def test_draining_follow_up_is_spooled_for_startup_recovery(tmp_path, monkeypatc
 ])
 def test_system_interrupt_is_not_preserved_as_a_user_followup(tmp_path, monkeypatch, caplog, reason, source):
     """Shutdown-owned interrupt text is control flow, never a durable user message."""
-    from gateway.run_busy import GatewayBusySessionMixin
-    from gateway.run_turn import GatewayTurnMixin
 
     flush_dir = _make_flush_dir(tmp_path)
     monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
-
-    class Runner(GatewayTurnMixin, GatewayBusySessionMixin):
-        _draining = True
-
-        def _take_wake_admitted_before_drain(self, key, adapter):
-            return None
-
-        def _promote_queued_event(self, key, adapter, event):
-            return event
-
-        def _pending_event_audio_paths(self, event):
-            return []
 
     adapter = MagicMock()
     adapter.get_pending_message.return_value = None
     adapter._pending_messages = {}
     with caplog.at_level("WARNING"):
-        event, text = asyncio.run(Runner()._run_agent_drain_pending(
+        event, text = asyncio.run(_draining_runner()._run_agent_drain_pending(
             {"final_response": "", "interrupted": True, "interrupt_message": reason,
              "interrupt_source": source},
             adapter, MagicMock(), "agent:main:telegram:dm:1"))
@@ -424,8 +403,6 @@ def test_shutdown_does_not_replace_pending_user_interrupt(tmp_path, monkeypatch,
     """A shutdown arriving after a user message keeps that message durable."""
     from agent.interrupt_compat import request_hard_interrupt
     from agent.interrupt_control import interrupt_issuer
-    from gateway.run_busy import GatewayBusySessionMixin
-    from gateway.run_turn import GatewayTurnMixin
     from gateway.config import Platform
     from gateway.session import SessionSource
     from tests.agent.test_interrupt_issuer_attribution import _bare_agent
@@ -445,15 +422,8 @@ def test_shutdown_does_not_replace_pending_user_interrupt(tmp_path, monkeypatch,
     issuer = interrupt_issuer(agent)
     assert issuer is None, "the user's interrupt stays the recorded cause"
 
-    class Runner(GatewayTurnMixin, GatewayBusySessionMixin):
-        _draining = True
-        def _take_wake_admitted_before_drain(self, key, adapter): return None
-        def _promote_queued_event(self, key, adapter, event): return event
-        def _pending_event_audio_paths(self, event): return []
-        def _is_shared_session_source(self, source): return False
-
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="chat", user_id="user")
-    event, text = asyncio.run(Runner()._run_agent_drain_pending(
+    event, text = asyncio.run(_draining_runner()._run_agent_drain_pending(
         {"final_response": "done", "interrupted": True, "interrupt_message": agent._interrupt_message,
          **({"interrupt_source": issuer} if issuer else {})},
         MagicMock(get_pending_message=lambda _key: None, _pending_messages={}), source, "agent:main:telegram:dm:1"))
@@ -464,29 +434,14 @@ def test_shutdown_does_not_replace_pending_user_interrupt(tmp_path, monkeypatch,
 
 def test_draining_follow_up_spool_initialization_failure_does_not_abort_turn(monkeypatch, caplog):
     """A failed spool mkdir must not replace an already-completed agent turn with an exception."""
-    from gateway.run_busy import GatewayBusySessionMixin
-    from gateway.run_turn import GatewayTurnMixin
-
-    class Runner(GatewayTurnMixin, GatewayBusySessionMixin):
-        _draining = True
-
-        def _take_wake_admitted_before_drain(self, key, adapter):
-            return None
-
-        def _promote_queued_event(self, key, adapter, event):
-            return event
-
-        def _pending_event_audio_paths(self, event):
-            return []
 
     def fail_spool_init():
         raise OSError("spool directory unavailable")
 
     monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", fail_spool_init)
     monkeypatch.setattr("gateway.run._dequeue_pending_event", lambda adapter, key: _overflow_event("next turn"))
-    import asyncio
     with caplog.at_level("ERROR"):
-        event, text = asyncio.run(Runner()._run_agent_drain_pending(
+        event, text = asyncio.run(_draining_runner()._run_agent_drain_pending(
             {"final_response": "done"}, object(), MagicMock(), "agent:main:telegram:dm:1"))
     assert event is None and text is None
     assert "Failed to preserve pending follow-up" in caplog.text

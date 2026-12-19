@@ -178,16 +178,21 @@ def adopts_owner_agent(authority, ref):
         return False
 
 
-def person_input_joined(authority, ref):
+def person_input_joined(authority, ref, *, human=True):
     """An accepted ``session.steer``/``session.redirect`` joined the running turn: its event no
-    longer answers only a Hermes producer, so ``turn_origin()`` reads ``None`` for the rest of it."""
+    longer answers only a Hermes producer, so ``turn_origin()`` reads ``None`` for the rest of it.
+    A *human* one also makes the turn a person's to resend, through a restart too."""
     from gateway.session_detached import running_key
     runner = authority.runner
     peek = getattr(runner, '_peek_session_state', None)
-    state = peek(running_key(runner, authority.sessions[ref.session_id].route, ref.session_id)) if peek else None
+    key = running_key(runner, authority.sessions[ref.session_id].route, ref.session_id)
+    state = peek(key) if peek else None
     running = state.turn.running_event() if state is not None else None
     if running is not None:
         running.clear_turn_origin()
+    joined = getattr(runner, '_person_joined_running_turn', None)
+    if human and callable(joined):
+        joined(key)
 
 
 async def correct(connection, ref, params, *, verb):
@@ -220,7 +225,7 @@ async def correct(connection, ref, params, *, verb):
         agent, latched = authority.steer_agent(ref, generation, params['text'] if verb == 'steer' else None, voice,
                                                 human=params.get('human', True))
         if latched:
-            person_input_joined(authority, ref)
+            person_input_joined(authority, ref, human=params.get('human', True))
             return {'status': 'queued', 'text': params['text'], 'execution_generation': generation,
                     'authority_epoch': authority.epoch}
         # A claim can outlive the agent that carried it (a reaped turn the client still believes is
@@ -237,7 +242,7 @@ async def correct(connection, ref, params, *, verb):
             raise AuthorityRefusal('execution_not_ready')
         accepted = method(params['text'], human=params.get('human', True), **spoken)
         if accepted:
-            person_input_joined(authority, ref)
+            person_input_joined(authority, ref, human=params.get('human', True))
             if params.get('human', True):
                 authority.sessions[ref.session_id].steered_generation = generation
         return {'status': ({'steer': 'queued', 'redirect': 'redirected'}[verb] if accepted else 'rejected'),

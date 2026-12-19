@@ -126,6 +126,14 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
     turn_trace_begin("inbound")  # the turn's own task: the trace rides into the agent run
     event._setup_ended = False
     session_entry = None
+    # Who wrote the input is read before setup rewrites it (a new session's skill scaffold is
+    # prepended to ``event.text``, burying a relay header that must stay on its first line).
+    # A person's session.steer latched for this claim before its event reached the turn slot is
+    # delivered at adoption, past every other check: it makes the turn theirs from the start.
+    from gateway.platforms.event import carries_person_input
+    person_input = carries_person_input(event) or _person_steer_latched(runner, quick_key, event)
+    # The active-turn marker is written after enrichment. Keep the same input verdict for recovery.
+    event._merged_person_input = person_input
     try:
         async with preagent_setup_guard(runner, quick_key):
             resolved = await runner._hmwa_resolve_session(event, source)
@@ -178,23 +186,21 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
             # answer (``_turn_failed``) and the admission does not settle "completed".
             record_unexecuted_failure(t("gateway.busy.setup_timeout"))
         timed_out = (isinstance(ended, PreagentSetupTimeout)
-                     and _resend_notice_owed(runner, event, source, quick_key))
+                     and _resend_notice_owed(runner, person_input, source, quick_key, event))
         return None, (t("gateway.busy.setup_timeout") if timed_out else None)
     return (source, session_entry, session_key, prepared, env_tokens, hook_ctx, channel), None
 
 
-def _resend_notice_owed(runner, event, source, session_key: str) -> bool:
-    """Only a person can resend, so only a turn carrying a person's input gets the notice: one they
-    sent (merged follow-ups included, ``carries_person_input``), the restart resume of one they
-    started (``_resume_human``), or a steer they sent into this claim before it built its agent. A
-    relay note, loop tick, wake or other automation has nobody to resend it; its failure stays in
-    the log and on its admission's failed result for its owner."""
+def _resend_notice_owed(runner, person_input: bool, source, session_key: str, event) -> bool:
+    """Only a person can resend, so only a turn carrying a person's input gets the notice:
+    *person_input* (one they sent, merged follow-ups and literal leftover steers included, or the
+    restart resume of one they started), or a steer they sent into this claim before it built its
+    agent, read live at the deadline. A relay note, loop tick, wake or other automation has nobody
+    to resend it; its failure stays in the log and on its admission's failed result for its owner."""
     from gateway.bot_peer_notices import automatic_notices_allowed
-    from gateway.platforms.event import carries_person_input
     if not automatic_notices_allowed(source):
         return False
-    return (getattr(event, "_resume_human", False) is True or carries_person_input(event)
-            or _person_steer_latched(runner, session_key, event))
+    return person_input or _person_steer_latched(runner, session_key, event)
 
 
 def _person_steer_latched(runner, session_key: str, event) -> bool:

@@ -856,21 +856,20 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
     async def _mark_running_sessions_resume_pending(self, log_prefix: str) -> list:
         """Bulk-mark running turns durably; return all interruption candidates for notes."""
         from gateway.run import _AGENT_PENDING_SENTINEL
+        from gateway.run_shutdown_pending import resume_marker
         reason = "restart_timeout" if self._restart_requested else "shutdown_timeout"
         markers = []
-        # Pre-mark sessions as resume_pending BEFORE the drain wait. If the process is killed by the service
-        # manager during the drain, the durable marker is already written so the next gateway boot can
-        # recover in-flight sessions (#27856).
+        # Write before draining so the next boot can recover turns if the service manager kills us (#27856).
         for _sk, _agent in list(self._running_agents.items()):
             if _agent is _AGENT_PENDING_SENTINEL or self._restart_resume_skipped(_sk):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 continue
             with _log_suppressed(logging.DEBUG, "%s failed for %s: %s", log_prefix, _sk):
                 _state = getattr(self, "_peek_session_state", lambda _key: None)(_sk)
-                _event = getattr(getattr(_state, "turn", None), "event", None)
-                _human = bool(_event is not None and getattr(self, "_is_attended_turn_event", lambda _event: not _event.internal)(_event))
+                turn = getattr(_state, "turn", None)
+                _event = getattr(turn, "event", None)
+                _human = bool(_event is not None and getattr(self, "_is_attended_turn_event", lambda event: not event.internal)(_event))
                 _entry = getattr(self.session_store, "_entries", {}).get(_sk)
-                _turn_id = getattr(_entry, "active_turn_token", None)
-                markers.append((_sk, _turn_id, _human))
+                markers.append(resume_marker(_sk, turn, _entry, _human))
         # One awaited durable write still finishes before the drain (or interruption).
         # The timeout pass returns existing markers for notes without re-saving them.
         if markers:
@@ -878,7 +877,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 await self.async_session_store.mark_resume_pending_many(markers, reason)
                 # As with the single-entry path, a cut turn is still a note candidate
                 # when its route was removed/suspended and no resume flag was written.
-                return [key for key, _turn_id, _human in markers]
+                return [marker[0] for marker in markers]
         return []
 
     def _restart_notification_allowed(self, platform: Platform) -> bool:

@@ -18,7 +18,7 @@ from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
 from gateway.platforms.event import turn_origin_for_event
 from gateway.platform_registry import registered_trait
 from gateway.platforms.helpers import typing_metadata_for_turn
-from gateway.response_filters import display_kind_for_event, reply_expected_metadata
+from gateway.response_filters import display_kind_for_event, leftover_steer_verdict, reply_expected_metadata
 from gateway.run_turn import (
     TurnContext, SessionSource, _NO_REASONING_OVERRIDE, _tool_call_logger,
     _unexpected_silence_reply,
@@ -639,6 +639,11 @@ class GatewayTurnExecutionMixin:
                 spool_value = MessageEvent(text=spool_value, source=spool_source,
                                            user_id=getattr(spool_source, "user_id", None))
                 spool_value._hermes_recovery_id = f"hermes-recovery-{uuid.uuid4().hex}"
+                # Judge a leftover steer's authors while the agent still holds its submissions: the
+                # spooled text alone buries a relay's header or a person's part.
+                state = self._peek_session_state(session_key) if session_key else None
+                spool_value._merged_person_input = leftover_steer_verdict(
+                    spool_value.text, getattr(getattr(state, "turn", None), "agent", None))
             elif (spool_value is not None and _bind_turn_author
                     and not getattr(spool_value, "internal", False)):
                 event_source = getattr(spool_value, "source", None) or source

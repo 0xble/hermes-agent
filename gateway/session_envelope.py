@@ -366,9 +366,9 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
                 'event': deepcopy({name: getattr(event, name) for name in _EVENT_FIELDS}),
                 'timestamp': event.timestamp.isoformat()}
     if (merged := getattr(event, '_merged_person_input', None)) is not None:
-        from gateway.platforms.event import person_authored_event
-        # Preserve existing fingerprints when the restored text alone tells the same story.
-        if person_authored_event(event) != merged:
+        from gateway.platforms.event import unflagged_person_input
+        # Preserve existing fingerprints when the restored fields alone tell the same story.
+        if unflagged_person_input(event) != merged:
             envelope['merged_person_input'] = merged
     if (received_at := getattr(event, '_attended_activity_received_at', None)) is not None:
         # Arrival survives FIFO restoration, including a restart.
@@ -526,6 +526,7 @@ def restore_native(payload, runner=None):
         event.allow_gateway_control = False  # a row an earlier build committed stores the flag on
     if 'automation' in envelope:
         event.internal = True
+        event._restored_automation_row = True  # a producer's row: it never absorbs a native merge
         # A producer's text is never a gateway command. The row keeps no flag; admission already
         # refused command-shaped text from producers that left it on.
         event.allow_gateway_control = False

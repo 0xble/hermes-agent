@@ -4,7 +4,25 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 
+from gateway.platforms.event import carries_person_input
+
 logger = logging.getLogger("gateway.run")
+
+
+def resume_marker(key: str, turn, entry, human: bool) -> tuple[str, str | None, bool] | tuple[str, str | None, bool, bool]:
+    """Keep the opener's progress flag and the running input's resend eligibility."""
+    marker = (key, getattr(entry, "active_turn_token", None), human)
+    opener = getattr(turn, "event", None)
+    # Rotation records the new verdict before installing the follow-up event. A second
+    # shutdown pass may instead find that the draining turn has released its event.
+    person_input = getattr(opener, "_resend_person_input", None)
+    if not isinstance(person_input, bool):
+        running = (getattr(turn, "follow_up_event", None) or opener) if opener is not None else None
+        person_input = (carries_person_input(running) if running is not None
+                        else getattr(entry, "active_turn_person_input", None))
+    if isinstance(person_input, bool) and person_input != human:
+        return (*marker, person_input)
+    return marker
 
 
 def _spool_slot(runner, mapping, key, value) -> int:

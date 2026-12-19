@@ -746,6 +746,7 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
     @staticmethod
     def _build_startup_resume_event(
         source: SessionSource, resume_marker: Optional[str], *, human: bool = True,
+        person_input: Optional[bool] = None,
     ) -> MessageEvent:
         """Build the exact internal event used to auto-continue one restart marker.
 
@@ -757,6 +758,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                              message_id=getattr(source, "message_id", None), internal=True,
                              reply_anchor_override=getattr(source, "message_id", None))
         event._resume_human = bool(human)
+        # The empty continuation has no text to classify. Reuse the input verdict, not progress.
+        event._merged_person_input = person_input if isinstance(person_input, bool) else bool(human)
         if resume_marker:
             # Keep the transport reply anchor for threading, but admit each interruption marker
             # under its own outbox identity so one marker resumes at most once.

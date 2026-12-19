@@ -250,7 +250,7 @@ class SessionLifecycleMixin(SessionStoreHost):
 
     def _persist_turn_marker(
         self, session_key: str, token: Optional[str], started_at: Optional[datetime],
-        *, human: bool = True, expected_token: Optional[str] = None,
+        *, human: bool = True, person_input: Optional[bool] = None, expected_token: Optional[str] = None,
     ) -> bool:
         """Persist the active-turn pair outside ``_lock`` BEFORE publishing it in memory."""
         def _prepare(entry: SessionEntry):
@@ -260,6 +260,7 @@ class SessionLifecycleMixin(SessionStoreHost):
             candidate["active_turn_token"] = token
             candidate["active_turn_started_at"] = _iso(started_at)
             candidate["active_turn_human"] = bool(human)
+            candidate["active_turn_person_input"] = person_input
             touched = _now() if started_at is not None else None
             if touched is not None:
                 # Keeps the legacy 120s startup heuristic working for an older binary during a
@@ -273,25 +274,57 @@ class SessionLifecycleMixin(SessionStoreHost):
             current.active_turn_token = token
             current.active_turn_started_at = started_at
             current.active_turn_human = bool(human)
+            current.active_turn_person_input = person_input
             if touched is not None:
                 current.updated_at = touched
             return True
 
         return self._persist_entry_candidate(session_key, _prepare, _publish)
 
-    def mark_turn_active(self, session_key: str, *, human: bool = True) -> Optional[str]:
+    def mark_turn_active(self, session_key: str, *, human: bool = True, person_input: Optional[bool] = None) -> Optional[str]:
         """Persist exact ownership of the running agent turn; returns the opaque token for
         :meth:`clear_turn_active`. Re-marking replaces the previous token so a stale asynchronous
         unwind cannot clear a newer turn."""
         token = uuid.uuid4().hex
         # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
         # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
-        return token if self._persist_turn_marker(session_key, token, datetime.now(UTC), human=human) else None
+        return token if self._persist_turn_marker(session_key, token, datetime.now(UTC), human=human, person_input=person_input) else None
 
     def clear_turn_active(self, session_key: str, token: str) -> bool:
         """Compare-and-swap clear an active-turn marker; ``False`` when the entry disappeared or a
         newer turn owns it."""
         return self._persist_turn_marker(session_key, None, None, expected_token=token)
+
+    def update_turn_person_input(self, session_key: str, token: Optional[str], person_input: bool) -> bool:
+        """Re-judge who can resend the turn *token* owns (an in-band hand-off, a person's steer),
+        leaving its ownership, start time and attended-progress flag as they were."""
+        def _resume_marked(entry: SessionEntry) -> bool:
+            # A shutdown pre-marked this same turn for resume before draining; crash recovery keeps
+            # that marker's verdict, so it follows the re-judgement too.
+            return bool(entry.resume_pending and entry.resume_turn_id == token)
+
+        def _prepare(entry: SessionEntry):
+            if not token or entry.active_turn_token != token:
+                return ("abort", None, None)
+            resume = _resume_marked(entry)
+            if entry.active_turn_person_input is person_input and (
+                    not resume or entry.resume_person_input is person_input):
+                return ("noop", None, None)
+            candidate = entry.to_dict()
+            candidate["active_turn_person_input"] = person_input
+            if resume:
+                candidate["resume_person_input"] = person_input
+            return ("write", candidate, None)
+
+        def _publish(current: SessionEntry, _state) -> bool:
+            if current.active_turn_token != token:
+                return False
+            if _resume_marked(current):
+                current.resume_person_input = person_input
+            current.active_turn_person_input = person_input
+            return True
+
+        return self._persist_entry_candidate(session_key, _prepare, _publish)
 
     def record_progress_card(self, session_key: str, chat_id: str, message_id: str) -> bool:
         """Durably note a temporary progress card as sent, owned by this process."""
@@ -388,6 +421,7 @@ class SessionLifecycleMixin(SessionStoreHost):
                         entry.resume_predecessor_turn_id = entry.resume_turn_id
                         entry.resume_turn_id = entry.active_turn_token
                         entry.resume_human = bool(entry.active_turn_human)
+                        entry.resume_person_input = entry.active_turn_person_input
                         entry.restart_note_reconcile_attempts = 0
                         entry.last_resume_marked_at = now
                         promoted += 1
@@ -398,6 +432,7 @@ class SessionLifecycleMixin(SessionStoreHost):
                     entry.resume_predecessor_turn_id = None
                     entry.resume_turn_id = entry.active_turn_token
                     entry.resume_human = bool(entry.active_turn_human)
+                    entry.resume_person_input = entry.active_turn_person_input
                     # Notes are append-only: a newly discovered interruption gets a new marker
                     # and never reuses, clears, or replaces a predecessor's visible note.
                     entry.restart_note_reconcile_attempts = 0
@@ -405,6 +440,7 @@ class SessionLifecycleMixin(SessionStoreHost):
                     promoted += 1
             entry.active_turn_token = None
             entry.active_turn_started_at = None
+            entry.active_turn_person_input = None
             return True
 
         self._update_all_entries_locked(_promote)
@@ -417,6 +453,7 @@ class SessionLifecycleMixin(SessionStoreHost):
                 return False
             entry.active_turn_token = None
             entry.active_turn_started_at = None
+            entry.active_turn_person_input = None
             return True
         return self._update_all_entries_locked(_discard)
 
@@ -429,9 +466,10 @@ class SessionLifecycleMixin(SessionStoreHost):
         return bool(self.mark_resume_pending_many([(session_key, turn_id, human)], reason))
 
     def mark_resume_pending_many(
-        self, markers: list[tuple[str, Optional[str], bool]], reason: str = "restart_timeout",
+        self, markers: list[tuple[str, Optional[str], bool] | tuple[str, Optional[str], bool, bool]],
+        reason: str = "restart_timeout",
     ) -> list[str]:
-        """Durably mark ``(key, turn_id, human)`` requests with one off-lock full save.
+        """Durably mark ``(key, turn_id, human[, person_input])`` requests with one off-lock full save.
 
         Return every eligible key, including unchanged same-turn markers: interruption
         notes are owed independently of whether this pass needed to write. Tokenless
@@ -449,12 +487,13 @@ class SessionLifecycleMixin(SessionStoreHost):
             return self._persist_resume_markers(markers, reason)
 
     def _persist_resume_markers(self, markers, reason) -> list[str]:
-        fields = ("resume_pending", "resume_reason", "resume_human", "resume_marker_token",
+        fields = ("resume_pending", "resume_reason", "resume_human", "resume_person_input", "resume_marker_token",
                   "resume_turn_id", "resume_predecessor_turn_id", "last_resume_marked_at")
         marked, previous = [], []
         try:
             with self._lock:
-                for session_key, turn_id, human in markers:
+                for marker in markers:
+                    session_key, turn_id, human = marker[:3]
                     entry = self._entries.get(session_key)
                     if entry is None or entry.suspended:
                         continue  # never override an explicit suspension (hard forced-wipe)
@@ -462,12 +501,15 @@ class SessionLifecycleMixin(SessionStoreHost):
                     human = bool(human)
                     same_turn = bool(turn_id and entry.resume_pending and entry.resume_turn_id == turn_id)
                     previous_resume_turn_id = entry.resume_turn_id if entry.resume_pending else None
-                    if same_turn and entry.resume_reason == reason and entry.resume_human == human:
+                    person_input = marker[3] if len(marker) == 4 else None
+                    if (same_turn and entry.resume_reason == reason and entry.resume_human == human
+                            and entry.resume_person_input == person_input):
                         continue
                     before = tuple(getattr(entry, key) for key in fields)
                     entry.resume_pending = True
                     entry.resume_reason = reason
                     entry.resume_human = human
+                    entry.resume_person_input = person_input
                     if not same_turn:
                         entry.resume_marker_token = uuid.uuid4().hex
                         entry.resume_predecessor_turn_id = previous_resume_turn_id
@@ -741,7 +783,7 @@ class SessionLifecycleMixin(SessionStoreHost):
             return True
 
         cleared = dict(resume_pending=False, resume_reason=None, resume_marker_token=None,
-                       resume_turn_id=None, resume_predecessor_turn_id=None, resume_human=True,
+                       resume_turn_id=None, resume_predecessor_turn_id=None, resume_human=True, resume_person_input=None,
                        last_resume_marked_at=None)
 
         def _prepare(entry: SessionEntry):
