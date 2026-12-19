@@ -1667,6 +1667,18 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
     return bool(cron_cfg.get("wrap_response", True))
 
 
+def _format_cron_response(job: dict, content: str, user_cfg: Any) -> str:
+    if not _should_wrap_cron_response(job, user_cfg):
+        return content
+    task_name = job.get("name", job["id"])
+    return (
+        f"Cronjob Response: {task_name}\n"
+        f"(job_id: {job.get('id', '')})\n"
+        f"-------------\n\n"
+        f"{content}\n\n"
+        "To stop or manage this job, send me a new message "
+        f"(e.g. \"stop reminder {task_name}\")."
+    )
 
 
 def _deliver_result(
@@ -1717,25 +1729,12 @@ def _deliver_result(
     user_cfg = None
     with contextlib.suppress(Exception):
         user_cfg = _sched.load_config()
-    wrap_response = _should_wrap_cron_response(job, user_cfg)
+    delivery_content = _format_cron_response(job, content, user_cfg)
     # Mark live sends FINAL so the platform pushes them (Telegram "important" mode mutes otherwise).
     notify_delivery = _cron_delivery_notify_enabled(user_cfg)
     # Targets acked with NO evidence (bare SendResult(success=True) — Slack/Matrix/Mattermost);
     # persisted as ``last_delivery_unverified`` so `hermes cron list` shows it.
     unverified_targets: list = []
-    if wrap_response:
-        task_name = job.get("name", job["id"])
-        delivery_content = (
-            f"Cronjob Response: {task_name}\n"
-            f"(job_id: {job.get('id', '')})\n"
-            f"-------------\n\n"
-            f"{content}\n\n"
-            "To stop or manage this job, send me a new message "
-            f"(e.g. \"stop reminder {task_name}\")."
-        )
-    else:
-        delivery_content = content
-
     from gateway.platforms.base import BasePlatformAdapter
     # Bridge media-policy config into the env vars the path validator reads. The gateway does this
     # at boot; standalone runs (`hermes cron run`) did not, silently dropping files. Idempotent.

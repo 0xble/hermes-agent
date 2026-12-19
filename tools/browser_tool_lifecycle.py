@@ -14,6 +14,7 @@ from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from browser import session_lifecycle
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from tools.browser_tool_origin import origin as _bt
 from tools import browser_tool_cdp as _cdp
@@ -779,8 +780,7 @@ def _cleanup_single_browser_session(task_id: str) -> None:
 
 
 def cleanup_profile_browsers(home_key: str) -> None:
-    from browser.session_lifecycle import cleanup_profile_browsers as cleanup_profile
-    cleanup_profile(home_key)
+    session_lifecycle.cleanup_profile_browsers(home_key)
 
 
 def cleanup_profile_sessions(home_key: str) -> None:

@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from agent.runtime_session_store import is_worker_process
+from persistence.authority.coordination import cancelled_delegation_payload
 
 logger = logging.getLogger(__name__)
 
@@ -126,8 +127,6 @@ def reconcile_checkpoint(conn, event, result, expected_state, terminal_status=No
     task, partial = json.loads(row[0] or "{}"), json.loads(row[1] or "{}")
     task.setdefault("is_batch", bool(event.get("is_batch")))
     if row[2] == "dropped":
-        from persistence.authority.coordination import cancelled_delegation_payload
-
         stopped_event, stopped_result = cancelled_delegation_payload(event, result)
         _, partial = cancelled_delegation_payload({}, partial)
         event.clear()

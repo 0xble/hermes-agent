@@ -547,6 +547,14 @@ class PluginDispatchMixin:
             )
         return _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
 
+    def _skipped_hook_block_message(self, hook_name: str, cb: Callable, reason: str) -> str:
+        if hook_name == "pre_tool_call" and reason in {"callback_timeout", "callback_already_running"}:
+            return self._pre_tool_call_timeout_block_message(hook_name, cb)
+        message = _fail_closed_block_message(hook_name, reason)
+        if owner := self._tracked_hook_owner(hook_name, cb):
+            message += f" (plugin '{owner}')"
+        return message
+
     def _run_hook_callbacks(self, hook_name: str, callbacks: Any, kwargs: dict[str, Any],
                             failed: Optional[list] = None) -> list[Any]:
         """:meth:`invoke_hook`'s loop over ``callbacks``; each one that raised or timed out is
@@ -582,14 +590,7 @@ class PluginDispatchMixin:
                         if failed is not None:
                             failed.append(cb)
                         if cb_fail_closed:  # policy hook: fail closed with a block directive
-                            if hook_name == "pre_tool_call" and ret.reason in {
-                                "callback_timeout", "callback_already_running",
-                            }:
-                                message = self._pre_tool_call_timeout_block_message(hook_name, cb)
-                            else:
-                                message = _fail_closed_block_message(hook_name, ret.reason)
-                                if owner := self._tracked_hook_owner(hook_name, cb):
-                                    message += f" (plugin '{owner}')"
+                            message = self._skipped_hook_block_message(hook_name, cb, ret.reason)
                             results.append({"action": "block", "message": message})
                         continue
                 else:

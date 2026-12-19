@@ -2,19 +2,43 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from typing import Any, Optional
+
+from agent.subagents import auto_resume
+from persistence.authority.coordination import cancelled_delegation_payload
+from persistence.sqlite.authority import subagents as subagent_store
 
 
 logger = logging.getLogger('agent.subagents.background')
+
+
+def _mark_resume_reports(task: dict, results: list, reports: dict, promised: dict) -> bool:
+    """Mark unfinished slots and return whether the scheduler owns every report."""
+    if not reports:
+        return False
+    # A child still running at owner exit has no partial to identify its slot.
+    slots = {r["task_index"]: r for r in results if r.get("status") == "unknown"}
+    for sid, record in reports.items():
+        entry = slots.get(record.get("task_index"))
+        if entry is None:
+            continue
+        entry.update(subagent_id=sid, waiting_to_resume=True)
+        if auto := promised.get(sid):
+            entry["auto_resume"] = auto
+    n_tasks = len(task.get("task_indexes") or task.get("goals") or [0])
+    finished = any(r.get("status") != "unknown" and not auto_resume.waiting_on_resume(r) for r in results)
+    return len(reports) >= n_tasks and not finished
 
 
 def recover_abandoned_delegations() -> int:
     """Classify records whose owning process disappeared as outcome unknown; children a multi-child unit had already
     recorded (``record_unit_child``) are replayed with their real results."""
     from agent.subagents.background import (
-        _DB_LOCK, _ROUTING_KEYS, _db_path, _owner_liveness, _transaction, json, recovered_children,
-        redact_child_result, redact_completion_event, require_ledger_owner, time,
+        _DB_LOCK, _ROUTING_KEYS, _db_path, _owner_liveness, _transaction, recovered_children,
+        redact_child_result, redact_completion_event, require_ledger_owner,
     )
     require_ledger_owner()
     alive = _owner_liveness()
@@ -23,15 +47,11 @@ def recover_abandoned_delegations() -> int:
     now, recovered = time.time(), 0
     # Each child of a dead owner keeps a resumable record (``delegate_tool_resumable``). Its git probes run here,
     # before the ledger's write lock is taken, so no other writer waits on them.
-    from persistence.sqlite.authority.subagents import recover_subagents  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     from agent.subagents.resumable import _limits, plan_recovery, recovered_records as stopped_records  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     from agent.subagents.resumable import subagent_recoveries  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     plan = plan_recovery(_db_path(), alive)
     # ``{subagent_id: (record as stored, its resumable write)}``, built before the write lock is taken.
     stopped = stopped_records(plan)
-    from agent.subagents.auto_resume import waiting_on_resume
-    from persistence.sqlite.authority.subagents import OWED_SQL
-    from persistence.authority.coordination import cancelled_delegation_payload
     promised_ids: set[str] = set()
     with _DB_LOCK, _transaction() as conn:
         rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
@@ -145,34 +165,23 @@ def recover_abandoned_delegations() -> int:
             # Expiry ends manual continuation but does not erase the scheduler's one report.
             owed = {sid: json.loads(document) for sid, document in conn.execute(
                 "SELECT subagent_id, record_json FROM resumable_subagents "
-                f"WHERE state IN ('resumable', 'expired') AND {OWED_SQL} "
+                f"WHERE state IN ('resumable', 'expired') AND {subagent_store.OWED_SQL} "
                 "AND json_extract(record_json, '$.unit_id')=?", (delegation_id,),
             )}
-            silent = False
             promised, records = {}, {}
             if not cancelled and (records := _continuable(conn, delegation_id, stopped)):
                 continuable = list(records)
                 diagnostics["resumable_subagent_ids"] = continuable
-                from agent.subagents.auto_resume import boot_notice
-                notice, promised = boot_notice(records, stopped)
+                notice, promised = auto_resume.boot_notice(records, stopped)
                 promised_ids.update(promised)
                 error += notice or (
                     " Its subagents can be continued on their own conversation and worktree: "
                     "delegate_task(action='continue', subagent_id=..., message=...); check git state and the "
                     "last tool before re-running side effects.")
             reports = {**owed, **{sid: records[sid] for sid in promised}}
-            if reports:
-                # A child still running at owner exit has no partial to identify its slot.
-                slots = {r["task_index"]: r for r in recovered_results or () if r.get("status") == "unknown"}
-                for sid, record in reports.items():
-                    if entry := slots.get(record.get("task_index")):
-                        entry.update(subagent_id=sid, waiting_to_resume=True)
-                        if auto := promised.get(sid):
-                            entry["auto_resume"] = auto
-                n_tasks = len(task.get("task_indexes") or task.get("goals") or [0])
-                finished = any(r.get("status") != "unknown" and not waiting_on_resume(r) for r in recovered_results or ())
-                silent = len(reports) >= n_tasks and not finished  # the scheduler reports each child: no wake
-                diagnostics.update({"waiting_to_resume": list(reports)} if silent else {})
+            silent = _mark_resume_reports(task, recovered_results or [], reports, promised)
+            if silent:
+                diagnostics["waiting_to_resume"] = list(reports)
             event = {
                 "type": "async_delegation", "delegation_id": delegation_id, "session_key": session_key,
                 "origin_ui_session_id": origin_ui, "origin_session_id": origin_sid or "",
@@ -188,10 +197,10 @@ def recover_abandoned_delegations() -> int:
             # A concurrent session stop needs the original outcomes, not the notice's waiting labels.
             if recovered_results:
                 visible = [r for r in recovered_results
-                           if not waiting_on_resume(r) or not r.get("subagent_id") or r["subagent_id"] in promised]
+                           if not auto_resume.waiting_on_resume(r) or not r.get("subagent_id") or r["subagent_id"] in promised]
                 # Removing a dismissed or already reported child must not wake the parent just to announce waits.
-                silent = silent or all(waiting_on_resume(r) for r in visible)
-                event["results"] = [{**r, "status": "waiting_to_resume"} if waiting_on_resume(r) else r for r in visible]
+                silent = silent or all(auto_resume.waiting_on_resume(r) for r in visible)
+                event["results"] = [{**r, "status": "waiting_to_resume"} if auto_resume.waiting_on_resume(r) else r for r in visible]
             delivery = "delivered" if silent else "pending"
             if cancelled:
                 event, result = cancelled_delegation_payload(event, result, cancelled_error)
@@ -204,7 +213,7 @@ def recover_abandoned_delegations() -> int:
             recovered += 1
         # The subagent half lands in this same transaction: each record still held by its dead owner becomes
         # resumable, ``auto_promised`` stamped on the ids the scheduler will report on.
-        recover_subagents(conn, subagent_recoveries(stopped, promised_ids), _limits(), now)
+        subagent_store.recover_subagents(conn, subagent_recoveries(stopped, promised_ids), _limits(), now)
     return recovered
 
 
@@ -212,8 +221,6 @@ def _continuable(conn, unit_id: str, recovered: dict[str, Any]) -> dict[str, dic
     """Every child of the async unit *unit_id* its parent can continue once this recovery lands: the ones it
     finishes (*recovered*), and the ones that recorded their own resumable stop before the owner exited; oldest
     first, a record whose TTL already passed left out (the recovery's limits pass retires it)."""
-    import time  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
-    import json
     now, rows = time.time(), {}
     for sid, created, expires, raw in conn.execute(
             "SELECT subagent_id, created_at, expires_at, record_json FROM resumable_subagents "
@@ -906,14 +913,13 @@ def failed_delegations_for_session(
         task, result = _json_object(task_json), redact_child_result(_json_object(result_json))
         goals = task.get("goals") if isinstance(task.get("goals"), list) and task["goals"] else [task.get("goal") or ""]
         tasks = result["results"] if isinstance(result.get("results"), list) else [] if task.get("is_batch") else [result]
-        from agent.subagents.auto_resume import waiting_on_resume
-        if waiting_on_resume(result):  # every child waits on its automatic resume (or its one give-up failure)
+        if auto_resume.waiting_on_resume(result):  # every child waits on its automatic resume (or its one give-up failure)
             continue
         if not tasks and str(state).lower() in _FAILED_TASK_STATES:
             tasks = [{"task_index": i, "error": result.get("error")} for i in task.get("task_indexes") or [0]]
         for entry in tasks:
             status = str(entry.get("status") or state or "").lower()
-            if status not in _FAILED_TASK_STATES or waiting_on_resume(entry):
+            if status not in _FAILED_TASK_STATES or auto_resume.waiting_on_resume(entry):
                 continue
             index = entry.get("task_index") if isinstance(entry.get("task_index"), int) else 0
             error = entry.get("error") or result.get("error")

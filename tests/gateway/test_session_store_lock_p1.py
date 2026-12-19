@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.session_store_async import run_store_call, run_store_lookup
+from tests.waiting import async_wait_until
 
 
 class _HeldStore:
@@ -63,11 +64,10 @@ async def _assert_async_entry_yields(task_factory, lock, entered, release):
     task = asyncio.create_task(task_factory())
     try:
         # A failure before lock acquisition must surface as that failure, not strand a worker.
-        while not entered.is_set():
-            if task.done():
-                await task
-                pytest.fail("operation returned without entering the store")
-            await asyncio.sleep(0.001)
+        await async_wait_until(lambda: entered.is_set() or task.done(), what="store entry")
+        if task.done():
+            await task
+            pytest.fail("operation returned without waiting for the store lock")
         tick = asyncio.Event()
         asyncio.get_running_loop().call_soon(tick.set)
         await tick.wait()
