@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from hermes_cli.model_switch_providers import user_alias_table
+from hermes_cli.model_alias_runtime import user_alias_table
 
 _REFERENCE = re.compile(r"\A@([A-Za-z0-9_-]+)\Z")
 _ALIAS_FIELDS = ("model", "provider", "base_url", "api_key", "key_env", "reasoning_effort", "service_tier")
