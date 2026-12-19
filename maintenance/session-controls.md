@@ -161,10 +161,13 @@ existing automation owner keys as shared redirects. Source histories are not
 combined. The closing note states the choice, its reason, and continuing owners.
 Receipt IDs, transfer intentions and verified moves persist independently of
 discovery, so a restart cannot forget an item already moved. Receipt IDs are
-saved before polling. `pending`, `posted` and `sent_unconfirmed` keep retirement
+saved before polling. `pending`, `unconfirmed` and a missing receipt keep retirement
 pending after each bounded 60-second check. Existing housekeeping and an explicit
-retire request resume status reads of that exact receipt, never another handoff send. Only
-`delivered` or `replied` permits an unaccepted handoff's transfer and closing.
+retire request resume reads of that exact receipt, never another handoff send. The
+one exception is the plugin's `expired` refusal (the note waited over 600 seconds
+for the gateway and was never delivered): it is cleared with the saved id, and the
+next pass queues the same note again. Other refusals fail closed. Only `delivered`
+permits an unaccepted handoff's transfer and closing.
 Destination acceptance is independent delivery proof when the exact keyed task,
 creator, title, kind and destination assignment are verified and its original
 brief survives as a context prefix or in task history. Acceptance reads the

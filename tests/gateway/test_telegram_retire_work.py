@@ -924,3 +924,46 @@ async def test_mailbox_note_is_queued_once_and_read_from_the_gateway_receipt(run
     await work.publish_note(r.runner, r.source, request)
     assert not list((root / "inbox").glob("*.json"))
     assert await work.read_receipt(r.runner, r.source, request["id"], 0) == receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["expired", "target_unknown"])
+async def test_an_expired_note_is_queued_again_as_the_same_note(runtime, monkeypatch, tmp_path, reason):
+    """The plugin refuses a note that waited over 600 s as `expired`, never delivering it late."""
+    r = runtime
+    r.runner._resolve_profile_home_for_source = lambda _: tmp_path
+    root = tmp_path / "session-relay"
+    monkeypatch.setattr(work, "RELAY_CONFIRM_WAIT", 0)
+    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=AssertionError("no CLI call")))
+    await retire.save(r.runner, r.source, r.state)
+    item = {"id": "context:next", "kind": "context", "record": {"summary": "Keep the limits."}}
+    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
+    with pytest.raises(work.HandoffPending, match="no receipt yet"):
+        await work.receipt(r.runner, r.source, r.state, item, dest)
+    [queued] = list((root / "inbox").glob("*.json"))
+    rid = queued.stem
+    # The gateway was down past the age limit: the drainer refuses the stale note.
+    queued.unlink()
+    (root / "receipts").mkdir()
+    (root / "receipts" / f"{rid}.json").write_text(json.dumps(
+        {"id": rid, "target": "hermes:default/next", "status": "refused", "reason": reason}))
+    if reason != "expired":
+        with pytest.raises(RuntimeError, match="refused target_unknown") as raised:
+            await work.receipt(r.runner, r.source, r.state, item, dest)
+        assert not isinstance(raised.value, work.HandoffPending)
+        assert r.state["handoffs"][item["id"]]["receipt_id"] == rid
+        assert not list((root / "inbox").glob("*.json"))
+        return
+    with pytest.raises(work.HandoffPending, match="expired before delivery"):
+        await work.receipt(r.runner, r.source, r.state, item, dest)
+    saved = (await retire.load(r.runner, r.source))["handoffs"][item["id"]]
+    assert "receipt_id" not in saved and not (root / "receipts" / f"{rid}.json").exists()
+    # The next pass queues the same note, with a fresh age, and confirms it once delivered.
+    with pytest.raises(work.HandoffPending, match="no receipt yet"):
+        await work.receipt(r.runner, r.source, r.state, item, dest)
+    [again] = list((root / "inbox").glob("*.json"))
+    assert again.stem == rid
+    again.unlink()
+    (root / "receipts" / f"{rid}.json").write_text(json.dumps(
+        {"id": rid, "target": "hermes:default/next", "status": "delivered"}))
+    assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == rid

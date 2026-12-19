@@ -78,6 +78,14 @@ async def publish_note(runner, source, request):
     await asyncio.to_thread(_publish, mailbox_root(runner, source), request)
 
 
+def _clear_expired(root, rid):
+    """Drop the plugin's `expired` refusal for `rid`, so the same note can be queued again."""
+    path = root / "receipts" / f"{rid}.json"
+    receipt = _read_json(path)
+    if receipt and receipt.get("status") == "refused" and receipt.get("reason") == "expired":
+        path.unlink(missing_ok=True)
+
+
 async def read_receipt(runner, source, rid, wait):
     """The note's receipt once the gateway writes one, or None if none came within `wait`."""
     path = mailbox_root(runner, source) / "receipts" / f"{rid}.json"
@@ -352,7 +360,7 @@ async def receipt(runner, source, state, item, dest):
     """Preserve work as tasks, or context alone as a non-actionable merge settlement."""
     handoff = state.get("handoffs", {}).get(item["id"], {})
     if handoff.get("receipt_id"):
-        return await confirm_receipt(runner, source, handoff, dest)
+        return await confirm_receipt(runner, source, state, handoff, dest)
     target = address(source, dest["session_id"])
     if item["kind"] == "context":
         body = ("📨 Topic merged\nThe retired topic's lasting subject now lives here. "
@@ -406,7 +414,7 @@ async def receipt(runner, source, state, item, dest):
             if await accepted_handoff_task(runner, source, saved, context, item["kind"], target):
                 return {"accepted_task_id": task_id, "address": target, "destination": dest}
     if handoff.get("receipt_id"):
-        return await confirm_receipt(runner, source, handoff, dest)
+        return await confirm_receipt(runner, source, state, handoff, dest)
     try:
         await assign_task(runner, source, state, task_id, target,
                           item["record"] if item["kind"] == "task" else None)
@@ -434,10 +442,10 @@ async def send_receipt(runner, source, state, item, dest, body, intent):
     handoff = state.setdefault("handoffs", {}).setdefault(item["id"], {"item": item, "moved": False})
     handoff.update(receipt_id=receipt_id, address=target, destination=dest)
     await save(runner, source, state)
-    return await confirm_receipt(runner, source, handoff, dest)
+    return await confirm_receipt(runner, source, state, handoff, dest)
 
 
-async def confirm_receipt(runner, source, handoff, dest):
+async def confirm_receipt(runner, source, state, handoff, dest):
     target = address(source, dest["session_id"])
     receipt_id = handoff["receipt_id"]
     if handoff.get("address") != target:
@@ -452,6 +460,15 @@ async def confirm_receipt(runner, source, handoff, dest):
     # read back, so it is never resent and stays for a later pass to reconcile.
     if status in {"pending", "unconfirmed"}:
         raise HandoffPending(f"Handoff receipt {receipt_id} is not confirmed at {target}: {status}")
+    if status == "refused" and readback.get("reason") == "expired":
+        # The note waited past the plugin's age limit (the gateway was down or busy) and
+        # was never delivered. Clear that refusal and the saved id, so the next pass
+        # queues the same note again with a fresh age.
+        await asyncio.to_thread(_clear_expired, mailbox_root(runner, source), str(receipt_id))
+        handoff.pop("receipt_id", None)
+        handoff.pop("address", None)
+        await save(runner, source, state)
+        raise HandoffPending(f"Handoff receipt {receipt_id} expired before delivery at {target}; it is queued again")
     if status != "delivered":
         reason = readback.get("reason") or readback.get("error") or ""
         raise RuntimeError(f"Handoff receipt {receipt_id} is not confirmed at {target}: {status} {reason}".rstrip())
