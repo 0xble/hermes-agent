@@ -158,8 +158,16 @@ class Sandbox:
             for p in self.profiles.values():
                 if p.srv is not None:
                     p.srv.stop()
-            self._stop_gateways()
-            leaks = _reaper.reap(_reaper.with_home(self.home), *also)
+            # A detached session gateway can publish gateway.pid after the dashboard
+            # exits. Check while its process is still visible, once per profile.
+            find = _reaper.with_home(self.home)
+            stopped = set()
+
+            def remaining():
+                self._stop_gateways(stopped)
+                return find()
+
+            leaks = _reaper.reap(remaining, *also)
         finally:
             if not self._released:
                 self._released = True
@@ -169,11 +177,12 @@ class Sandbox:
                               f"{_reaper.REAP_TIMEOUT:.0f}s and were killed:\n  " + "\n  ".join(leaks))
 
 
-    def _stop_gateways(self) -> None:
+    def _stop_gateways(self, stopped: set[Path]) -> None:
         """Under the attach model a TUI starts the gateway daemon (setsid, outside the dashboard's
         process group), which outlives its viewer by design: stop it the way a user would."""
         for home in (self.hermes_home, *sorted((self.hermes_home / "profiles").glob("*"))):
-            if (home / "gateway.pid").exists():
+            if home not in stopped and (home / "gateway.pid").exists():
+                stopped.add(home)
                 with contextlib.suppress(Exception):
                     subprocess.run([sys.executable, "-m", "hermes_cli.main", "gateway", "stop"],
                                    env=self.env({"HERMES_HOME": str(home)}), cwd=str(self.home),

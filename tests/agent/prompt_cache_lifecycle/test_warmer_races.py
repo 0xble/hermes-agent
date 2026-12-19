@@ -234,7 +234,7 @@ def test_a_route_without_cache_prices_is_never_warmed(tmp_path, monkeypatch):
         db.close()
 
 
-def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path):
+def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path, monkeypatch):
     """Pause the timer thread after its reply passed the reset-epoch check and before it adds to the
     running totals; run ``/new`` meanwhile. The reset waits for the add and then zeroes it, so the
     fresh session's totals never carry the old refresh."""
@@ -246,35 +246,31 @@ def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path):
         paused, resume, reached, inside = (threading.Event() for _ in range(4))
         order: list[str] = []
 
-        def worker_trace(frame, event, arg):  # a scheduler pause only: no return value or branch is patched
-            if frame.f_code is pcw.PromptCacheWarmer._add_to_session_totals.__code__:
-                if event == "call":
-                    paused.set()
-                    assert resume.wait(10)
-                elif event == "return":
-                    order.append("add")
-            return worker_trace
+        # Pause at the 2 contested operations without tracing every line of the SDK.
+        add = warmer._add_to_session_totals
+        totals_lock = pcw.session_totals_lock
 
-        def reset_trace(frame, event, arg):
-            if frame.f_code is pcw.session_totals_lock.__code__ and event == "return":
-                reached.set()  # the reset holds the lock object and is entering it
-            elif frame.f_code is AIAgent.reset_session_state.__code__ and event == "line" and reached.is_set():
-                if not inside.is_set():  # the first statement past the ``with``: the lock was acquired
-                    order.append("reset")
-                    inside.set()
-            return reset_trace
+        def paused_add(*args, **kwargs):
+            paused.set()
+            assert resume.wait(10)
+            add(*args, **kwargs)
+            order.append("add")
 
-        def traced(target, trace, *args):
-            sys.settrace(trace)
-            try:
-                target(*args)
-            finally:
-                sys.settrace(None)
+        @contextmanager
+        def observed_lock(owner):
+            lock = totals_lock(owner)
+            reached.set()
+            with lock:
+                order.append("reset")
+                inside.set()
+                yield
 
-        worker = threading.Thread(target=traced, args=(warmer._refresh, worker_trace, run))
+        monkeypatch.setattr(warmer, "_add_to_session_totals", paused_add)
+        monkeypatch.setattr(pcw, "session_totals_lock", observed_lock)
+        worker = threading.Thread(target=warmer._refresh, args=(run,))
         worker.start()
         assert paused.wait(5)
-        reset = threading.Thread(target=traced, args=(AIAgent.reset_session_state, reset_trace, agent))
+        reset = threading.Thread(target=AIAgent.reset_session_state, args=(agent,))
         reset.start()
         assert reached.wait(5)  # the reset reached the contested lock while the add is paused inside it
         # Without the shared lock the reset's body runs now; with it, it cannot until the add returns.

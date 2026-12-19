@@ -1399,8 +1399,7 @@ def _interpreter_is_shell(script_text: str) -> bool:
     file itself. A shebang naming a known non-shell interpreter (``node``, ``python3`` …), directly
     or through ``env`` (``-S`` and other options skipped), means the text is that language, not
     shell: tokenizing it as shell turns string literals and ``import … from "./x.js"`` specifiers
-    into fake command words. Paths found there are still read and scanned by the walk, but as
-    mentions, which never fail closed."""
+    into fake command words. Only local data files qualify for the softer walk."""
     if not script_text.startswith("#!"):
         return True
     words = script_text[2:].split("\n", 1)[0].split()
@@ -1422,6 +1421,15 @@ def _env_interpreter(words: list[str]) -> str:
         elif "=" not in word:
             return _executable_name(word)
     return ""
+
+
+def _is_local_data_file(path: Path) -> bool:
+    """An interpreter name alone cannot excuse a runnable, special or unknown target."""
+    try:
+        mode = path.stat().st_mode
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISREG(mode) and not (mode & 0o111)
 
 
 def _soft_target_is_shell(path: Path, text: str, *, written: bool = False) -> bool:
@@ -1486,22 +1494,21 @@ def _collect_heredoc_written_scripts(
 
 
 def _walk_candidates(
-    command: str, walk_command: str, cwd: Optional[str], executed: bool, soft: bool,) -> list[tuple[Path, bool, bool, bool]]:
+    command: str, walk_command: str, cwd: Optional[str], executed: bool, soft: bool, *, remote: bool,
+) -> Iterator[tuple[Path, bool, bool, bool]]:
     """Referenced-script candidates: executed-view paths first, then paths only mentioned in masked
     bodies. A heredoc body written to a candidate path is that script's text (see the walk); a body
     that is only written stays documentation (#88336)."""
-    candidates = [
-        (path, executed, by_shell, soft) for path, by_shell in _iter_referenced_shell_scripts(
-        walk_command, cwd=cwd,
-    )
-    ]
+    for path, by_shell in _iter_referenced_shell_scripts(walk_command, cwd=cwd):
+        # A shell launcher can run a non-executable file. Remote text has no
+        # trustworthy local mode. Never stat a cloud placeholder to classify it.
+        if soft and (by_shell or remote or (not _on_cloud_path(path) and not _is_local_data_file(path))):
+            yield path, True, by_shell, False
+        else:
+            yield path, executed, by_shell, soft
     if walk_command != command:
-        candidates += [
-            (path, False, by_shell, False) for path, by_shell in _iter_referenced_shell_scripts(
-            command, cwd=cwd,
-        )
-        ]
-    return candidates
+        for path, by_shell in _iter_referenced_shell_scripts(command, cwd=cwd):
+            yield path, False, by_shell, False
 
 
 # How thoroughly a path has been checked: a later reference needing a stronger check rescans it, so
@@ -1784,6 +1791,7 @@ def _contains_unsafe_gateway_action(
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
     for script_path, candidate_executed, by_shell, soft in _walk_candidates(
         command, walk_command, cwd, executed and not soft_refs, soft_refs,
+        remote=read_remote_script is not None,
     ):
         # Do not touch a FileProvider path even to discover whether the file is hydrated.
         if _on_cloud_path(script_path):
@@ -1822,7 +1830,7 @@ def _contains_unsafe_gateway_action(
         # Relative references inside a script resolve against that script's directory, not the cwd.
         # A shell launcher (`bash X`, `source X`) ignores X's shebang; a direct run follows it; a
         # file non-shell code names is read by its shebang, else its suffix. Shell text that runs
-        # is checked as a run; in non-shell code every path is a soft reference.
+        # is checked as a run. Only references to local data files can stay soft.
         if by_shell:
             as_shell = True
         elif soft:
