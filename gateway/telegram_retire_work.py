@@ -55,15 +55,16 @@ def _read_json(path):
 def _publish(root, request):
     """Queue the note once: never over a queued, claimed or settled copy of the same id."""
     import os
-    from datetime import datetime, timezone
+    import uuid
+    from datetime import UTC, datetime
     rid = request["id"]
     inbox = root / "inbox"
     inbox.mkdir(parents=True, exist_ok=True)
     if ((inbox / f"{rid}.json").exists() or (root / "claimed" / f"{rid}.json").exists()
             or (root / "receipts" / f"{rid}.json").exists()):
         return
-    record = {**request, "created_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds")}
-    tmp = inbox / f".{rid}.{os.getpid()}.tmp"
+    record = {**request, "created_at": datetime.now(UTC).isoformat(timespec="milliseconds")}
+    tmp = inbox / f".{rid}.{uuid.uuid4().hex}.tmp"
     tmp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
     try:
         os.link(tmp, inbox / f"{rid}.json")  # exclusive: a concurrent copy wins, this one is dropped
