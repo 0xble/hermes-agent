@@ -9,17 +9,17 @@ def _kanban_create_description() -> str:
     return schema.get("description") or schema["function"]["description"]
 
 
-def test_delegate_guidance_sends_durable_work_to_a_task_keyed_card():
+def test_delegate_guidance_checks_kanban_before_starting_durable_work():
     for independent in (False, True):
         text = _build_top_level_description(independent_completions=independent)
         assert "Keep bounded changes with the current owner" in text
         assert "background process" in text
         assert "independent owner" in text
         assert "kanban_create" in text
-        assert "after checking for an existing card or task" in text
+        assert "checking for an existing Kanban card" in text
         assert "goal_mode=true" in text
         assert "cronjob or terminal(background" not in text
-        assert "a scheduled job -> cronjob" in text
+        assert "scheduled job -> cronjob" in text
 
 
 def test_kanban_create_guidance_invites_any_session_to_start_durable_work():
@@ -29,10 +29,9 @@ def test_kanban_create_guidance_invites_any_session_to_start_durable_work():
     assert "priority queue" in text
     assert "bounded changes" in text and "verify" in text
     assert "independent owner" in text
-    # Check for existing work first, and key to a task only when the card delivers all of it
-    # (2026-11-29: a card was created without a check and keyed task:vps-preswitch-qa-20261129).
-    assert "First check for existing work" in text and "kanban_list" in text and "is:open" in text
-    assert "task:<that task's uuid>" in text and "else card:<key>" in text
+    # Continue a matching card, and reuse the creation key on retries.
+    assert "First check for existing work" in text and "kanban_list" in text
+    assert "reuse the same key on retries" in text
     assert "Done when:" in text and "Proof:" in text
     assert "Orchestrator workers also use it" in text
     # The install's creation gates refuse these, so the description states them up front (#7201).
@@ -45,7 +44,7 @@ def test_kanban_create_guidance_invites_any_session_to_start_durable_work():
 
 def test_tool_pin_is_keyed_by_the_running_commit(monkeypatch):
     """A deploy of new code must re-derive pinned tool definitions, so guidance changes reach live sessions."""
-    import hermes_cli.version_info as version_info
+    from hermes_cli import version_info
     import agent.tool_snapshot as mcp_tool_agent
 
     monkeypatch.setattr(version_info, "get_code_identity", lambda refresh=False: {"sha": "a" * 40, "version": "0.0.0"})
@@ -57,11 +56,12 @@ def test_kanban_create_schema_requires_what_creation_refuses_without():
     it, so a first call could not succeed. The gates also refuse a body with no Done when, Proof or
     Workspace project line, and a priority that is not a level."""
     schema = KANBAN_CREATE_SCHEMA["parameters"]
-    # What the kanban-task-bridge and projects pre-tool gates refuse a create without.
+    # The tool schema and the installed creation checks must agree.
     assert set(schema["required"]) == {"title", "assignee", "idempotency_key", "priority"}
     for name in ("idempotency_key", "priority"):
         assert schema["properties"][name]["description"].startswith("Required."), name
-    assert "card:<key>" in schema["properties"]["idempotency_key"]["description"]
+    key = schema["properties"]["idempotency_key"]["description"]
+    assert "card:<key>" in key and "same key" in key and "non-archived" in key
     body = schema["properties"]["body"]["description"]
     assert all(line in body for line in ("Done when:", "Proof:", "Workspace project: ~/Workspace/projects/<slug>",
                                          "Workspace project: none"))

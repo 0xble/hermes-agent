@@ -416,19 +416,15 @@ KANBAN_CREATE_SCHEMA = _schema(
         "Use goal_mode=true and a body that "
         "has `Done when:` and `Proof:` lines. First check for existing work: kanban_list for an open "
         "card on the same work (a dispatched worker checks its own card's children with kanban_show "
-        "instead) and continue it, and `tasks query '<key words> is:open'` for an "
-        "open task it delivers (put its #number in the title; key the card idempotency_key "
-        "\"task:<that task's uuid>\" only when it delivers the whole task, else card:<key>). "
-        "Orchestrator workers also use it to fan out — decompose work into child tasks with specific "
-        "assignees, link them into a pipeline, then complete your own task. The dispatcher picks up "
-        "the new tasks on its next tick and spawns the assigned profiles. "
-        "The install's creation gates (kanban-task-bridge and projects plugins) refuse the call, and "
-        "nothing is created, unless: idempotency_key is `card:<key>` (or `task:<task uuid>` to deliver an "
-        "existing task); assignee is set; priority is a level (P0 Critical 200, P1 Urgent 150, P2 High 50, "
-        "P3 Normal 0, P4 Low -50), and P0 to P2 also carry a one-line reason in a body "
-        "line `Priority reason: ...`; the body has `Done when:` and `Proof:` lines and a "
-        "`Workspace project: ~/Workspace/projects/<slug>` line (or `Workspace project: none`); and mapping "
-        "is set on a profile with mappings configured."
+        "instead) and continue it. For new work, choose a stable key and reuse the same key on retries. "
+        "Orchestrator workers also use it to fan out. Decompose work into child cards with "
+        "specific assignees, link them into a pipeline, then complete your own card. The dispatcher picks up "
+        "new cards on its next tick and spawns the assigned profiles. Creation requires that the "
+        "idempotency_key is `card:<key>`, the "
+        "assignee is set and the priority is a level (P0 Critical 200, P1 Urgent 150, P2 High 50, "
+        "P3 Normal 0, P4 Low -50). P0 to P2 also need a one-line `Priority reason: ...`. "
+        "Include `Done when:`, `Proof:` and `Workspace project: ~/Workspace/projects/<slug>` "
+        "(or `Workspace project: none`) on separate body lines. Set mapping on profiles with mappings configured."
     ),
     {
         "title": _prop("string", "Short task title (required)."),
@@ -498,9 +494,8 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "the body before work starts."
         )),
         "idempotency_key": _prop("string", (
-                "Required. `card:<key>` for new work, or `task:<task uuid>` when the card "
-                "delivers that whole existing task. If a non-archived task with this key already "
-                "exists, return that task's id instead of creating a duplicate."
+                "Required. Use `card:<key>` and retry with the same key. "
+                "A matching non-archived card returns its ID instead of creating a duplicate."
         )),
         "priority_reason": _prop("string", (
                 "One non-empty line saying what is broken and the harm, required when priority is "
