@@ -526,6 +526,10 @@ def _handle_computer_use(args: dict[str, Any], *, device_task: Optional[str], **
                         "A human took over this desktop while the action ran; its result was discarded. "
                         "Tell the user what you need and re-capture once they hand back.")
             _fence()  # input actions never receive fence=; refuse before the device op starts
+            # Input is never retargeted by pid/window_id, so ids naming another window get the actionable
+            # mismatch refusal rather than the vault guard's inventory refusal for that unrelated pair.
+            if action in _INPUT_ACTIONS and (refusal := _input_target_id_refusal(backend, action, args)) is not None:
+                return refusal
             guard_desktop(backend, args, sticky=action in _INPUT_ACTIONS)
             _fence()
             result = _dispatch(backend, action, args, fence=_fence, session_id=session_id or None)

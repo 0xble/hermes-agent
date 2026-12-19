@@ -13,6 +13,8 @@ _WINDOW = {"element_index": 0, "role": "AXWindow", "label": "Fixture",
 _BUTTON = {"element_index": 7, "role": "AXButton", "label": "Increment",
            "element_token": "s1234abcd:7", "frame": {"x": 10, "y": 20, "w": 30, "h": 40}}
 _LEGACY = {"pid": 101, "window_id": 202, "session": "test-session", "max_elements": 200}
+# An exact capture resolves the window's owner from the current inventory first.
+_INVENTORY = {"structuredContent": {"windows": [{"app_name": "Fixture", "pid": 101, "window_id": 202, "z_index": 1}]}}
 
 
 def _backend(monkeypatch):
@@ -63,7 +65,8 @@ def test_elements_only_capture_keeps_title_frames_and_driver_tokens(monkeypatch,
     backend = _backend(monkeypatch)
     response = _elements_result()
     response["structuredContent"].update(metadata)
-    monkeypatch.setattr(backend._session, "call_tool", lambda name, args: response)
+    monkeypatch.setattr(backend._session, "call_tool",
+                        lambda name, args: _INVENTORY if name == "list_windows" else response)
     cap = backend.capture(mode, pid=101, window_id=202)
     assert cap.window_title == metadata.get("window_title", _WINDOW["label"])
     assert [(e.index, e.bounds, e.element_token) for e in cap.elements] == [
@@ -82,7 +85,8 @@ def test_mcp_and_cli_refetch_choose_the_same_view(monkeypatch, mode):
     partial = _elements_result() if mode != "vision" else {}
     partial.pop("structuredContent", None)
     partial.pop("images", None)
-    monkeypatch.setattr(backend._session, "call_tool", lambda name, args: requests.append(dict(args)) or partial)
+    monkeypatch.setattr(backend._session, "call_tool", lambda name, args: (
+        _INVENTORY if name == "list_windows" else requests.append(dict(args)) or partial))
     monkeypatch.setattr("tools.computer_use.cua_backend_driver.resolve_cua_driver_cmd", lambda: "unused-driver")
 
     def cli_json(cmd, env, name, timeout):
@@ -110,7 +114,8 @@ def test_mcp_and_cli_refetch_choose_the_same_view(monkeypatch, mode):
 def test_vision_ignores_elements_without_cli_refetch(monkeypatch):
     backend = _backend(monkeypatch)
     requests = []
-    monkeypatch.setattr(backend._session, "call_tool", lambda name, args: requests.append(dict(args)) or _elements_result())
+    monkeypatch.setattr(backend._session, "call_tool", lambda name, args: (
+        _INVENTORY if name == "list_windows" else requests.append(dict(args)) or _elements_result()))
     cap = backend.capture("vision", pid=101, window_id=202)
     assert requests == [_LEGACY]
     assert cap.png_b64 == "cG5n" and cap.elements == [] and backend._snapshot_tokens == {}

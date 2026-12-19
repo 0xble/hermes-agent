@@ -29,6 +29,7 @@ from tools.computer_use.cua_backend_driver import (
 from tools.computer_use.cua_backend_input import _InputMixin
 from tools.computer_use.cua_backend_parse import _action_result_from
 from tools.computer_use.cua_backend_session import _AsyncBridge, _CuaDriverSession
+from tools.computer_use.vault_guard import VaultWindowError, vault_app
 
 logger = logging.getLogger(__name__)
 # cua-driver's anonymous PostHog telemetry gate ("0" disables; absent => ON upstream).
@@ -377,7 +378,6 @@ class CuaDriverBackend(_CaptureMixin, _InputMixin, ComputerUseBackend):
         self._snapshot_tokens: dict[int, str] = {}
 
     def _set_active_target(self, target: dict[str, Any]) -> None:
-        from tools.computer_use.vault_guard import VaultWindowError, vault_app
         if vault_app(target.get("app_name")):  # every lane that selects a target passes here before capture or input
             self._clear_active_target()
             raise VaultWindowError()

@@ -18,7 +18,7 @@ _VAULT = {'app_name': '1Password', 'pid': 9, 'window_id': 8, 'title': 'Vault', '
 
 
 def _install(monkeypatch, backend):
-    from tools.bot_desktop import runtime
+    from bots.desktop import runtime
     monkeypatch.setattr(runtime, 'ensure_started_for_tool', lambda: None)
     monkeypatch.setattr(tool, '_request_approval', lambda *_: None)
     monkeypatch.setattr(tool, '_backend_for_call', lambda *_: nullcontext(backend))
@@ -110,7 +110,7 @@ def test_unknown_inventory(desktop, action):
 
 
 def test_takeover_during_inventory(desktop, monkeypatch):
-    from tools.bot_desktop import lease
+    from bots.desktop import lease
     state = SimpleNamespace(epoch=1)
     monkeypatch.setattr(lease, "assert_agent_may_act", lambda: SimpleNamespace(epoch=1))
     monkeypatch.setattr(lease, "get", lambda: state)
