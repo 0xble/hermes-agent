@@ -416,16 +416,15 @@ KANBAN_CREATE_SCHEMA = _schema(
         "Use goal_mode=true and a body that "
         "has `Done when:` and `Proof:` lines. First check for existing work: kanban_list for an open "
         "card on the same work (a dispatched worker checks its own card's children with kanban_show "
-        "instead) and continue it. Use an idempotency_key of `card:<key>` for new work or when delivering "
-        "an existing card. Orchestrator workers also use it to fan out — decompose work into child cards with "
+        "instead) and continue it. For new work, choose a stable key and reuse the same key on retries. "
+        "Orchestrator workers also use it to fan out. Decompose work into child cards with "
         "specific assignees, link them into a pipeline, then complete your own card. The dispatcher picks up "
-        "new cards on its next tick and spawns the assigned profiles. The install's creation gate (projects "
-        "plugin) refuses the call, and nothing is created unless: idempotency_key is `card:<key>`; "
-        "assignee is set; priority is a level (P0 Critical 200, P1 Urgent 150, P2 High 50, "
-        "P3 Normal 0, P4 Low -50), and P0 to P2 also carry a one-line reason in a body "
-        "line `Priority reason: ...`; the body has `Done when:` and `Proof:` lines and a "
-        "`Workspace project: ~/Workspace/projects/<slug>` line (or `Workspace project: none`); and mapping "
-        "is set on a profile with mappings configured."
+        "new cards on its next tick and spawns the assigned profiles. Creation requires that the "
+        "idempotency_key is `card:<key>`, the "
+        "assignee is set and the priority is a level (P0 Critical 200, P1 Urgent 150, P2 High 50, "
+        "P3 Normal 0, P4 Low -50). P0 to P2 also need a one-line `Priority reason: ...`. "
+        "Include `Done when:`, `Proof:` and `Workspace project: ~/Workspace/projects/<slug>` "
+        "(or `Workspace project: none`) on separate body lines. Set mapping on profiles with mappings configured."
     ),
     {
         "title": _prop("string", "Short task title (required)."),
@@ -495,9 +494,8 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "the body before work starts."
         )),
         "idempotency_key": _prop("string", (
-                "Required. Use `card:<key>` for new work or when delivering an existing card. "
-                "If a non-archived card with this key already exists, return that card's id instead "
-                "of creating a duplicate."
+                "Required. Use `card:<key>` and retry with the same key. "
+                "A matching non-archived card returns its ID instead of creating a duplicate."
         )),
         "priority_reason": _prop("string", (
                 "One non-empty line saying what is broken and the harm, required when priority is "

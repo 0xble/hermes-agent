@@ -11,11 +11,12 @@ provides independent recovery but may wait for capacity.
 - Both descriptions keep bounded changes and their verification with the current owner.
   A slow check can run as a background process without handing off the outcome.
 - Any session can use `kanban_create` for an independent owner and durable recovery. Check
-  for existing work first, use `goal_mode=true` and key a whole-task delivery to its task.
+  for an existing card first. For new work, use `goal_mode=true` and a stable `card:<key>`.
+  Reuse the key on retries to get the same non-archived card.
   Keep disposable parallel work with delegates and scheduled jobs with `cronjob`.
 - The `kanban_create` description also asks for `Done when:` and `Proof:` lines in the body, which
   the card's claim requires. The CLI and scripts bypass tool hooks, so `kanban_task_pre_create`
-  lets the bridge and projects plugins veto invalid bodies at both inserts, including triage
+  lets the kanban-policy and projects plugins veto invalid bodies at both inserts, including triage
   fan-out. Keep the policy in the plugins. Retire this extension when upstream provides an
   equivalent pre-insert veto. Verify with `tests/hermes_cli/test_kanban_lifecycle_hooks.py`.
 - Children cannot create, edit or close Kanban cards or send a relay that needs a card ID, so the
@@ -29,8 +30,8 @@ provides independent recovery but may wait for capacity.
 
 ## Source surfaces
 
-`tools/delegate_tool.py` (`_DESCRIPTION_HEAD`), `tools/delegate_tool_tasks.py` (`kanban_create_warning`), `tools/kanban_tools_schemas.py`
-(`KANBAN_CREATE_SCHEMA`), `tools/mcp_tool_agent.py` (`tool_pin_version`), and their `tests/fixtures/prompt_surface/tools/` snapshots.
+`tools/delegate_task_tool.py` (`_build_top_level_description`), `tools/delegate_tool_tasks.py` (`kanban_create_warning`), `tools/kanban_tools_schemas.py`
+(`KANBAN_CREATE_SCHEMA`), `agent/tool_snapshot.py` (`tool_pin_version`), and the stock tool snapshots in `tests/fixtures/prompt_surface/tools/`.
 
 ## Retirement
 
