@@ -2248,7 +2248,7 @@ class GatewayInboundMixin(
         from hermes_cli.observability.shared_metrics_gateway import start_reply_clock
         start_reply_clock(source, internal=is_internal)
         from gateway.reply_latency import bind_agent_start
-        bind_agent_start(event)
+        _claim_state.turn.reply_receipt = bind_agent_start(event)
         self._persist_active_agents()
         _preserve_lease_wait_on_shutdown = False
         try:
