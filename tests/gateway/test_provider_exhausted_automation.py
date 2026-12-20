@@ -566,11 +566,11 @@ async def test_a_stop_accepted_while_the_requeue_commits_never_runs_the_re_offer
         tmp_path, monkeypatch, cancel_drain, result, grouped):
     """The Stop lands after the requeue's in-write check: its stamp for this request, set before the
     requeue commits, fences the re-offer, and the next claim settles it interrupted unrun."""
-    from gateway.session_contract import SessionActor
+    from gateway.session_controls import AuthorityConnection
     from gateway.session_runtime_workers import mutation_tasks
     from tests.gateway.test_prompt_queued_controls import _completions
-    _runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, result, grouped=grouped)
-    actor = SessionActor('app-viewer', authority.profile_id, frozenset({'session:control'}), 'viewer')
+    runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, result, grouped=grouped)
+    conn = AuthorityConnection(authority, object(), {'user_id': 'human'})
     accepted = retry._stop_accepted
     entered, release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
@@ -589,15 +589,28 @@ async def test_a_stop_accepted_while_the_requeue_commits_never_runs_the_re_offer
         frames = []
         live.event_stream.observers.add(frames.append)
         row, _ = await authority._claim_next(ref, live)
+        if grouped:
+            # Stop must pause the next human input before waiting for the retry writer.
+            from gateway.platforms.event import MessageEvent
+            from gateway.session_ingress_context import native_callback
+            from tests.gateway.test_automation_notification_category import _SOURCE
+            adapter = runner._adapter_for_source(live.source)
+            event = MessageEvent(text='follow-up', source=adapter.build_source(**_SOURCE, message_id='next'),
+                                 message_id='next')
+            with native_callback(runner, event, tmp_path):
+                follower = await authority.admit_native(event)
+            pending = get_session_admission(authority, admission_id=follower.admission_id)
         task = asyncio.create_task(authority._execute_claimed(ref, live, row))
         await asyncio.wait_for(entered.wait(), 30)
-        stop = asyncio.create_task(authority.interrupt(actor, ref, row['generation']))
-        while authority.pending_stops.get(ref.session_id) != row['generation']:
+        stop = asyncio.create_task(conn.interrupt(ref, {'execution_generation': row['generation'],
+                                                       'hold_queue': grouped}))
+        while not stop.done() and authority.pending_stops.get(ref.session_id) != row['generation']:
             await asyncio.sleep(0)
+        held_before_commit = set(live.held_requests)
         if cancel_drain:
             task.cancel()
         release.set()
-        assert (await stop).execution_state in ('running', 'idle')
+        assert (await stop)['execution_state'] in ('running', 'idle')
         if cancel_drain:
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -608,6 +621,11 @@ async def test_a_stop_accepted_while_the_requeue_commits_never_runs_the_re_offer
         assert len(members) == (2 if grouped else 1)
         stops = _durable_stops(authority)
         assert all(retry._request_key(member) in stops for member in members)
+        if grouped:
+            assert held_before_commit == {pending['request_id']}
+            assert (await authority._claim_next(ref, live))[0] == 'held'
+            await authority.cancel_queued(conn.actor, ref, follower.admission_id)
+            frames.clear()
         await authority._drain(ref)
         for member in members:
             settled = get_session_admission(authority, admission_id=member['admission_id'])

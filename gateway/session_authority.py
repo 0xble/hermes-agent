@@ -1359,7 +1359,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             row = admission_row(await authority_persistence(self).aio.admissions.get(admission_id=requested))
         return self._receipt(row)
 
-    async def interrupt(self, actor, ref, generation):
+    async def interrupt(self, actor, ref, generation, *, hold_queue=False):
         self.authorize(actor, ref, 'session:control')
         handle = self._handle(ref)
         if handle.execution_generation != generation:
@@ -1396,6 +1396,9 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
         if agent is not None:
             request_hard_interrupt(agent)
+        if hold_queue:  # The drain can advance as soon as the retry write yields.
+            from gateway.session_queue_hold import hold
+            hold(self, ref, generation)
         if deferring:
             # The in-memory stamp dies with the process: state.db carries the Stop too.
             from gateway.session_automation_retry import persist_claim_stop

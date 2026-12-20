@@ -1,7 +1,7 @@
 """Worker-adoption candidate lookup stays bounded by non-terminal admissions."""
 
 from persistence.sqlite.authority._admission_store import get_session_admission
-from persistence.sqlite.authority._runtime import _linked_worker_admission
+from persistence.sqlite.authority._runtime import _linked_worker_execution
 from persistence.sqlite.conversation._store.sessions import create_session
 from persistence.sqlite.workers._executions import adopt_worker_execution, register_worker_execution
 from persistence_assembly import open_persistence, profile_scope
@@ -29,10 +29,10 @@ class _RecordingConnection:
 
 
 def _adoption_candidate_plan(db, *, generation, owner_epoch, session_id):
-    """EXPLAIN the exact candidate SQL and parameters _linked_worker_admission executes."""
+    """EXPLAIN the exact candidate SQL and parameters _linked_worker_execution executes."""
     with db._read_ctx() as conn:
         recorder = _RecordingConnection(conn)
-        _linked_worker_admission(recorder, session_id, generation, owner_epoch, ("started", "unknown"))
+        _linked_worker_execution(recorder, session_id, generation, owner_epoch, ("started", "unknown"))
         sql, params = next(call for call in recorder.calls if "FROM session_admissions" in call[0])
         return [row["detail"] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
 

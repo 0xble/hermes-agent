@@ -1170,14 +1170,14 @@ class AuthorityConnection:
     async def interrupt(self, ref, params):
         from gateway.session_managed_worker import interrupt_managed
         from gateway.session_queue_hold import hold
-        if interrupt_managed(self.authority, self.actor, ref, params.get('execution_generation')):
+        generation = params.get('execution_generation')
+        hold_queue = params.get('hold_queue') is True
+        if interrupt_managed(self.authority, self.actor, ref, generation):
             handle = self.authority._handle(ref)
+            if hold_queue:
+                hold(self.authority, ref, generation)
         else:
-            handle = await self.authority.interrupt(self.actor, ref, params.get('execution_generation'))
-        # ``hold_queue``: a person's Stop, not an interrupt that exists to reach the queue (send-now).
-        # Held in the same loop step the turn was stopped in: its drain cannot claim the next row first.
-        if params.get('hold_queue') is True:
-            hold(self.authority, ref, params.get('execution_generation'))
+            handle = await self.authority.interrupt(self.actor, ref, generation, hold_queue=hold_queue)
         return asdict(handle)
 
     def _resolve_response(self, frame):
