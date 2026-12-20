@@ -120,9 +120,14 @@ async def admit_goal_continuation(runner, source, mgr, prompt, adapter, route, *
 
     def waiting(row) -> bool:  # runs inside the ordered admission write
         is_goal, row_round = goal_wake_round(row.request_id)
-        # A legacy wake has no round to compare, so require an identical prompt.
-        return (is_goal and row.principal_id == "automation:" + route
-                and (row_round == round_key or (row_round is None and row.payload.get("text") == prompt)))
+        if not is_goal or row.principal_id != "automation:" + route:
+            return False
+        if row_round is not None:
+            return row_round == round_key
+        # An older stamped wake expires at the next judgment. Only an unstamped
+        # legacy reminder can still serve the identical prompt.
+        envelope = row.payload.get("local_automation_v1") or row.payload.get("native_text_v1", {})
+        return "synthetic" not in envelope and row.payload.get("text") == prompt
 
     try:
         guard = GoalContinuation(mgr.session_id, mgr.state.to_json())
