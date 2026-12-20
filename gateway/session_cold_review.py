@@ -27,7 +27,7 @@ async def cold_review_history(runner, source):
         from persistence.conversation.messages import ConversationRequest
 
         def load():
-            target = transcript_target(authority, SessionRef(authority.profile_id, source.chat_id))
+            target = transcript_target(authority, SessionRef(authority.profile_id, source.chat_id), live)
             rows = authority_persistence(authority).messages.read_conversation(target, ConversationRequest(include_lineage=True))
             return target, [row.as_openai_message() for row in rows]
         return await asyncio.to_thread(load)

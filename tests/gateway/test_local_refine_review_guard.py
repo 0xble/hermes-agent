@@ -24,7 +24,7 @@ def _stub_refine(monkeypatch, refine, live, sid, review):
             read_conversation=lambda *a, **k: [SimpleNamespace(as_openai_message=lambda: {'role': 'user', 'content': 'h'})])))
     monkeypatch.setattr(refine, '_local_session', lambda r, s: (authority, live))
     monkeypatch.setattr(session_policy, 'policy_for_source', lambda r, s: object())
-    monkeypatch.setattr(session_local_recovery, 'transcript_target', lambda a, r: sid)
+    monkeypatch.setattr(session_local_recovery, 'transcript_target', lambda a, r, live=None: sid)
     monkeypatch.setattr(session_tui_side, '_side_scope', lambda *a: nullcontext())
 
     def side_agent(*args, **kwargs):
