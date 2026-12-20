@@ -644,3 +644,98 @@ def test_superseded_prebody_settlement_retires_its_journal(occurrence_home, monk
     assert current['last_run_at'] is None and not current.get('failure_streak')
     scheduler.tick(verbose=False, sync=True)
     assert not counter.exists()
+
+
+@pytest.mark.parametrize('connect', [False, True])
+@pytest.mark.parametrize('kind', ['recurring', 'oneshot'])
+def test_attach_lost_crash_between_restore_and_ledger_settles_once(occurrence_home, monkeypatch, kind, connect):
+    """The process restored the occurrence and died before mark_deferred_execution."""
+    from cron import executions as executions_module, scheduler_worker_failure
+
+    jobs, executions, _scheduler, _counter = occurrence_home
+    claimed, journal = _prebody_journal(occurrence_home, monkeypatch, kind, 'none')
+    fire = claimed['execution_id']
+
+    class Died(BaseException):
+        pass
+
+    def die(_execution_id):
+        raise Died()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(executions_module, 'mark_deferred_execution', die)
+        with pytest.raises(Died):
+            scheduler_worker_failure.defer_proven_unstarted_worker(claimed, executions.get_execution(fire))
+    restored = jobs.get_job(claimed['id'])
+    assert restored['fire_claim'] is None
+    assert executions.get_execution(fire)['delivery_outcome'] is None
+
+    monkeypatch.setattr(scheduler_authority, 'pause_for_unknown',
+                        lambda *_a, **_k: pytest.fail('a restored occurrence must not pause'))
+    if connect:
+        _terminal_dead_worker(monkeypatch, claimed)
+    scheduler_authority.reconcile_pending(allow_connect=connect)
+
+    current = jobs.get_job(claimed['id'])
+    assert not current.get('failure_streak') and current['last_run_at'] is None
+    assert current.get('last_status') != 'error' and not current.get('paused_at')
+    assert current.get('pending_slot') == restored.get('pending_slot')
+    assert current['repeat'] == restored['repeat']
+    assert executions.get_execution(fire)['delivery_outcome'] == 'deferred'
+    assert not journal.exists()
+    # Repeated recovery and a late waiter find nothing to book or restore.
+    scheduler_authority.reconcile_pending(allow_connect=connect)
+    assert scheduler_worker_failure.record_external_worker_outcome(
+        claimed, execution_id=fire, worker_exited=True)
+    assert jobs.get_job(claimed['id']) == current
+
+
+def test_attach_lost_with_claim_taken_by_another_owner_is_not_settled_as_deferred(occurrence_home, monkeypatch):
+    """Without this attempt's own restore stamp, a released or foreign claim is not a deferral."""
+    from cron import scheduler_worker_failure
+
+    jobs, executions, _scheduler, _counter = occurrence_home
+    claimed, _journal = _prebody_journal(occurrence_home, monkeypatch, 'recurring', 'none')
+    fire = claimed['execution_id']
+    jobs.update_job(claimed['id'], {'fire_claim': {'by': 'someone-else', 'at': claimed['fire_claim']['at']}})
+    assert not scheduler_worker_failure.defer_proven_unstarted_worker(claimed, executions.get_execution(fire))
+    assert executions.get_execution(fire)['delivery_outcome'] is None
+    assert not jobs.get_job(claimed['id']).get('pending_slot')
+
+
+@pytest.mark.parametrize('via', ['reconcile', 'waiter'])
+def test_cancelled_attach_lost_fire_is_never_restored(occurrence_home, monkeypatch, via):
+    from cron import cancellation, scheduler_worker_failure
+
+    jobs, executions, scheduler, _counter = occurrence_home
+    claimed, _journal = _prebody_journal(occurrence_home, monkeypatch, 'recurring', 'none')
+    fire = claimed['execution_id']
+    cancellation.request_cancel(fire, reason='operator stop')
+    monkeypatch.setattr(scheduler, '_deliver_crash_failure', lambda *_a, **_k: (None, None))
+    if via == 'reconcile':
+        assert not scheduler_worker_failure.defer_proven_unstarted_worker(claimed, executions.get_execution(fire))
+    else:
+        scheduler_worker_failure.record_external_worker_outcome(claimed, execution_id=fire, worker_exited=True)
+    assert executions.get_execution(fire)['delivery_outcome'] != 'deferred'
+    assert not jobs.get_job(claimed['id']).get('pending_slot')
+
+
+def test_cancel_after_committed_restore_still_settles_once(occurrence_home, monkeypatch):
+    """Restore committed, process died before the ledger write, then an operator cancel arrived."""
+    from cron import cancellation, executions as executions_module, scheduler_worker_failure
+
+    jobs, executions, _scheduler, _counter = occurrence_home
+    claimed, journal = _prebody_journal(occurrence_home, monkeypatch, 'recurring', 'none')
+    fire = claimed['execution_id']
+    with monkeypatch.context() as patch:
+        patch.setattr(executions_module, 'mark_deferred_execution',
+                      lambda _id: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            scheduler_worker_failure.defer_proven_unstarted_worker(claimed, executions.get_execution(fire))
+    slot = jobs.get_job(claimed['id'])['pending_slot']
+    cancellation.request_cancel(fire, reason='operator stop')
+    scheduler_authority.reconcile_pending(allow_connect=False)
+    assert executions.get_execution(fire)['delivery_outcome'] == 'deferred'
+    assert jobs.get_job(claimed['id'])['pending_slot'] == slot
+    assert not jobs.get_job(claimed['id']).get('failure_streak')
+    assert not journal.exists()
