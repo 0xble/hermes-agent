@@ -399,8 +399,10 @@ def run_scenario(scn: Scenario, srv: FakeLLMServer, root: Path) -> dict[str, Any
                     f"{scn.id}: gateway died by signal {gw.exit_code}{gw.log_tail()}")
 
         if scn.ender != "sigterm":
+            # Ignore any early completion from parking the original inbound before /stop.
+            completion_start = stop_mark if stop_mark is not None else start
             done = gw.wait_for(_is_complete(fault_id), max(0.0, deadline - (time.monotonic() - t0)),
-                               "fault turn", since=start)
+                               "fault turn", since=completion_start)
             turn_s = time.monotonic() - t0
             assert done is not None and done.mono <= t0 + deadline, (
                 f"{scn.id}: faulted turn still running after {deadline}s; "
@@ -416,7 +418,7 @@ def run_scenario(scn: Scenario, srv: FakeLLMServer, root: Path) -> dict[str, Any
             else:
                 surfaced = [e for e in gw.events_between(start, done.idx) if _is_send(CHAT)(e)]
                 assert surfaced, f"{scn.id}: the turn ended without telling the user anything{gw.log_tail()}"
-            _settle(gw, fault_id, start, f"{scn.id}: faulted turn")
+            _settle(gw, fault_id, completion_start, f"{scn.id}: faulted turn")
             if scn.fault in ("parallel", "toolhang"):
                 assert gw.wait_for(_is_send(CHAT, f"tools settled {nonce}"), 0.1, "answer", since=start), (
                     f"{scn.id}: final answer after the tool batch never delivered: {gw.sends_since(start)}")
