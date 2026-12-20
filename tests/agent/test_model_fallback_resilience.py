@@ -11,13 +11,8 @@ from agent.rate_limit_tracker import RateLimitBucket, RateLimitState, tpm_admiss
 from agent.retry_utils import MINUTE_RATE_LIMIT_COOLDOWN_CAP_S, provider_retry_after_seconds, tpm_overage_cooldown_seconds
 from agent.turn_failure_copy import exhausted_copy
 from hermes_cli.config_value_checks import _validate_model_maps
-from hermes_cli.config_migrations_delegation_roles import role_settings
+from hermes_cli.config_migrations_model_aliases import migrate_document
 from hermes_cli.config import validate_config_structure
-
-
-def test_role_model_map_has_three_independent_fallback_domains():
-    issues = validate_config_structure({"delegation": {"backends": {"model_map": role_settings()}}})
-    assert not issues, [issue.message for issue in issues]
 
 
 def test_upstream_family_is_judged_by_model_not_provider_label_with_explicit_override():
@@ -67,74 +62,30 @@ def _user_option(chain):
 
 
 def test_migration_keeps_a_user_chain_that_already_meets_the_bar():
-    from hermes_cli.config_migrations_delegation_roles import install_role_routes
-    chain = [
-        {"provider": "custom:claude-proxy", "model": "claude-opus-5-5"},
-        {"provider": "xai-oauth", "model": "grok-4.7"},
-        {"provider": "custom:openai-proxy", "model": "muse-wonder-full-1.0"},
-    ]
-    config = {"delegation": {"backends": {"model_map": {"options": [_user_option(chain)]}}}}
-    changes, aliases = [], {}
-    install_role_routes(config, aliases, changes)
-    kept = config["delegation"]["backends"]["model_map"]["options"]
-    assert [o["name"] for o in kept] == ["coder"]
-    assert [r["model"] for r in kept[0]["fallback_providers"]] == [r["model"] for r in chain]
-    assert kept[0]["model"] == "gpt-6.1-sol" and aliases == {}
-    assert not any("installed upstream-aware" in c for c in changes)
+    option = _user_option(_GOOD_CHAIN)
+    config = {"delegation": {"by_parent": {}, "backends": {"model_map": {"options": [option]}}}}
+    after, changes = migrate_document(config)
+    assert after["delegation"]["backends"] == config["delegation"]["backends"]
+    assert not any("kept as written" in c for c in changes)
 
 
 def test_migration_keeps_a_user_chain_that_fails_the_bar_and_reports_it():
-    from hermes_cli.config_migrations_delegation_roles import install_role_routes
     weak = _user_option([{"provider": "custom:openai-proxy", "model": "gpt-6.1-terra"}])
-    no_chain = {"name": "quick", "description": "x", "provider": "custom:openai-proxy", "model": "gpt-6.1-luna"}
-    config = {"delegation": {"backends": {"model_map": {"options": [weak, no_chain], "default": "quick"}}}}
-    changes, aliases = [], {}
-    install_role_routes(config, aliases, changes)
-    kept = config["delegation"]["backends"]["model_map"]
-    # The user's map is theirs: nothing is replaced, reordered or aliased.
-    assert kept == {"options": [weak, no_chain], "default": "quick"} and aliases == {}
-    assert not any("installed upstream-aware" in c or "official model_map" in c for c in changes)
-    # Only the option that declares a weak chain is reported; the one without a chain is not.
+    no_chain = {"name": "quick", "description": "x", "provider": "custom:openai-proxy", "model": "gpt-6-luna"}
+    settings = {"options": [weak, no_chain], "default": "quick"}
+    config = {"delegation": {"by_parent": {}, "backends": {"model_map": settings}}}
+    after, changes = migrate_document(config)
+    assert after["delegation"]["backends"]["model_map"] == settings
     reported = [c for c in changes if "kept as written" in c]
     assert reported and all("options[0].fallback_providers" in c for c in reported)
     assert any("at least 3 fallback entries" in c for c in reported)
 
 
-def test_migration_keeps_a_declared_delegation_chain_beside_a_user_map():
-    from hermes_cli.config_migrations_delegation_roles import install_role_routes
-    declared = [dict(route) for route in _GOOD_CHAIN]
-
-    def migrate(delegation):
-        config = {"delegation": {"backends": {"model_map": {"options": [_user_option(_GOOD_CHAIN)]}}, **delegation}}
-        install_role_routes(config, {}, [])
-        return config["delegation"]
-
-    assert migrate({"fallback_providers": declared})["fallback_providers"] == _GOOD_CHAIN
-    # An explicit null (inherit the parent chain) is a declaration too.
-    assert migrate({"fallback_providers": None})["fallback_providers"] is None
-    # Nothing declared: the opt-out is still written, as before.
-    assert migrate({})["fallback_providers"] == []
-    # With no user map the role defaults are installed, each with its own chain, and the
-    # delegation-wide list is turned off beside them.
-    config = {"delegation": {"fallback_providers": declared}}
-    install_role_routes(config, {}, [])
-    assert config["delegation"]["fallback_providers"] == []
-
-
-@pytest.mark.parametrize("delegation", [{}, {"backends": {}}, {"backends": {"model_map": {"options": []}}}])
-def test_migration_installs_the_role_defaults_when_no_map_exists(delegation):
-    from hermes_cli.config_migrations_delegation_roles import install_role_routes
-    config, changes, aliases = {"delegation": delegation}, [], {}
-    install_role_routes(config, aliases, changes)
-    names = [o["name"] for o in config["delegation"]["backends"]["model_map"]["options"]]
-    assert names == ["worker", "explorer", "coder"] and set(aliases) == set(names)
-    assert any("installed upstream-aware" in c for c in changes)
-
-
-def test_default_chains_put_the_spares_last():
-    for option in role_settings()["options"]:
-        models = [r["model"] for r in option["fallback_providers"]]
-        assert models[-2:] == ["muse-wonder-full-1.0", "grok-4.7"], (option["name"], models)
+@pytest.mark.parametrize("settings", [{}, {"backends": {}}, {"backends": {"model_map": {"options": []}}}])
+def test_retiring_an_old_parent_map_preserves_the_delegation_chain(settings):
+    delegation = {"fallback_providers": _GOOD_CHAIN, **settings}
+    after, _ = migrate_document({"delegation": {**delegation, "by_parent": {"@old": "inherit"}}})
+    assert after == {"delegation": delegation}
 
 
 def test_model_map_rejects_chain_with_only_one_upstream_family():
