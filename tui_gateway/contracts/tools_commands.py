@@ -11,6 +11,7 @@ from __future__ import annotations
 from pydantic import Field
 
 from .base import JsonValue, Params, Result, WireEnum
+from .prompt_voice import SideAttachment
 from .common import UndoRollbackHint
 from .registry import canonical_method, method
 
@@ -315,6 +316,11 @@ class SlashExecParams(Params):
     profile: str | None = None
     # Opaque viewer token echoed as ``owner`` on the clarify requests the command's ``ctx.ask_choice`` sends.
     ask_owner: str | None = None
+    # Shared owner only (``slash-exec-attachments-v1``): image/audio/video uploads for a command whose
+    # agent runs inside slash.exec (``/review``), in ``prompt.submit``'s shape, captured immutably at
+    # admission. Any other command, or what prompt.submit would refuse, is ``invalid_params``; never
+    # the staged queue. Non-media files ride ``command`` as ``@file:`` refs.
+    attachments: list[SideAttachment] | None = None
 
 
 class SlashExecResult(Result):
@@ -332,6 +338,8 @@ class SlashExecResult(Result):
     status: str | None = None
     queued: bool | None = None  # ``send`` only: the prompt must wait for the next turn
     moa_token: str | None = None  # deferred one-shot identity, echoed by prompt.submit
+    # Present only when the request named ``attachments``: true once the command's agent took them.
+    attachments_used: bool | None = None
 
 
 method("slash.exec", params=SlashExecParams, result=SlashExecResult,

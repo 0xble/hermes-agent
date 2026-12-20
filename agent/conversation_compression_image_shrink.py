@@ -340,7 +340,7 @@ def _decode_pixels(data_url: str) -> Optional[tuple]:
         from PIL import Image
         with Image.open(io.BytesIO(base64.b64decode(data_d))) as _img:
             return _img.size
-    except Exception:  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
+    except Exception:
         return None
 
 
@@ -406,7 +406,7 @@ def _shrink_data_url(
             # accept an unverifiable byte-larger blob.
             ok = len(resized) < len(url)
         return (resized, False) if ok else (None, True)
-    except Exception as exc:  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
+    except Exception as exc:
         logger.warning("image-shrink recovery: re-encode failed — %s", exc)
         return None, triggered_by is not None
 
@@ -437,7 +437,7 @@ def try_shrink_image_parts_in_messages(
     target_bytes: Optional[int] = None,
     force_jpeg: bool = False,
     allow_partial: bool = False,
-) -> bool:  # health: allow CC -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
+) -> bool:
     """Re-encode oversized native image parts to recover from image-too-large or 413 errors.
     Mutates ``api_messages`` copy-on-write. Returns True if any part was replaced, False if nothing
     to shrink or Pillow could not help. Targets data-URL parts over ``target_bytes`` (default 4 MB)
@@ -451,7 +451,7 @@ def try_shrink_image_parts_in_messages(
         return False
     try:
         from tools.vision_tools import _resize_image_for_vision
-    except Exception as exc:  # health: allow BLE001 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
+    except Exception as exc:
         logger.warning("image-shrink recovery: vision_tools unavailable — %s", exc)
         return False
     effective_target = (

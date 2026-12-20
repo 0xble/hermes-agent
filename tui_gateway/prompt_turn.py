@@ -472,19 +472,11 @@ def _goal_followup_after_turn(
         return goal_followup
     try:
         if session.get("session_key") and (goal_mgr := _active_goal_manager(session, judging=True)) is not None:
-            _active_deleg = 0
-            try:
-                from hermes_cli.goals import count_active_delegations, gather_background_processes as _gather_bg
-                # Only THIS session's processes (TUI turns register under session_key): subagents'
-                # pollers must not park the parent's goal. Same rule as the CLI and gateway loops.
-                _bg_procs = _gather_bg(owner_task_id=session.get("session_key") or None)
-                _active_deleg = count_active_delegations(getattr(session.get("agent"), "session_id", None))
-            except Exception:
-                _bg_procs = None
+            from hermes_cli.goals import count_active_delegations
             # Goals are keyed by session_key; tool results live under the agent's transcript id.
             decision = goal_mgr.evaluate_after_turn(
                 raw, user_initiated=user_initiated, turn_started_at=turn_started_at,
-                background_processes=_bg_procs, active_delegations=_active_deleg,
+                active_delegations=count_active_delegations(getattr(session.get("agent"), "session_id", None)),
                 evidence_session_id=getattr(session.get("agent"), "session_id", None) or None)
             if (verdict_msg := decision.get("message") or "") and goal_notices_enabled():
                 _emit("status.update", sid, {"kind": "goal", "text": verdict_msg})

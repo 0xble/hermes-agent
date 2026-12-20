@@ -10,7 +10,6 @@ Invariant tests only, no list snapshots. They pin what would silently regress:
    gpt-5.6 effort ladder (``max`` allowed).
 """
 
-
 from agent.auxiliary_client import _compression_threshold_for_model
 from agent.model_metadata import (
     _verified_codex_ctx_for_slug,
@@ -23,13 +22,11 @@ from hermes_cli.model_switch import _model_sort_key
 
 GPT6_TIERS = ("gpt-6-sol", "gpt-6-luna")  # terra: never published by OpenAI, not on OpenRouter/Codex (2026-09-22)
 
-
 def test_model_gpt_resolves_flagship_across_gpt6_tiers():
     models = ["gpt-6-luna", "gpt-5.6-sol", "gpt-6-sol", "gpt-6-astra"]
     models.sort(key=lambda m: _model_sort_key(m, "gpt"))
     assert models[:2] == ["gpt-6-astra", "gpt-6-sol"]
     assert models.index("gpt-6-luna") < models.index("gpt-5.6-sol")
-
 
 def test_gpt6_tiers_share_the_codex_900k_contract_with_56():
     ids = _finalize_codex_models(["gpt-5.6-sol", "gpt-5.6-luna"])  # forward-compat synthesizes the tiers from 5.6
@@ -94,7 +91,3 @@ def test_gpt61_tier_mates_share_the_codex_offline_default():
     from agent.model_metadata import _resolve_codex_oauth_context_length_with_source as resolve
 
     assert resolve("gpt-6.1-sol") == resolve("gpt-6.1-terra") == (500_000, "fallback")
-
-
-
-

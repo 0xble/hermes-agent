@@ -397,6 +397,7 @@ class TestCacheDirectoryMounts:
         assert "/root/.hermes/cache/audio" in paths
         assert "/root/.hermes/cache/videos" in paths
 
+
     def test_legacy_dir_names_resolved(self, tmp_path, monkeypatch):
         """Old-style dir names (e.g. document_cache) are resolved correctly.
 

@@ -1304,8 +1304,10 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             return False, None, None
         return True, None, None
 
-    def is_waiting(self) -> bool:
-        """True iff a barrier is set AND not yet satisfied; never mutates durable state."""
+    def is_waiting(self, *, resuming: bool = False) -> bool:
+        """Check the barrier without clearing it. Resuming also waits for owed results."""
+        if resuming and count_active_delegations(self.session_id):
+            return True
         s = self._state
         if s is None or not (s.waiting_on_pid is not None or s.waiting_on_session is not None or getattr(s, "waiting_on_user_message", False) or s.waiting_until):
             return False
@@ -1495,26 +1497,10 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             message="",
         )
 
-    def _delegation_no_progress_wait(self, *args, **kwargs):
-        prior = getattr(self, "_staging_internal", False)
-        self._staging_internal = True
-        try:
-            return self._delegation_no_progress_wait_impl(*args, **kwargs)
-        finally:
-            self._staging_internal = prior
-
-    def _delegation_no_progress_wait_impl(
-        self, state: GoalState, reason: str, active_delegations: int, *, min_seconds: int = 0,
-    ) -> dict[str, Any]:
-        """Park immediately when live delegations leave an automatic turn with no action."""
-        level = min(max(0, state.backoff_level), len(_NO_PROGRESS_BACKOFF_S) - 1)
-        seconds = max(10 * 60, _NO_PROGRESS_BACKOFF_S[level], min_seconds)
-        state.backoff_level = min(level + 1, len(_NO_PROGRESS_BACKOFF_S) - 1)
-        self.wait_for_seconds(seconds, reason=reason, on_delegations=active_delegations, explicit=False)
-        return self._wait_notice_decision(
-            state, verdict="wait",
-            message=f"⏳ Goal parked — waiting for {active_delegations} active delegation(s): {reason}",
-        )
+    def _subagents_decision(self, live: int) -> dict[str, Any]:
+        reason = f"{live} subagent batch(es) still running"
+        return _decision("active", False, None, "subagents", reason,
+                         f"⏳ Goal holding — {reason}; it resumes when their results arrive.")
 
     def _budget_pause(self, state: GoalState, verdict: str, reason: str, note: str = "") -> dict[str, Any]:
         if goal_autonomy_enabled():
@@ -1533,6 +1519,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         state = self._state
         if state is None or not self.blocker_check_due():
             return _decision(state.status if state else None, False, None, "inactive", "no blocker check due", "")
+        if count_active_delegations(self.session_id):
+            return _decision("paused", False, None, "subagents", "waiting for results", "")
         blocker = (state.paused_reason or "")[len(NEEDS_USER_PAUSE_PREFIX):]
         if state.blocker_verify_pending:
             return self._blocker_miss(state, blocker, "the verify turn never reported")
@@ -1612,6 +1600,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             if state.max_turns > 0 and state.turns_used >= state.max_turns:
                 # The verify turn spent the last turn: cleared, but no budget left to carry on.
                 return self._budget_pause(state, "cleared", reason, " (blocker cleared)")
+            if live := count_active_delegations(self.session_id):
+                return self._subagents_decision(live)
             return _decision("active", True, self.next_continuation_prompt(), "cleared", reason,
                              "▶ Blocker cleared, resuming the goal.")
         if verify or count_miss:
@@ -1760,6 +1750,9 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         )
         if wait is not None:
             return wait
+        live = max(int(active_delegations or 0), count_active_delegations(self.session_id))
+        if live > 0:
+            return self._subagents_decision(live)
 
         state.turns_used += 1
         state.last_turn_at = time.time()
@@ -1795,13 +1788,20 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         # A bare silence marker is an explicit quiet repeat from a gateway-authored continuation.
         # It still reaches the judge: recorded evidence, not visible prose, is authoritative for completion.
         verdict, reason, parse_failed, wait_directive, transport_failed = judge_goal(
-            state.goal, last_response, subgoals=state.subgoals or None, background_processes=background_processes,
-            contract=state.contract if state.has_contract() else None, active_delegations=active_delegations,
+            state.goal, last_response, subgoals=state.subgoals or None,
+            contract=state.contract if state.has_contract() else None,
             evidence=evidence or None, citations=citations,
             last_visible_report=visible_report,
             resume_override=state.resume_override_reasons(),
             user_messages_block=_render_user_messages_block(self.session_id, state.created_at),
         )
+        # A legacy judge may still name a process. Only explicit waits can park on one.
+        if verdict == "wait" and wait_directive and ("pid" in wait_directive or "session_id" in wait_directive):
+            remaining = self.automatic_continuation_floor_remaining()
+            if remaining:
+                wait_directive, reason = {"seconds": math.ceil(remaining)}, _MIN_CONTINUATION_GAP_REASON
+            else:
+                verdict, wait_directive = "continue", None
         # Track attempts before early returns so successes reset the outage; parse failures stay silent.
         outage_notice = "" if parse_failed else _judge_outage_notice(failed=bool(transport_failed))
 
@@ -1889,14 +1889,6 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
 
         if state.max_turns > 0 and state.turns_used >= state.max_turns:
             return self._budget_pause(state, "continue", reason)
-
-        # Live delegation results are an explicit external wake source. If an automatic turn produced no
-        # actionable evidence, use the same quiet ladder as every other no-progress turn.
-        if verdict == "continue" and not user_initiated and active_delegations > 0 and (
-            not new_progress or _evidence_only_read_only_status(turn_evidence)
-        ):
-            return _with_outage(self._delegation_no_progress_wait(
-                state, reason, active_delegations, min_seconds=gap_floor))
 
         return self._record_continuation(state, reason, silent_automatic=silent_automatic,
                                          outage_notice=outage_notice, judge_failed=transport_failed or parse_failed)

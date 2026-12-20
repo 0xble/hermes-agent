@@ -154,6 +154,8 @@ class GatewayTurnPersistenceMixin:
         if _is_gateway_hidden_reasoning_incomplete_turn(agent_result):
             response = ""
         _intentional_silence = self._is_intentional_silence(agent_result, response)
+        if source.platform == Platform.LOCAL and type(agent_result.get('silenced')) is bool:
+            _intentional_silence = agent_result['silenced']
         _machine_turn_preempted = (
             agent_result.get("interrupted")
             and agent_result.get("interrupt_source") == "gateway_user_turn_preemption"
@@ -167,7 +169,9 @@ class GatewayTurnPersistenceMixin:
         # A queued (/queue) chain's TERMINAL turn owns the silence verdict, not the event that
         # opened the chain: an internal follow-up, or a message not addressed to the bot, may go
         # silent; any other human one must not.
-        from gateway.response_filters import is_machinery_display_kind, strip_edge_silence_markers
+        from gateway.response_filters import (
+            is_machinery_display_kind, strip_edge_silence_markers, strip_trailing_silence_marker,
+        )
         from gateway.run_turn import _unexpected_silence_reply
         _silence_kind = agent_result.get("queued_terminal_display_kind", persist_user_display_kind)
         _silence_reply_expected = agent_result.get("queued_terminal_reply_expected", reply_expected)
@@ -230,6 +234,12 @@ class GatewayTurnPersistenceMixin:
 
         # Normalize empty responses: surface errors, partial failures, and work-without-text.
         # Fix for #18765.
+        if source.platform == Platform.LOCAL:
+            from gateway.reply_delivery import local_silence_verdict
+            local_silent = local_silence_verdict(agent_result, _silence_kind, _silence_reply_expected, candidate=_intentional_silence)
+            if _intentional_silence and not local_silent:
+                response = ''  # a failed marker-only turn needs the ordinary failure explanation
+            _intentional_silence = local_silent
         if not _intentional_silence:
             response = strip_edge_silence_markers(response)
             # A bot peer gets the model's own words only: the runtime's retry hints and "not
@@ -259,6 +269,23 @@ class GatewayTurnPersistenceMixin:
                     "moved from %s to %s before compression finished",
                     session_key or "?", _run_start_session_id, session_entry.session_id,
                 )
+        if source.platform == Platform.LOCAL:
+            # Settlement/replay must retain the terminal turn's delivery verdict, not
+            # rediscover silence from the raw marker (or refill a transformed empty reply).
+            from gateway.session_results import execution_result
+            from gateway.reply_delivery import settle_local_reply_for_runner
+            await settle_local_reply_for_runner(self, agent_result, _intentional_silence)
+            captured = execution_result.get()
+            if captured is not None and isinstance(captured.get("result"), dict):
+                receipt = captured["result"]
+                receipt['silenced'] = bool(_intentional_silence)
+                if _intentional_silence:
+                    receipt.update(final_response='', pre_transform_response=None)
+                elif cast("GatewayRunner", self)._silence_allowed_for_source(
+                    _silence_source, _silence_kind, _silence_reply_expected, agent_result,
+                ):
+                    # Only eligible receipts drop a closing marker; keep their transform origin.
+                    receipt['final_response'] = strip_trailing_silence_marker(receipt.get('final_response'))
         return response, _intentional_silence, agent_messages
 
     # reasoning_style → (header catalog key, per-line quote prefix for blank / non-blank lines)

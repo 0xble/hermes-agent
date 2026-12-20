@@ -72,6 +72,45 @@ async def test_refused_continuation_is_admitted_later_by_the_watcher(parked, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
+async def test_same_round_coalesced_continuation_executes_once_and_can_recover(parked, monkeypatch, resume):
+    from gateway.session_contract import SessionRef
+    from hermes_cli.session_controls import refresh_goal_continuation
+
+    runner, _, authority, source, sid, key, manager, rows, _ = parked
+    manager.stop_waiting()
+    entry = runner.session_store.lookup_by_session_key(key)
+    with _judge_continue():
+        for text in ("first", "second"):
+            await runner._post_turn_goal_continuation(
+                session_entry=entry, source=source, final_response=text, user_initiated=True)
+    admitted, = rows()
+    assert admitted["status"] == "queued"
+    current = goals.GoalManager(sid)
+    assert current.state.turns_used == 2
+    if resume:
+        current.pause()
+        current.resume()
+    executed = []
+
+    async def prepare(event, *args, **kwargs):
+        if refresh_goal_continuation(event, sid) is not None:
+            executed.append(event)
+        return "continued"
+
+    monkeypatch.setattr(runner, "_handle_message_with_agent", prepare)
+    monkeypatch.setattr(runner, "_defer_post_turn_hooks", lambda **kw: asyncio.sleep(0))
+    await authority._drain(SessionRef(authority.profile_id, sid))
+    assert [row["status"] for row in rows()] == ["terminal"]
+    assert len(executed) == int(not resume)
+    if not resume:
+        assert await runner._rearm_failed_goal_continuation(
+            event=executed[0], agent_result={"failed": True}, source=source, session_entry=entry,
+        ) == "rearmed"
+        assert goals.load_goal(sid).waiting_since > 0
+
+
+@pytest.mark.asyncio
 async def test_admitted_continuation_is_not_also_handed_to_the_watcher(parked):
     runner, _adapter, _authority, source, sid, key, manager, rows, _calls = parked
     manager.stop_waiting()

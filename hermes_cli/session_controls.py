@@ -841,6 +841,19 @@ def _rebind_wake_session(metadata: dict[str, Any], key: str, session_id: str) ->
             metadata["gateway_session_id"] = session_id
 
 
+def goal_dispatch_time(metadata, *, last_turn: float, dispatched: float, round_number: int):
+    """A queued reminder can serve a later dispatch within the same goal round.
+
+    Only regular continuations carry the round. Legacy wakes and acknowledgements
+    keep the exact timestamp of the wait or control that produced them.
+    """
+    stamp = metadata.get("goal_continuation_created_at")
+    if (type(stamp) in (int, float) and metadata.get("goal_continuation_round") == round_number
+            and stamp < last_turn <= dispatched):
+        return dispatched
+    return stamp
+
+
 def _goal_continuation_matches(metadata: Any, session_id: str, definition: Any, *, cursor=None) -> bool:
     """Match an active goal instance; authored edits are refreshed at turn consumption."""
     if not isinstance(metadata, dict) or not isinstance(definition, dict):
@@ -853,8 +866,15 @@ def _goal_continuation_matches(metadata: Any, session_id: str, definition: Any, 
         # ownership both at preparation and immediately before model execution.
         stamp = metadata.get("goal_continuation_created_at")
         if (type(stamp) not in (int, float) or definition.get("waiting_since")
-                or max(definition.get("last_turn_at", 0), definition.get("last_wake_control_at", 0)) > stamp):
+                or definition.get("last_wake_control_at", 0) > stamp):
             return False
+        last_turn = definition.get("last_turn_at", 0)
+        if last_turn > goal_dispatch_time(metadata, last_turn=last_turn,
+                                         dispatched=definition.get("last_automatic_continuation_at", 0),
+                                         round_number=definition.get("round", 0)):
+            return False
+    if "goal_continuation_round" in metadata and metadata["goal_continuation_round"] != definition.get("round", 0):
+        return False
     return bool(
         isinstance(sid, str) and sid and _wake_session_matches(sid, session_id, cursor=cursor)
         and isinstance(fingerprint, str) and fingerprint.startswith("v2:")
@@ -1029,6 +1049,18 @@ def refresh_goal_continuation(event: Any, session_id: str) -> Optional[str]:
         raw = manager.state.to_json() if manager.state is not None else None
         if not _goal_continuation_matches(metadata, session_id, json.loads(raw) if raw else None):
             return None
+        if manager.is_waiting(resuming=True):
+            return None
+        if round_key := getattr(event, "_goal_round", None):
+            from gateway.run_goals import goal_round_key
+            if round_key != goal_round_key(manager.state):
+                return None
+        if "goal_continuation_round" in metadata:
+            # Settlement must see the dispatch the row actually executed, even
+            # when the queue retained an older admission for the same round.
+            metadata["goal_continuation_created_at"] = goal_dispatch_time(
+                metadata, last_turn=manager.state.last_turn_at,
+                dispatched=manager.state.last_automatic_continuation_at, round_number=manager.state.round)
         fingerprint = _definition_fingerprint("goal", raw)
         if fingerprint != metadata["goal_continuation_fingerprint"]:
             prompt = manager.next_continuation_prompt()

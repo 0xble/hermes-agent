@@ -353,6 +353,14 @@ def _unfence(token: Any) -> None:
             del _refused_by[selector]
 
 
+def owed_result_count(session_key: str = "", origin_ui_session_id: str = "", parent_session_id: str = "") -> int:
+    """Live units of a session whose completion has NOT yet been handed to the delivery queue. A
+    ``finalizing`` record stays live until its status flips, which lands just AFTER the publish; a
+    parent turn that consumed that result must not count it (it would wait for a wake already spent)."""
+    return sum(1 for r in _session_records(_LIVE_STATES, session_key, origin_ui_session_id, parent_session_id)
+               if not r.get("_result_published"))
+
+
 def has_live_for_session(session_key: str = "", origin_ui_session_id: str = "", parent_session_id: str = "") -> bool:
     """Whether a session still owns any live (running/stalling/finalizing) delegation."""
     return bool(_session_records(_LIVE_STATES, session_key, origin_ui_session_id, parent_session_id))
@@ -1188,6 +1196,12 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
     return evt, result, silent
 
 
+def _mark_result_published(delegation_id: Optional[str]) -> None:
+    with _records_lock:
+        if delegation_id in _records:
+            _records[delegation_id]["_result_published"] = True
+
+
 def _push_completion_event(record: dict[str, Any], result: dict[str, Any], status: str) -> None:
     """Push a type='async_delegation' event onto the shared completion queue. Batch records
     (``is_batch``) carry the per-task ``results`` list (plus live transcript paths, the
@@ -1292,6 +1306,7 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
         if not evt.get(_TERMINAL_OWNERSHIP_KEY):
             _record_context_run(record, _attach_retry_note, evt)
         try:
+            _mark_result_published(record.get("delegation_id"))
             process_registry.completion_queue.put(evt)
         except Exception as exc:  # pragma: no cover
             logger.error(f"Async delegation{label} %s: failed to enqueue completion event; "

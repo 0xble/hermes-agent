@@ -8,6 +8,7 @@ from functools import partial
 
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.session_envelope import restore_native
+from gateway.session_identity import replace_source
 from gateway.session_producer_lifecycle import (
     close_observed_turn, close_producer_turn, close_settled_turn, producer_turn)
 from hermes_cli.observability.shared_metrics_busy import (
@@ -619,6 +620,8 @@ async def execute_admission(authority, ref, row):
             and getattr(event, '_outbox_admission_id', None) != admission_id
         ]
     busy_turn_started(row['admission_id'])
+    for sibling in row.get('batch_ids', ()):
+        busy_turn_started(sibling)
     # The admission's latency trace covers every path below (no-viewer, cron, managed included) and
     # leaves the drain task's context when the row ends, however it ends.
     with claimed_turn_trace(row['admission_id'], ref.session_id):
@@ -820,6 +823,7 @@ async def _admission_scope(authority, ref, home, row, event, captured):
     """The execution scope, inside the adapter lifecycle the executor owns for a producer-admitted
     turn (``session_producer_lifecycle``; a no-op for every other admission)."""
     from agent.runtime_scope import bind_turn, claim_fence
+    from agent.reply_delivery import reply_admission
     from gateway.run_plugin_injection import reaction_admission
     from tools.context import reaction_origin_turn
     if reaction_admission(row):
@@ -828,8 +832,12 @@ async def _admission_scope(authority, ref, home, row, event, captured):
         event.allow_gateway_control = False
     async with producer_turn(authority, row, event, captured):
         with await _execution_scope(authority, home), bind_turn(ref.session_id, row['admission_id'], claim_fence(row)):
-            with reaction_origin_turn() if reaction_admission(row) else nullcontext():
-                yield
+            token = reply_admission.set(row['admission_id'])
+            try:
+                with reaction_origin_turn() if reaction_admission(row) else nullcontext():
+                    yield
+            finally:
+                reply_admission.reset(token)
 
 
 async def _execution_scope(authority, home):
@@ -1017,7 +1025,7 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
     # the row starts executing, as for a producer's (``producer_turn``), and ``observe`` closes it
     # by its own send's result.
     event._producer_delivery = event._busy_observed = True
-    delivery_event = replace(event, source=replace(event.source))
+    delivery_event = replace(event, source=replace_source(event.source))
     accepted = asyncio.get_running_loop().create_future()
     committed = asyncio.get_running_loop().create_future()
 
@@ -1055,7 +1063,11 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
 
     token, commit_token = busy_acceptance.set(accepted), busy_commit.set(committed)
     try:
-        task = asyncio.create_task(observe())
+        # A different sender can flush a held burst. The observer delivers the held
+        # input's reply outside the drain, so inherit that input's adapter scope.
+        delivery_event._admission_raw = event.raw_message
+        with _adapter_turn(adapter, delivery_event):
+            task = asyncio.create_task(observe())
     finally:
         busy_acceptance.reset(token)
         busy_commit.reset(commit_token)

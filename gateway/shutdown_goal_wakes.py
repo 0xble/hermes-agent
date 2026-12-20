@@ -61,10 +61,16 @@ def goal_wake_identities(event) -> list[dict]:
         for row in projections:
             identities.append({key: row.get(key) for key in (
                 "goal_continuation_session_id", "goal_continuation_instance",
-                "goal_continuation_created_at", "gateway_internal_retry_count",
+                "goal_continuation_created_at", "goal_continuation_round", "gateway_internal_retry_count",
             )})
         pending.extend(getattr(item, "_hermes_absorbed_events", ()) or ())
     return identities
+
+
+def _dispatched_at(state, metadata):
+    from hermes_cli.session_controls import goal_dispatch_time
+    return goal_dispatch_time(metadata, last_turn=state.last_turn_at,
+                              dispatched=state.last_automatic_continuation_at, round_number=state.round)
 
 
 def _goal_wake_superseded(state, metadata):
@@ -74,14 +80,14 @@ def _goal_wake_superseded(state, metadata):
     instance = metadata.get("goal_continuation_instance")
     if instance is None:
         return False
-    if instance != state.created_at:
+    if instance != state.created_at or metadata.get("goal_continuation_round") not in (None, state.round):
         return True
     queued_at = metadata.get("goal_continuation_created_at")
     # A later evaluated turn owns the successor continuation or persisted wait.
     # Age alone is never sufficient: only parked goals have a polling backstop.
     return (isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool)
             and math.isfinite(queued_at) and queued_at > 0
-            and max(state.last_turn_at, state.last_wake_control_at) > queued_at)
+            and (state.last_wake_control_at > queued_at or state.last_turn_at > _dispatched_at(state, metadata)))
 
 
 def _wake_identities(data):
@@ -233,7 +239,7 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
         elif pending and not superseded and _retry_count(state, data):
             # The admission may already be executing. Its payload is immutable, so transfer
             # the spent retry to that exact wake on the goal, not to a second runnable wait.
-            stamp = pending.get("goal_continuation_created_at")
+            stamp = _dispatched_at(state, pending)
             if not stamp:
                 return False
             state.spent_retry_wake_at = stamp

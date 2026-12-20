@@ -466,6 +466,21 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
                 pending_slot[session_key] = overflow.pop(0)
         return removed
 
+    def _goal_still_active_for_session(self, session_id: str, round_key: str | None = None) -> bool:
+        """Best-effort fresh DB check before running a queued continuation: not while a delegation
+        of the session is live (its completion wakes the parent, whose judgment queues the next)."""
+        if not session_id:
+            return False
+        try:
+            from hermes_cli.goals import GoalManager, count_active_delegations
+            from gateway.run_goals import goal_round_key
+            mgr = GoalManager(session_id=session_id)
+            return (mgr.is_active() and (not round_key or goal_round_key(mgr.state) == round_key)
+                    and not mgr.is_waiting() and not count_active_delegations(session_id))
+        except Exception as exc:
+            logger.debug("goal continuation: active-state recheck failed: %s", exc)
+            return False
+
     def _get_max_concurrent_sessions(self) -> Optional[int]:
         """Return the configured active chat session cap, if enabled."""
         try:
@@ -1400,17 +1415,6 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
                     session_key or "?", leftover_steer[:40],
                 )
         return pending_event, pending
-
-    def _goal_still_active_for_session(self, session_id: str) -> bool:
-        """Best-effort fresh DB check before running a queued continuation."""
-        if not session_id:
-            return False
-        try:
-            from hermes_cli.goals import GoalManager
-            return GoalManager(session_id=session_id).is_active()
-        except Exception as exc:
-            logger.debug("goal continuation: active-state recheck failed: %s", exc)
-            return False
 
     async def _send_busy_drain_notice(self, event: MessageEvent, session_key: str, effective_mode: str) -> None:
         """Busy path while the gateway is restarting/stopping: queue (if allowed) and tell the user."""

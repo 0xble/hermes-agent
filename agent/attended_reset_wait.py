@@ -245,7 +245,7 @@ def wait_out_short_reset(
     plan = plan_wait(agent, api_error, classified, error_context)
     if plan is None:
         return None
-    from agent.turn_recovery import interruptible_backoff_sleep
+    from agent.turn_interrupt_exit import interruptible_backoff_sleep
     from agent.i18n import t
 
     if getattr(agent, "_attended_wait_started", None) is None:
