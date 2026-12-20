@@ -862,8 +862,8 @@ Fork patch identity: `plugin-tool-deadline`. Plugin-owned tools may declare a fi
 
 Fork patch identity: `telegram-topic-retire`. Retirement clears active and paused
 goals and loops in place after exact-topic deletion or absence is confirmed. They
-are never assigned or turned into task receipts. Tasks, crons, claims and other
-obligations still require their own verified settlement or handoff.
+stay with the source session. Cron, process and delegation handoffs require
+verified mailbox delivery and a move in the store that owns the work.
 See [the retirement contract](maintenance/session-controls.md#telegram-topic-retirement)
 and the real-inventory regressions in `tests/gateway/test_telegram_retire_finalize.py`.
 

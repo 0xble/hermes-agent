@@ -118,84 +118,48 @@ result delivered. Finishing, inactivity, splitting or handing
 off never grants permission. `now` requires an explicit interruption request.
 Retirement waits until the active turn settles before discovering obligations.
 
-`gateway/telegram_retire_work.py` discovers active and paused cron
-routes, background processes and watchers, durable delegations and pending
-results, and the task ledger's exact-session assignment inbox. Active task claim
-tokens cannot be moved by assignment, so they hold retirement until settlement.
-When the topic is already gone, a requested merge without its saved destination
-and context handoff records `disposition.status=merge_receipt_missing` once and
-stays unfinished, with no send, unbind or automatic retry. A delayed preparation cannot
-override that hold, even when cancelling without an explicit generation.
-Existing tasks retain their original assigner and report recipient. Self-owned
-work reports in the destination topic. Task creation and assignment use the
-ledger APIs, with exact task/context and typed-assignment readbacks before a
-source-origin note through the session-relay plugin's mailbox
-(`$HERMES_HOME/session-relay`), which the gateway drains. This avoids both an
-unreportable `assigned_by != report_to` row and the mailbox's self-send refusal.
-A note's id is the hash of its stable plain-token key and text, so a retry is the
-same note, and only a `delivered` receipt moves the item. `pending` and
-`unconfirmed` keep it for a later pass, and a refusal fails closed. Note ids and
-assignment reconciliation prevent duplicate offers during recovery.
-A changed session binding holds retirement for an explicit cancel/retry instead
-of guessing which session owns a compacted turn's work. The existing live
-exact-title matcher can select unambiguous subject-owner candidates. A bare
-command or unresolved owner quietly reuses the source session's normal internal
-turn to decide merge versus delete and choose compatible owners without posting
-into the topic. The wake is pinned to the
-source session, routing key and retirement generation. A cancelled or superseded
-wake cannot re-arm retirement. Preparation fingerprints use authored definitions,
-not advancing execution counters. Active claims wait for settlement. No standing
-commitment is cancelled merely because its owner is unclear.
+Each retirement discovers cron routes, running processes and their watchers,
+and durable delegations with pending work or results. Paused jobs, missed runs
+on hold and recoverable recurring jobs still need owners. The scheduler must
+repair a missing slot on a failed job before its route can move. A bare command or an unresolved owner asks the source session to
+choose a compatible owner in an internal turn. That turn is pinned to the source
+session, routing key and retirement generation. A cancelled or superseded turn
+cannot rearm retirement. Execution counters do not change the identity of a job.
+An unclear owner never cancels an obligation.
 
-Both delete and merge clear active and paused goals and loops in the source
-session after exact-topic absence is confirmed. They are not inventoried, routed
-through `owners`, or mirrored to legacy tasks. Pending retirements discard old
-control owner choices and handoff records without replaying them. Generation and
-routing fences protect the source clear, which uses the goal and loop managers
-in the state transition transaction. Destination controls are untouched. A merge hands off
-the source context summary (the tool's existing `message` field) even with no
-executable items. This context-only settlement is a verified FYI, not a fabricated
-task. Actual obligations retain their task-linked handoffs. The merge records
-its destination and keeps
-existing automation owner keys as shared redirects. Source histories are not
-combined. The closing note states the choice, its reason, and continuing owners.
-Receipt IDs, transfer intentions and verified moves persist independently of
-discovery, so a restart cannot forget an item already moved. Receipt IDs are
-saved before polling. `pending`, `unconfirmed` and a missing receipt keep retirement
-pending after each bounded 60-second check. Existing housekeeping and an explicit
-retire request resume reads of that exact receipt, never another handoff send. The
-one exception is the plugin's `expired` refusal (the note waited over 600 seconds
-for the gateway and was never delivered): it is cleared with the saved id, and the
-next pass queues the same note again. Other refusals fail closed. Only `delivered`
-permits an unaccepted handoff's transfer and closing.
-Destination acceptance is independent delivery proof when the exact keyed task,
-creator, title, kind and destination assignment are verified and its original
-brief survives as a context prefix or in task history. Acceptance reads the
-ledger's `assignments.accepted_at`, post-`todo` status, append-only notes or
-exact-destination-authored updates. Recovery never edits or recreates accepted
-tasks and never sends another handoff for them. A failed retirement admits ordinary
-user messages and says to ask for a retry or cancellation, except a
-`merge_receipt_missing` hold, which refuses them quietly.
-Keyed native-task lookup reuses the existing task without another add. Its ID,
-key, title and destination creator are read back. Cron task briefs and
-legacy-brief readback share an authored-definition projection: prompt,
-cadence, limits, stop conditions, skills, model, delivery, routing and authored
-revisions remain exact. Execution output, claims, counters and timestamps are
-not part of that identity. Cron ownership discovery likewise ignores addresses
-mentioned only in execution output. Fresh unaccepted creation still requires
-the complete requested stable context byte for byte.
+Hermes saves the item, destination and original limits in the profile's retirement
+record before notifying the destination through the session-relay mailbox.
+The FYI points to the saved item by state key, handoff generation, item ID and
+definition digest. The note omits the original prompt, command and execution
+output. It requests no new run or reply. The source transcript remains searchable.
 
-The task-event contract remains 16,384 bytes. JSON-escaped control briefs use a
-12 KiB budget, leaving room for the task-create envelope and jsonb headers.
-Oversized authored definitions are not truncated: a compact manifest references
-the existing complete saved retirement handoff by profile-local `state_meta`
-key, item ID and handoff generation, with a SHA-256 of its canonical authored
-item. The full original snapshot remains in the retirement record and cron jobs
-are transferred in place, not removed. The manifest includes retrieval and hash
-verification instructions. No new attachment service or ledger schema is needed.
-Every handoff note's id is saved in its handoff record before the bounded receipt
-wait, so recovery reads that exact receipt and validates its identity, target and
-delivery status, and never resends.
+After delivery, the gateway moves ownership in the scheduler, process registry or
+delegation store. It checks the destination binding before publication and again
+before moving work. The receipt must identify the note, target and receiving
+session. A changed binding or conflicting edit stops the transfer. Cron route
+edits and readback share the scheduler lock. The gateway recognizes a completed
+move on retry, including after a crash before the move was recorded. An
+unresolved legacy assignment requires reconciliation before the topic can close.
+
+The stable key and note text determine the mailbox ID. The gateway saves the ID
+before polling for up to 60 seconds. Housekeeping or an explicit retry reads the
+same receipt if it is missing, pending or unconfirmed. Only a delivered receipt
+permits a move. The plugin refuses notes older than 600 seconds as expired
+without delivering them. Only this refusal lets the gateway queue the same note
+again with a fresh timestamp. Other refusals stop retirement.
+
+A merge sends the source summary as a verified FYI even when there are no
+executable items. It keeps existing automation owner keys as redirects. The
+closing note states the choice, reason and continuing owners. If the source is
+already absent and the destination or context handoff is missing, recovery
+records `disposition.status=merge_receipt_missing` and stops without sending,
+unbinding or retrying. A delayed preparation cannot override the hold. Other
+failed retirements allow ordinary messages and an explicit retry or cancellation.
+
+After exact-topic absence is confirmed, both delete and merge clear active and
+paused goals and loops in the source session. The gateway discards legacy control
+handoffs without replaying them. Generation and routing checks fence the source
+clear in the same state transaction. Destination goals and loops stay intact.
 
 Deletion requires the same generation's complete successful closing SendResult,
 including a message ID and the original thread. Partial, deferred, held,
