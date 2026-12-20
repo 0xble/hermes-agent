@@ -90,19 +90,19 @@ get back, or cannot say why):
 - `agent/turn_failure_routes.py`: the failure card names the `fallback_providers`
   list that feeds the failing agent and only the routes that ran out this episode.
 - `hermes_cli/fallback_config.py`, `hermes_cli/config_value_checks.py`,
-  `hermes_cli/config_migrations_delegation_roles.py`: fallback chains are checked
+  `hermes_cli/config_migrations_model_aliases.py`: fallback chains are checked
   for at least three entries across three upstream families. Only a declared
   list is checked: an absent or null chain is skipped and `[]` opts out. The
   checked lists are the model-map options, the top-level list, `cron`,
-  `delegation` and the auxiliary chains. The main and cron primaries are read
-  from `model.default`. A migration keeps a user-authored model map and a
-  declared `delegation.fallback_providers` as written and reports any chain
-  below the bar. One resolver, `infer_upstream_family`, names a route's family
+  `delegation` and the auxiliary chains. Cron and delegation inherit
+  `model.default` unless they select their own model. Retiring a legacy
+  delegation setting preserves declared chains and reports weak model-map
+  options. One resolver, `infer_upstream_family`, names a route's family
   for validation and for the spare guards; it drops a vendor segment
   (`anthropic/claude-x`) before reading the model name. The web model-map save
   runs the same check against the whole config, so alias-named routes are
   expanded. `PUT /api/config` does not run it.
-- `tools/delegate_tool_config.py`: a child is always built on its role primary.
+- `agent/subagents/config.py`: a child is always built on its role primary.
   When another process already cooled that primary, construction adopts the
   shared cooldown, so the child starts on the first admissible chain entry
   through the spare guards and returns to the role primary mid-turn.
