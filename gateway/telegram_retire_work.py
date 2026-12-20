@@ -71,10 +71,39 @@ def _publish(root, request):
         tmp.unlink(missing_ok=True)
 
 
+DRAIN_THREAD = "plugin:session-relay:drain"  # the plugin's Drainer thread name
+
+
+def consumer_problem(home):
+    """Why nothing drains `home`'s mailbox, or None: the session-relay plugin must be loaded and
+    enabled for that profile, with its tool registered, and its drain thread alive in this process.
+    A note queued without one would wait silently forever."""
+    import threading
+    from gateway.run import _profile_runtime_scope
+    from hermes_cli.plugins import get_plugin_manager
+    with _profile_runtime_scope(home):
+        plugins = get_plugin_manager().list_plugins()
+    plugin = next((p for p in plugins if p["name"] == "session-relay"), None)
+    if plugin is None:
+        return "the session-relay plugin is not installed"
+    if not plugin["enabled"] or plugin["error"] or not plugin["tools"]:
+        return f"the session-relay plugin is not loaded: {plugin['error'] or 'disabled'}"
+    if not any(t.name == DRAIN_THREAD and t.is_alive() for t in threading.enumerate()):
+        return "the session-relay mailbox drainer is not running"
+    return None
+
+
+async def require_consumer(runner, source):
+    problem = await asyncio.to_thread(consumer_problem, runner._resolve_profile_home_for_source(source))
+    if problem:
+        raise RuntimeError(f"Handoff notes cannot be delivered: {problem}")
+
+
 async def publish_note(runner, source, request):
     if not runner._plugin_injection_authorized(source, plugin_id="session-relay",
                                                target="Telegram DM topic"):
         raise RuntimeError("session-relay plugin is unavailable or gateway injection is disabled")
+    await require_consumer(runner, source)
     await asyncio.to_thread(_publish, mailbox_root(runner, source), request)
 
 
@@ -236,6 +265,7 @@ async def confirm_receipt(runner, source, state, handoff, dest):
         raise RuntimeError("Handoff receipt destination changed")
     readback = await read_receipt(runner, source, str(receipt_id), RELAY_CONFIRM_WAIT)
     if readback is None:
+        await require_consumer(runner, source)  # a stopped drainer never answers: fail, never wait
         raise HandoffPending(f"Handoff note {receipt_id} is not confirmed at {target}: no receipt yet")
     if readback.get("id") != receipt_id or readback.get("target") != target:
         raise RuntimeError(f"Handoff receipt {receipt_id} is not confirmed at {target}: receipt identity mismatch")

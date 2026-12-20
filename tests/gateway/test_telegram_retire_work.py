@@ -31,6 +31,7 @@ def runtime(tmp_path, monkeypatch):
     state = {"generation": "gen", "phase": "pending", "session_id": "old", "session_key": "old-key",
              "target": "", "handoffs": {}, "reason": "Current work is finished."}
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=()))
+    monkeypatch.setattr(work, "consumer_problem", lambda home: None)  # a loaded, draining plugin
     from cron import jobs
     import agent.subagents.background as delegation
     from terminal_backends.process_registry import process_registry
@@ -826,3 +827,43 @@ async def test_an_expired_note_is_queued_again_as_the_same_note(runtime, monkeyp
         {"id": rid, "target": "hermes:default/next", "status": "delivered",
          "resolved_session": "next", "session_key": "next-key"}))
     assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == rid
+
+
+@pytest.mark.parametrize("plugins, thread, problem", [
+    ([], True, "not installed"),
+    ([{"name": "session-relay", "enabled": False, "error": None, "tools": 0}], True, "not loaded: disabled"),
+    ([{"name": "session-relay", "enabled": True, "error": "boom", "tools": 0}], True, "not loaded: boom"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], False, "drainer is not running"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], True, None),
+])
+def test_consumer_problem_reads_the_profile_plugin_and_its_drain_thread(monkeypatch, tmp_path, plugins, thread, problem):
+    import threading
+    import hermes_cli.plugins as plugin_module
+    monkeypatch.setattr(plugin_module, "get_plugin_manager", lambda: SimpleNamespace(list_plugins=lambda: plugins))
+    stop = threading.Event()
+    drain = threading.Thread(target=stop.wait, name=work.DRAIN_THREAD if thread else "other", daemon=True)
+    drain.start()
+    try:
+        found = work.consumer_problem(tmp_path)
+    finally:
+        stop.set()
+        drain.join()
+    assert found is None if problem is None else problem in found
+
+
+@pytest.mark.asyncio
+async def test_a_handoff_fails_loudly_when_nothing_drains_the_mailbox(runtime, monkeypatch, tmp_path):
+    """Without a live consumer a queued note would wait forever, so nothing is queued or awaited."""
+    r = runtime
+    root = tmp_path / "session-relay"
+    monkeypatch.setattr(work, "RELAY_CONFIRM_WAIT", 0)
+    monkeypatch.setattr(work, "consumer_problem", lambda home: "the session-relay plugin is not installed")
+    request = {"id": work.note_id("retire-k", "Body"), "target": "hermes:default/next",
+               "sender": "hermes:default/old", "text": "Body", "fyi": True}
+    with pytest.raises(RuntimeError, match="cannot be delivered: the session-relay plugin is not installed"):
+        await work.publish_note(r.runner, r.source, request)
+    assert not (root / "inbox").exists()
+    handoff = {"receipt_id": request["id"], "address": "hermes:default/next"}
+    with pytest.raises(RuntimeError, match="cannot be delivered") as raised:
+        await work.confirm_receipt(r.runner, r.source, r.state, handoff, {"session_id": "next"})
+    assert not isinstance(raised.value, work.HandoffPending)

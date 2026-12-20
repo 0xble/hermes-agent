@@ -135,7 +135,8 @@ async def test_absent_merge_waits_for_existing_receipt_without_replaying_send(ru
     dest = {"session_id": "next", "thread_id": "18", "session_key": "next-key"}
     r.state.update(target="Successor", merge_destination=dest,
                    handoffs={item["id"]: {"item": item, "destination": dest, "moved": False,
-                                          "receipt_id": "r1", "address": "hermes:default/next"}})
+                                          "receipt_id": "r1", "address": "hermes:default/next",
+                                          "transport": "session-relay-mailbox"}})
     delivered = False
     reads = []
 
