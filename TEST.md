@@ -1,4 +1,27 @@
-# Reaction turn acceptance test
+# Gateway acceptance tests
+
+## Goal turns, model choices and compacted history
+
+Run in a clean checkout with a test environment. The local gateway journey
+requires Linux. The other cases also run on macOS. Use the repository test
+runner to isolate the profile and exclude live provider credentials.
+
+```sh
+HERMES_PYTHON="$PWD/.venv/bin/python" HERMES_TEST_WORKERS=2 \
+  scripts/run_tests.sh tests/gateway/test_goal_single_pending_continuation.py \
+  tests/gateway/test_goal_continuation_idle_admission.py \
+  tests/gateway/test_telegram_goal_human_priority.py \
+  tests/hermes_cli/test_model_alias_migration.py \
+  tests/gateway/test_compacted_history_housekeeping.py
+```
+
+Check that a burst of prompts leaves 1 goal continuation, that a human can
+still go first and that an idle turn waits before waking once. The journey
+advances only the test gateway's goal clock. Replaying a model migration
+must preserve saved choices. The housekeeping tests use disposable stores
+to check backup identity, pins, interrupted work and search results.
+
+## Reaction turns
 
 Run from the candidate's linked worktree with its existing `.venv`. This test needs neither model credentials nor a live gateway. It uses a Telegram adapter with a local, in-memory transport and never sends to Telegram or Slack.
 
