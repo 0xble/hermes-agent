@@ -73,6 +73,13 @@ def _rows(home):
         return db.execute('SELECT request_id, status FROM session_admissions ORDER BY seq').fetchall()
 
 
+def _parked_goal(home):
+    with sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True) as db:
+        row = db.execute("SELECT value FROM state_meta WHERE key LIKE 'goal:%'").fetchone()
+    goal = json.loads(row[0]) if row else {}
+    return goal if goal.get("waiting_until") else None
+
+
 @pytest.mark.platforms("linux")
 def test_three_rounds_with_an_active_goal_leave_one_continuation(tmp_path):
     root = Path(__file__).resolve().parents[2]
@@ -114,14 +121,22 @@ def test_three_rounds_with_an_active_goal_leave_one_continuation(tmp_path):
                 assert time.monotonic() < deadline, (peer.blocked.is_set(), peer.verdicts, _rows(home))
                 await asyncio.sleep(.2)
             out['rows'] = _rows(home)
-            peer.release.set()  # the running continuation finishes: its judgment queues the next
+            peer.release.set()
+            # A tool-free automatic turn must park before its successor can start.
+            while not (goal := _parked_goal(home)):
+                assert time.monotonic() < deadline, _rows(home)
+                await asyncio.sleep(.2)
+            assert goal['consecutive_no_progress'] == 1
+            assert goal['waiting_until'] - goal['waiting_since'] == pytest.approx(900, abs=1)
+            assert peer.continuations == 1
+            (home / 'advance-goal-clock').touch()
             while peer.continuations < 2:
                 assert time.monotonic() < deadline, _rows(home)
                 await asyncio.sleep(.2)
             out['after'] = _rows(home)
             peer.done.set()
     try:
-        with daemon(root, home, env, barrier=False) as (proc, desc):
+        with daemon(root, home, env, barrier=True, fixture="goal_clock_daemon.py") as (proc, desc):
             asyncio.run(probe(desc))
             proc.send_signal(signal.SIGINT)
             proc.wait(timeout=20)
@@ -135,8 +150,9 @@ def test_three_rounds_with_an_active_goal_leave_one_continuation(tmp_path):
     rounds = [r for r, _status in out['rows'] if r in ('r1', 'r2', 'r3')]
     assert rounds == ['r1', 'r2', 'r3'], out['rows']
     assert len(continuations) == 1, out['rows']
-    # The started continuation did not block its own successor.
-    assert len([r for r, _s in out['after'] if r.startswith('["goal-continuation"')]) == 2, out['after']
+    # A lifted wait has its own durable identity. No duplicate continuation may hide beside it.
+    wakes = [(json.loads(r)[0], status) for r, status in out['after'] if r.startswith('["goal-')]
+    assert wakes == [('goal-continuation', 'terminal'), ('goal-wait', 'started')], out['after']
 
 
 @pytest.mark.asyncio

@@ -72,6 +72,25 @@ async def test_refused_continuation_is_admitted_later_by_the_watcher(parked, mon
 
 
 @pytest.mark.asyncio
+async def test_started_continuation_does_not_absorb_its_queued_successor(parked):
+    runner, _, authority, source, sid, key, manager, rows, _ = parked
+    manager.stop_waiting()
+    entry = runner.session_store.lookup_by_session_key(key)
+    with _judge_continue():
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=source, final_response="first", user_initiated=True)
+        claimed = authority_persistence(authority).admissions.claim(epoch=authority.epoch, session_id=sid)
+        assert claimed
+        for text in ("second", "third"):
+            await runner._post_turn_goal_continuation(
+                session_entry=entry, source=source, final_response=text, user_initiated=True)
+    started, successor = rows()
+    assert [started["status"], successor["status"]] == ["started", "queued"]
+    assert started["request_id"] != successor["request_id"]
+    assert all(json.loads(r["request_id"])[0] == "goal-continuation" for r in (started, successor))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("resume", [False, True])
 async def test_same_round_coalesced_continuation_executes_once_and_can_recover(parked, monkeypatch, resume):
     from gateway.session_contract import SessionRef
@@ -81,9 +100,14 @@ async def test_same_round_coalesced_continuation_executes_once_and_can_recover(p
     manager.stop_waiting()
     entry = runner.session_store.lookup_by_session_key(key)
     with _judge_continue():
-        for text in ("first", "second"):
-            await runner._post_turn_goal_continuation(
-                session_entry=entry, source=source, final_response=text, user_initiated=True)
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=source, final_response="first", user_initiated=True)
+        # Delivery has finished but the second turn's judge still owns its verdict.
+        with patch.object(runner, "_pending_post_turn_bookkeeping", {key: 1}, create=True):
+            claim, _ = await authority._claim_next(SessionRef(authority.profile_id, sid), authority.sessions[sid])
+            assert claim == "automation_wait"
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=source, final_response="second", user_initiated=True)
     admitted, = rows()
     assert admitted["status"] == "queued"
     current = goals.GoalManager(sid)

@@ -1594,11 +1594,18 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             raise AuthorityRefusal('admission_conflict')
 
     async def _claim_readiness(self, live, first):
-        from gateway.session_automation_retry import retry_ready
+        from gateway.run_goals import post_turn_bookkeeping_pending
+        from gateway.session_automation import goal_wake_round
+        from gateway.session_automation_retry import is_automation, retry_ready
         # Claiming while a classic turn owns the route would settle this row unrun.
         # Leave it queued so /stop and /new can still cancel it.
         if await self._classic_turn_holds(live.route):
             return 'classic_busy'
+        # Earlier turns can still be judged after delivery. Keep their continuation
+        # queued so the verdicts coalesce before it starts. Human input still passes.
+        if (is_automation(first) and goal_wake_round(first['request_id'])[0]
+                and post_turn_bookkeeping_pending(self.runner, live.route)):
+            return 'automation_wait'
         if not await retry_ready(self, first):
             return 'automation_wait'
         return True
