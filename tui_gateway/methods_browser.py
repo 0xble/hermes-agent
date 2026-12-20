@@ -124,7 +124,7 @@ def _browser_connect(rid, params: dict) -> dict:
         port = parsed.port or 9222
     try:
         # Hosted ws[s]://.../devtools/browser/<id> endpoints don't serve the HTTP discovery path:
-        # check TCP reachability only and let browser_navigate handshake.
+        # check TCP reachability only and let the browser session handshake.
         if parsed.scheme in {"ws", "wss"} and parsed.path.startswith("/devtools/browser/"):
             import socket
             try:

@@ -400,6 +400,8 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
                               if getattr(event, name) is not None})
     if event.inherit_channel_pin is True:  # synthetic goal/resume turn reuses the session's pins (#126109)
         envelope['event']['inherit_channel_pin'] = True
+        if event._goal_round:
+            envelope['event']['_goal_round'] = event._goal_round
     from gateway.session_synthetic import project_synthetic
     envelope['event'].update({name: True for name in _VOICE_FIELDS if getattr(event, name) is True})
     if synthetic := project_synthetic(event):
@@ -540,6 +542,7 @@ def restore_native(payload, runner=None):
         event.metadata.update(automation_retry_metadata(envelope['automation']))
         from gateway.session_automation import restore_origin
         restore_origin(event, envelope['automation'])
+    event._restored_native_input = not event.internal and not event.inherit_channel_pin
     if 'synthetic' in envelope:
         from gateway.session_synthetic import restore_synthetic
         restore_synthetic(event, envelope['synthetic'])

@@ -392,7 +392,7 @@ def _provider_status(provider_id: str, status_fn) -> dict[str, Any]:
             if "auth_verified" in raw:
                 card["auth_verified"] = bool(raw["auth_verified"])
             return card
-    except Exception as e:  # health: allow BLE001 -- isolate a failing provider status callback without logging its credentials
+    except Exception as e:
         return {"logged_in": False, "error": str(e)}
     return {"logged_in": False}
 

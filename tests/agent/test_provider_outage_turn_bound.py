@@ -125,7 +125,7 @@ def _settle_once(agent, err, retry, retry_count, terminal_kwargs):
 
     with patch("agent.conversation_loop._credential_refresh_profile", lambda a: None), \
             patch("agent.conversation_loop._arm_fallback_restart", lambda a, m, s, r: s), \
-            patch("agent.turn_recovery.interruptible_backoff_sleep", lambda agent, *a, **k: agent.sleep_outcome), \
+            patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", lambda agent, *a, **k: agent.sleep_outcome), \
             patch("agent.turn_api_error.max_retries_exhausted_result", _capture), \
             patch("agent.turn_api_error.nonretryable_client_error_result", lambda *a, **k: {"failed": True, "nonretryable": True}):
         return settle_unrecovered_error(
@@ -328,7 +328,7 @@ def test_all_routes_connect_timeout_turn_fails_within_bound_through_the_real_loo
             patch.object(ladder, "_now", clock), \
             patch("agent.fallback_cooldown._monotonic", clock), \
             patch("agent.turn_api_error.interruptible_backoff_sleep", side_effect=fake_backoff), \
-            patch("agent.turn_recovery.interruptible_backoff_sleep", side_effect=fake_backoff), \
+            patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", side_effect=fake_backoff), \
             patch("agent.agent_runtime_helpers.time.sleep"), \
             patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()), \
             patch("agent.auxiliary_client.resolve_provider_client", return_value=(fb_client, "m")), \

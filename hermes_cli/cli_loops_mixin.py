@@ -26,6 +26,28 @@ def _goal_blocks_loop_tick(mgr) -> bool:
     return goal_blocks_loop_tick(mgr.session_id)
 
 
+class GoalReminder(str):
+    """Only automatic queue entries are revocable; identical user text is still a user message."""
+
+    owner: tuple
+
+    def __new__(cls, text, mgr):
+        item = super().__new__(cls, text)
+        item.owner = (mgr.session_id, mgr.state.created_at, mgr.state.round)
+        return item
+
+    def resolve(self, mgr):
+        # The preceding slash command or another viewer may have changed the goal.
+        if mgr is None:
+            return None
+        mgr.refresh()
+        if mgr.is_waiting(resuming=True) or not mgr.is_active():
+            return None
+        if self.owner == (mgr.session_id, mgr.state.created_at, mgr.state.round):
+            return ScheduledWakeup(self)
+        return None
+
+
 def _fresh_start() -> str:
     """Banner line printed after /clear — resolved at call time so the active language applies."""
     return f"  {t('cli.session.fresh_start')}\n"
@@ -806,6 +828,8 @@ class CLILoopsMixin:
                 return
             if not mgr.is_parked():
                 return
+            if mgr.is_waiting(resuming=True):
+                return
             prompt = mgr.lifted_barrier_prompt()
             if prompt:
                 from cli import _DIM, _RST, _cprint
@@ -813,7 +837,7 @@ class CLILoopsMixin:
                     _cprint(f"  {_DIM}{t('cli.goal.barrier_lifted')}{_RST}")
                 since = mgr.state.waiting_since
                 instance = mgr.state.created_at
-                self._pending_input.put(ScheduledWakeup(prompt))
+                self._pending_input.put(GoalReminder(prompt, mgr))
                 mgr.mark_automatic_continuation_dispatched(expected_instance=instance)
                 mgr.clear_lifted_wait(since)
         except Exception as exc:
@@ -1040,20 +1064,13 @@ class CLILoopsMixin:
                 if prompt:
                     self._pending_input.put(ScheduledWakeup(prompt))
             return
-        _active_deleg = 0
         self._goal_failed_retry_count = 0
-        try:
-            from hermes_cli.goals import count_active_delegations, gather_background_processes as _gather_bg
-            # Only THIS session's processes: subagents' pollers must not park the parent's goal.
-            _bg_procs = _gather_bg(owner_task_id=getattr(self, "session_id", None) or None)
-            _active_deleg = count_active_delegations(getattr(self.agent, "session_id", None))
-        except Exception:
-            _bg_procs = None
+        from hermes_cli.goals import count_active_delegations
         # The idle verify turns are this surface's automatic blocker checks, so a reply's miss is free.
         decision = mgr.evaluate_after_turn(
             last_response, user_initiated=getattr(self, "_goal_turn_user_initiated", True),
             turn_started_at=getattr(self, "_last_turn_started_at", None),
-            background_processes=_bg_procs, active_delegations=_active_deleg,
+            active_delegations=count_active_delegations(getattr(getattr(self, "agent", None), "session_id", None)),
             count_reply_misses=False)
         if goal_notices_enabled():
             _print_decision_message(decision)
@@ -1061,6 +1078,6 @@ class CLILoopsMixin:
             prompt = decision.get("continuation_prompt")
             if prompt:
                 try:
-                    self._pending_input.put(ScheduledWakeup(prompt))
+                    self._pending_input.put(GoalReminder(prompt, mgr))
                 except Exception as exc:
                     logging.debug("goal continuation enqueue failed: %s", exc)

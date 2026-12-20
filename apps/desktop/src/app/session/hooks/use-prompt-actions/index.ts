@@ -8,9 +8,9 @@ import { type ResolvedOwner, transcribeAudio } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { attachmentPathNeedsUpload } from '@/lib/attachment-upload-policy'
 import { type ChatMessage, textPart } from '@/lib/chat-messages'
-import { isSlashCommandText, pathLabel } from '@/lib/chat-runtime'
+import { pathLabel } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
-import { slashWithAttachmentsRefusal } from '@/lib/desktop-slash-commands'
+import { rejectsSlashAttachments } from '@/lib/desktop-slash-commands'
 import { triggerHaptic } from '@/lib/haptics'
 import { isGatewayStagedKind, isMediaAttachmentKind } from '@/lib/media-attachments'
 import { setMutableRef } from '@/lib/mutable-ref'
@@ -208,9 +208,10 @@ export async function uploadComposerAttachment(
   // Edit-message drops bypass the main composer store, so also resolve their
   // source descriptor here. Absence means an older browser backend/native file
   // and retains the existing byte-upload rules.
-  const stagedUpload = attachment.kind === 'file'
-    ? attachment.stagedUpload ?? window.hermesDesktop?.getStagedFileForAttach?.(path)
-    : undefined
+  const stagedUpload =
+    attachment.kind === 'file'
+      ? (attachment.stagedUpload ?? window.hermesDesktop?.getStagedFileForAttach?.(path))
+      : undefined
 
   if (stagedUpload && stagedUpload.path !== path) {
     throw new Error(`Could not attach ${label}: staged source changed; select the file again`)
@@ -770,6 +771,7 @@ export function usePromptActions({
     selectedStoredSessionIdRef,
     startFreshSessionDraft,
     submitPromptText,
+    syncAttachmentsForSubmit,
     updateSessionState
   })
 
@@ -795,13 +797,12 @@ export function usePromptActions({
         return true
       }
 
-      // A slash command can't carry attachments: warn instead of silently
-      // running the text as a prompt (#81798). Token payloads are opaque.
-      if (!tokenPayload && attachments.length && isSlashCommandText(visibleText)) {
+      // Reject unsupported files before slash dispatch. Deferred token payloads are opaque.
+      if (!tokenPayload && attachments.length && rejectsSlashAttachments(visibleText)) {
         notify({
           kind: 'warning',
           title: copy.slashCommandIgnoredTitle,
-          message: slashWithAttachmentsRefusal(visibleText, copy)
+          message: copy.slashCommandIgnoredBody
         })
 
         return false
@@ -817,7 +818,7 @@ export function usePromptActions({
 
         // Forward the explicit target (background queue drain, tile) — dropping
         // it ran the command against whatever chat happened to be in front.
-        return await executeSlashCommand(visibleText, options)
+        return await executeSlashCommand(visibleText, { ...options, attachments })
       }
 
       return await submitPromptText(rawText, options)

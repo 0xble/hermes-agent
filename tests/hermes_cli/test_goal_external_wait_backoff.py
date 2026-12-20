@@ -129,52 +129,23 @@ def test_no_progress_turns_climb_the_quiet_ladder_and_persist(hermes_home):
     assert restored.is_waiting()
 
 
-def test_live_delegation_parks_an_unproductive_automatic_turn(hermes_home):
-    """An active delegation is a deterministic wake source even when the judge says CONTINUE."""
+@pytest.mark.parametrize("status_checked", [False, True])
+def test_live_delegation_holds_automatic_turn_before_judgment(hermes_home, status_checked):
     from hermes_cli.goals import manager as goals
-    from hermes_cli.goals.manager import GoalManager
 
-    mgr = GoalManager("delegation-no-progress", default_max_turns=20)
+    mgr = goals.GoalManager("delegation-status", default_max_turns=20)
     mgr.set("wait for delegated PR review", max_turns=20)
-    with patch.object(goals, "collect_goal_evidence", return_value=[]), patch.object(
-        goals, "judge_goal", return_value=("continue", "the delegated review is still pending", False, None, False)
-    ):
+    evidence = [{"tool": "terminal", "call": '{"command": "gh pr checks 302"}',
+                 "output": "pending", "timestamp": time.time()}] if status_checked else []
+    with patch.object(goals, "collect_goal_evidence", return_value=evidence), \
+            patch.object(goals, "judge_goal") as judge:
         decision = mgr.evaluate_after_turn(
-            "The delegated review is still pending; there is no local action to take.",
-            user_initiated=False,
-            active_delegations=1,
+            "The delegated review is still pending.", user_initiated=False, active_delegations=1,
         )
-
-    assert decision["verdict"] == "wait"
-    assert decision["should_continue"] is False
-    assert decision["message"] == ""  # quiet ladder
-    assert mgr.state is not None
-    assert mgr.state.waiting_on_delegations == 1
-    assert mgr.state.waiting_seconds >= 600
-    assert mgr.state.waiting_until > mgr.state.waiting_since
-    with patch.object(goals, "count_active_delegations", return_value=0):
-        assert mgr.is_waiting() is False
-
-
-def test_read_only_status_checks_with_live_delegation_also_park(hermes_home):
-    from hermes_cli.goals import manager as goals
-    from hermes_cli.goals.manager import GoalManager
-
-    mgr = GoalManager("delegation-status-only", default_max_turns=20)
-    mgr.set("wait for delegated PR review", max_turns=20)
-    evidence = [{"tool": "terminal", "call": '{"command": "gh pr checks 302"}', "output": "pending", "timestamp": 1.0}]
-    with patch.object(goals, "collect_goal_evidence", return_value=evidence), patch.object(
-        goals, "judge_goal", return_value=("continue", "the delegated review is still pending", False, None, False)
-    ):
-        decision = mgr.evaluate_after_turn(
-            "The delegated review is still pending; I only checked its status.",
-            user_initiated=False,
-            active_delegations=1,
-        )
-
-    assert decision["verdict"] == "wait"
-    assert mgr.state is not None
-    assert mgr.state.waiting_on_delegations == 1
+    judge.assert_not_called()
+    assert decision["verdict"] == "subagents" and not decision["should_continue"]
+    assert mgr.state.turns_used == 0 and mgr.state.backoff_level == 0
+    assert not mgr.state.waiting_until and not mgr.state.waiting_on_delegations
 
 
 def test_progress_and_real_user_turn_reset_no_progress_streak(hermes_home):

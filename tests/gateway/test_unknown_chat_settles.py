@@ -106,8 +106,10 @@ async def test_lost_chat_turn_recovers_in_place(tmp_path, monkeypatch, loss, pol
         notices = [m.content for m in db.messages.read_transcript('s') if m.display_kind == 'failed_turn']
         statuses = {row.admission_id: (row.status, row.outcome) for row in
                     db.admissions.list(session_id='s', pending_only=False)}
+        # The current gateway batches compatible followers into one execution while
+        # retaining their individual admission receipts and FIFO settlement.
         assert [text for kind, text in trace if kind == 'run'] == (
-            ([] if loss == 'boot' else ['LOST']) + (['ONE', 'TWO'] if enabled else []))
+            ([] if loss == 'boot' else ['LOST']) + (['ONE\n\nTWO'] if enabled else []))
         if not enabled:
             assert statuses[lost] == ('unknown', None)
             assert statuses[first] == statuses[second] == ('queued', None)
@@ -123,7 +125,9 @@ async def test_lost_chat_turn_recovers_in_place(tmp_path, monkeypatch, loss, pol
         else:
             assert len(notices) == 1 and 'was not re-run' in notices[0]
             assert trace.count(('notice', notices[0])) == 1
-            assert trace.index(('notice', notices[0])) < trace.index(('run', 'ONE'))
+            follower_run = next(i for i, item in enumerate(trace)
+                                if item[0] == 'run' and item[1].startswith('ONE'))
+            assert trace.index(('notice', notices[0])) < follower_run
         print(f'{loss}: {statuses[lost]}, followers completed in order, trace={trace!r}')
     finally:
         store.close_all_db_handles()

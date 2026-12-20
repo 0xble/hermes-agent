@@ -80,6 +80,16 @@ def policy_if_managed(policy):
     return policy
 
 
+def _automation_kind(row):
+    """Use the same committed provenance for child input and owner-side settlement after reattach."""
+    automation = row['payload'].get('local_automation_v1')
+    if not automation:
+        return None
+    from gateway.response_filters import INTERNAL_NOTIFICATION_DISPLAY_KIND, MACHINERY_DISPLAY_KINDS
+    kind = automation.get('display_kind')
+    return kind if kind in MACHINERY_DISPLAY_KINDS else INTERNAL_NOTIFICATION_DISPLAY_KIND
+
+
 def _bootstrap(authority, ref, row, policy, scope, text=None):
     from gateway.session_ingress import row_turn_author
     from gateway.session_policy import route_launch_key
@@ -96,7 +106,9 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
     # A Kanban card's turn is the dispatcher's: finite (a card admitted before cards were finite keeps
     # its committed payload) and never a person's; a `chat -q` a Hermes turn ran says so itself.
     card = policy.kanban_json is not None
+    automation_kind = _automation_kind(row)
     request = dict(json.loads(policy.request_json), turn_v1={
+        **({'automation_kind': automation_kind} if automation_kind else {}),
         'finite': row['payload'].get('finite', False) or card, 'unattended': row['payload'].get('unattended') is True,
         'yolo': _session_yolo(authority, live.route, policy),
         **({'hermes_launched': True} if row['payload'].get('hermes_launched') is True or card else {}),
@@ -171,7 +183,11 @@ def worker_turn_scope(frame):
     if turn is None:
         yield
         return
-    flags = {k: v for k, v in turn.items() if k not in ('surface_v1', 'display_v1')} if isinstance(turn, dict) else None
+    from gateway.response_filters import MACHINERY_DISPLAY_KINDS
+    flags = {k: v for k, v in turn.items() if k not in ('surface_v1', 'display_v1', 'automation_kind')} if isinstance(turn, dict) else None
+    if (isinstance(turn, dict) and 'automation_kind' in turn
+            and (not isinstance(turn['automation_kind'], str) or turn['automation_kind'] not in MACHINERY_DISPLAY_KINDS)):
+        raise ValueError('invalid_managed_worker_bootstrap')
     if (flags is None or not {'finite', 'unattended', 'yolo'} <= set(flags) <= {'finite', 'unattended', 'yolo', 'hermes_launched'}
             or any(type(v) is not bool for v in flags.values()) or (turn['unattended'] and not turn['finite'])
             or flags.get('hermes_launched') is False):
@@ -187,7 +203,12 @@ def worker_turn_scope(frame):
     with finite_turn_scope(turn['finite'], turn['unattended'], turn.get('hermes_launched') is True), \
             surface_turn_scope(surface), \
             display_turn_scope(frame['scope']['execution_id'], display):
-        yield
+        from agent.reply_delivery import reply_admission
+        token = reply_admission.set(frame['scope']['execution_id'].removeprefix('admission-worker:'))
+        try:
+            yield
+        finally:
+            reply_admission.reset(token)
 
 
 class ManagedWorker:
@@ -976,11 +997,14 @@ async def _pump(authority, ref, row, worker, process, scope):
                 await asyncio.to_thread(process.wait, 10)
             accepted = _with_stop_cause(accepted, worker)
             await _finalize_managed_refusal(authority, scope['session_id'], accepted)
+            from gateway.reply_delivery import settle_managed_reply
+            response = await asyncio.to_thread(settle_managed_reply, authority.persistence, accepted, _automation_kind(row),
+                                               session_id=authority.physical_target(ref))
             # Like in-process execution, settlement belongs to the drain's stream lock.
             authority.pending_results[row['admission_id']] = {
                 'result': {**accepted, 'local_viewer': True}, 'usage': usage,
                 **await asyncio.to_thread(_settled_session_usage, authority, scope['session_id'], accepted, scope['execution_id'])}
-            return accepted['final_response']
+            return response
         raise AuthorityRefusal('invalid_worker_frame')
 
 

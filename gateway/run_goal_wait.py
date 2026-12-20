@@ -1,12 +1,16 @@
-"""The exact parked-goal wait is acknowledged only by its durable admission transaction."""
+"""Goal admission and execution checks. Only durable admission can acknowledge a parked wait."""
+import asyncio
 import copy
 import json
 import logging
+import uuid
 from time import monotonic
+from typing import Any
 
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
 from gateway.config import Platform
+from gateway.platforms.event import is_goal_continuation_event
 
 logger = logging.getLogger(__name__)
 # Strong references for fenced admissions whose observer was cancelled.
@@ -17,6 +21,129 @@ def _settled(task):
     _SETTLING.discard(task)
     if not task.cancelled():
         task.exception()  # the observer may already have been cancelled
+
+
+def goal_round_key(state: Any) -> str:
+    """The goal round a continuation serves (the goal's identity and its round), as a digest so no
+    goal text lands in an admission id."""
+    import hashlib
+    ident = [getattr(state, "created_at", None), getattr(state, "round", 0), getattr(state, "last_wake_control_at", 0.0)]
+    return hashlib.sha256(json.dumps(ident, default=str).encode()).hexdigest()[:16]
+
+
+async def goal_continuation_is_current(runner, event, session_entry) -> bool:
+    """At execution: False drops a queued /goal continuation wake whose goal is no longer active, is
+    parked on a wait barrier, moved to another round, or whose session still has a live delegation
+    (its completion wakes the parent, whose judgment queues the next one). Its still-queued
+    siblings on the same route (duplicates an older build stacked) are cancelled first, so a
+    backlog collapses to the one now running; user input and other producers are untouched."""
+    from gateway.session_automation import goal_wake_round
+    if is_goal_continuation_event(event):
+        return True  # refresh_goal_continuation already checked the stamped event
+    row_round = getattr(event, "_goal_round", None)
+    if not row_round:
+        if not getattr(event, "internal", False):
+            return True
+        is_goal, row_round = goal_wake_round(getattr(event, "message_id", None))
+        if not is_goal:
+            return True
+    if row_round is None:  # Only old builds could stack duplicates; never cancel a newer round.
+        await _cancel_waiting_goal_wakes(runner, session_entry.session_key)
+    sid = session_entry.session_id
+
+    def current() -> str:
+        from hermes_cli.goals import GoalManager, count_active_delegations
+        mgr = GoalManager(session_id=sid)
+        if mgr.state is None or not mgr.is_active():
+            return "goal no longer active"
+        if row_round is None and not event.text.partition("\n")[2].startswith(f"Goal: {mgr.state.goal}\n\n"):
+            return "legacy reminder for a replaced goal"
+        if row_round is not None and goal_round_key(mgr.state) != row_round:
+            return "goal replaced or a new round began"
+        if mgr.is_waiting():
+            return "goal parked on a wait barrier"
+        if count_active_delegations(sid):
+            return "a delegation of this session is still running"
+        return ""
+    try:
+        reason = await runner._run_in_executor_with_context(current)
+    except Exception:  # health: allow BLE001 -- unreadable goal state never runs an automatic turn
+        logger.debug("goal continuation: execution recheck failed", exc_info=True)
+        reason = "goal state unreadable"
+    if reason:
+        logger.info("Dropping a queued goal continuation for session %s: %s", sid, reason)
+    return not reason
+
+
+async def _cancel_waiting_goal_wakes(runner, session_key: str) -> None:
+    from gateway.session_authorities import active_authority
+    from gateway.session_automation import _route_owner, queued_goal_wakes, withdraw_queued
+    from gateway.session_detached import route_entry
+    authority = active_authority(runner)
+    entry = route_entry(authority, session_key) if authority is not None else None
+    if entry is None or (store := authority_persistence(authority)) is None:
+        return
+    rows = await asyncio.to_thread(store.admissions.list, session_id=_route_owner(authority, entry))
+    for row in queued_goal_wakes(rows, session_key):
+        await withdraw_queued(authority, row)
+
+
+async def admit_goal_continuation(runner, source, mgr, prompt, adapter, route, *, stop_epoch=None):
+    """Return whether a durable row or the adapter FIFO owns the wake, and its request ID if any."""
+    from gateway.session_authorities import active_authority
+    from gateway.session_automation import goal_wake_round
+    event = runner._synthetic_prompt_event(
+        source, prompt, reply_expected=False, goal_continuation=True,
+        goal_session_id=mgr.session_id, goal_state=mgr.state,
+    )
+    authority = active_authority(runner)
+    round_key = goal_round_key(mgr.state)
+    event._goal_round = round_key
+    event.metadata["goal_continuation_round"] = getattr(mgr.state, "round", 0)
+    managed = authority is not None or hasattr(runner, "session_authority") or hasattr(runner, "session_authorities")
+    if not managed and source.platform != Platform.LOCAL:
+        # Bookkeeping can outlive the adapter's join timeout. Check and enqueue without
+        # yielding: after the drain releases this key, a slot would block the idle watcher.
+        task = getattr(adapter, "_session_tasks", {}).get(route)
+        if task is not None and not task.done() and not task.cancelling():
+            pending = getattr(adapter, "_pending_messages", {}).get(route)
+            if any(is_goal_continuation_event(e) and getattr(e, "_goal_round", None) in (None, round_key)
+                   for e in (pending, *(runner._overflow_queue(route) or ()))):
+                return True, None
+            runner._enqueue_fifo(route, event, adapter)
+        return getattr(event, "_gateway_accepted", False) is True, None
+    # The adapter slot would jump ahead of already durable human rows.
+    from gateway.session_route_wake import admit_route_wake_receipt
+    from persistence.authority.admissions import GoalContinuation
+    event.metadata.update(gateway_session_strict=True, gateway_session_id=mgr.session_id)
+    identity = json.dumps(["goal-continuation", route, f"{round_key}:{uuid.uuid4().hex}"], separators=(",", ":"))
+
+    def waiting(row) -> bool:  # runs inside the ordered admission write
+        is_goal, row_round = goal_wake_round(row.request_id)
+        if not is_goal or row.principal_id != "automation:" + route:
+            return False
+        if row_round is not None:
+            return row_round == round_key
+        # An older stamped wake expires at the next judgment. Only an unstamped
+        # legacy reminder can still serve the identical prompt.
+        envelope = row.payload.get("local_automation_v1") or row.payload.get("native_text_v1", {})
+        return "synthetic" not in envelope and row.payload.get("text") == prompt
+
+    try:
+        guard = GoalContinuation(mgr.session_id, mgr.state.to_json())
+        receipt = await admit_route_wake_receipt(runner, adapter, source, prompt, "goal-continuation",
+                                                 event=event, identity=identity,
+                                                 goal_wait_factory=lambda: guard,
+                                                 coalesce=waiting, stop_epoch=stop_epoch)
+    except Exception:  # health: allow BLE001 -- the watcher handoff owns every refusal
+        logger.warning("goal continuation: admission failed for session %s; handing to goal watcher",
+                       mgr.session_id, exc_info=True)
+        return False, identity
+    if receipt is None:
+        logger.warning("goal continuation: no durable admission for session %s; handing to goal watcher",
+                       mgr.session_id)
+        return False, identity
+    return True, identity
 
 
 def settlement_event(event):
@@ -160,7 +287,7 @@ def _refuse_wait(runner, sid, key, identity, reason):
         terminal = runner._goal_wait_terminal = {}
     if terminal.get(sid) != (identity, reason):
         logger.warning('goal wakeup: session %s route %s wait %s terminal refusal (%s); '
-                       'wait retained; repair route/privacy mode and re-arm the wait', sid, key, identity, reason)
+                       'wait retained; check the session route and re-arm the wait', sid, key, identity, reason)
     terminal[sid] = (identity, reason)
 
 
@@ -190,7 +317,6 @@ async def dispatch_goal_wait(runner, adapter, source, key, sid, manager, prompt,
         return
 
     # A shielded task holds the fence until settlement even if its observer is cancelled.
-    import asyncio
 
     async def fenced():
         with runner._get_replay_scheduler().gate.admitting(reservation):
@@ -254,7 +380,6 @@ async def _dispatch_reserved(runner, authority, managed, adapter, source, key, s
             # A producer can lose its receipt after commit. Keep capacity for that row,
             # not for a failed attempt, while the stable identity prevents another row.
             if authority is not None:
-                import asyncio
                 try:
                     row = await asyncio.to_thread(lambda: authority_persistence(authority).admissions.find(
                         principal_id='automation:' + key, session_id=authority.logical_owner(sid),

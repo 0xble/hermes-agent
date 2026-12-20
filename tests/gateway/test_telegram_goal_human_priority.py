@@ -268,28 +268,34 @@ async def test_typed_message_passes_queued_goal_burst_after_preempting_first(top
     entry = await runner.async_session_store.lookup_by_session_key(key)
     await runner._warm_goals_session_db('goal burst fixture')
     GoalManager(entry.session_id).set('finish the disposable goal')
-    monkeypatch.setattr(GoalManager, 'evaluate_after_turn', lambda *a, **k: {
-        'should_continue': True, 'continuation_prompt': 'Continue the goal',
-    })
+    monkeypatch.setattr(GoalManager, 'evaluate_after_turn', lambda *a, **k: {'should_continue': False})
     await send('Waiting first', 'first')
     await send('Waiting second', 'second')
     assert all(row['status'] == 'queued' for row in rows() if row['request_id'] in {'first', 'second'})
-    # Produce the same burst of durable continuations as the post-reply hook, while
-    # the opener owns the route. Stop the fixture judge from generating another burst.
-    for _ in range(3):
-        await runner._post_turn_goal_continuation(session_entry=entry, source=source,
-                                                  final_response='Partway')
-    monkeypatch.setattr(GoalManager, 'evaluate_after_turn', lambda *a, **k: {'should_continue': False})
+    # Repeated judgments in one round share a waiting row. Once it starts,
+    # another burst can leave a successor the next typed message must pass.
+    async def burst():
+        with monkeypatch.context() as judge:
+            judge.setattr(GoalManager, 'evaluate_after_turn', lambda *a, **k: {
+                'should_continue': True, 'continuation_prompt': 'Continue the goal',
+            })
+            for _ in range(3):
+                await runner._post_turn_goal_continuation(session_entry=entry, source=source,
+                                                          final_response='Partway')
+
+    await burst()
     release_opener.set()
     await asyncio.wait_for(goal_running.wait(), 5)
     assert starts == ['opener', 'first', 'second', 'goal']
-    assert sum(row['status'] == 'queued' for row in rows()) == 2
+    assert sum(row['status'] == 'queued' for row in rows()) == 0
+    await burst()
+    assert sum(row['status'] == 'queued' for row in rows()) == 1
 
     with caplog.at_level('INFO', logger='gateway.reply_latency'):
         await send('Answer me next', 'new')
         await asyncio.wait_for(cut.wait(), 5)
-        await async_wait_until(lambda: len(starts) == 7, timeout=5, what='remaining turns start')
-    assert starts == ['opener', 'first', 'second', 'goal', 'new', 'goal', 'goal']
+        await async_wait_until(lambda: len(starts) == 6, timeout=5, what='remaining turns start')
+    assert starts == ['opener', 'first', 'second', 'goal', 'new', 'goal']
     assert interrupts == ['gateway user turn preemption']
     await async_wait_until(lambda: all(row['status'] == 'terminal' for row in rows()),
                            timeout=5, what='all admissions settled')

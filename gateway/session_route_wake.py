@@ -11,7 +11,8 @@ from persistence.core.errors import AuthorityRefusal
 
 async def admit_route_wake_receipt(runner, adapter, source, text, producer, metadata=None, *,
                                    event=None, identity=None, request_id=None, replay=None,
-                                   goal_wait_factory=None, check=None, heartbeat_session_id=None):
+                                   goal_wait_factory=None, check=None, heartbeat_session_id=None,
+                                   coalesce=None, stop_epoch=None):
     """Return a committed receipt, or None without borrowing a classic adapter path.
 
     Strict producers keep their original session pin. On a transient route miss, refresh
@@ -40,6 +41,8 @@ async def admit_route_wake_receipt(runner, adapter, source, text, producer, meta
                                        metadata, event)
         if wake is None:
             return None
+        if stop_epoch is not None:
+            wake._stop_epoch = stop_epoch  # ty: ignore[missing-attribute]  # transient stop fence
         if heartbeat_session_id is not None:
             wake._heartbeat_session_id = heartbeat_session_id
         try:
@@ -47,7 +50,7 @@ async def admit_route_wake_receipt(runner, adapter, source, text, producer, meta
             # the writer. The transaction will reject any later durable change.
             goal_wait = None if goal_wait_factory is None else await asyncio.to_thread(goal_wait_factory)
             return await authority.admit_automation(adapter, wake, identity, replay=replay, goal_wait=goal_wait,
-                                                    check=check)
+                                                    check=check, **({"coalesce": coalesce} if coalesce is not None else {}))
         except AuthorityRefusal as exc:
             if exc.reason != 'not_found' or attempt:
                 raise
@@ -74,6 +77,7 @@ def _capture(authority, adapter, source, text, key, identity, metadata, event):
                         message_id=identity, metadata=dict(metadata or {}))
     if event is not None and (synthetic := project_synthetic(event)) is not None:
         restore_synthetic(wake, synthetic)
+        wake._goal_round = getattr(event, '_goal_round', None)
         wake.reply_expected = event.reply_expected
         wake.inherit_channel_pin = event.inherit_channel_pin
     strict = wake.metadata.get('gateway_session_strict')

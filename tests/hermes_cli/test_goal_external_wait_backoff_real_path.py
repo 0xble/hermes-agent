@@ -291,19 +291,13 @@ def test_real_judge_wait_mixed_continue_and_wait_uses_shared_backoff_formula(
     assert manager2.state.waiting_seconds == 1200
 
 
-def test_real_judge_wait_with_active_delegations_uses_delegation_floor_and_key(
-    hermes_home, monkeypatch,
-):
-    """B4: an active delegation floors a timed WAIT at max(600, current rung)."""
+def test_automatic_timed_wait_with_delegations_uses_delegation_floor_and_key(hermes_home):
+    """Explicitly supplied delegation waits still honor the floor and notification identity."""
     from hermes_cli.goals import manager as goals
 
     _sid, _db, manager = _new_goal()
-    _stub_judge(
-        monkeypatch,
-        {"verdict": "wait", "wait_for_seconds": 60, "reason": "delegated review"},
-    )
-    decision = manager.evaluate_after_turn(
-        "The delegated review is still running.", user_initiated=False, active_delegations=2,
+    decision = manager._apply_wait_directive(
+        {"seconds": 60}, "delegated review", active_delegations=2, automatic=True,
     )
     assert decision["verdict"] == "wait"
     assert manager.state.waiting_seconds == max(600, goals._NO_PROGRESS_BACKOFF_S[0])
@@ -718,10 +712,10 @@ def test_real_tui_followup_dispatch_reaches_goal_followup_as_automatic(hermes_ho
     assert seen == {"user_turn": False, "evaluator_user_turn": False}
 
 
-def test_real_delegation_no_progress_uses_sessiondb_evidence_and_lifts_early(
+def test_real_delegation_holds_without_judging_and_resumes_on_result(
     hermes_home, monkeypatch,
 ):
-    """P2: real status evidence plus a live delegation parks for max(600s, rung), then lifts on return."""
+    """A result is its own wake even when the last turn only checked status."""
     from hermes_cli.goals import manager as goals
     import agent.subagents.background as delegation
 
@@ -738,20 +732,23 @@ def test_real_delegation_no_progress_uses_sessiondb_evidence_and_lifts_early(
         cli = _cli(manager, user_initiated=False)
         cli.conversation_history = [{"role": "assistant", "content": "I checked the pending review."}]
         cli._last_turn_result = {"completed": True, "final_response": "I checked the pending review."}
-        _stub_judge(monkeypatch, {"verdict": "continue", "reason": "waiting on delegated review"})
+        calls: list[dict] = []
+        _stub_judge(monkeypatch, {"verdict": "continue", "reason": "integrate review"}, calls)
         cli._maybe_continue_goal_after_turn()
         state = goals.GoalManager(sid).state
-        assert state is not None
-        assert state.waiting_on_delegations == 1
-        assert state.waiting_seconds == max(10 * 60, goals._NO_PROGRESS_BACKOFF_S[0])
-        assert state.waiting_until > state.waiting_since
+        assert state is not None and state.turns_used == 0 and not calls
+        assert state.waiting_until == 0 and not state.waiting_on_delegations
+        assert goals.GoalManager(sid).is_waiting(resuming=True)
+        assert cli._pending_input.empty()
 
         with delegation._records_lock:
             delegation._records[record_id]["status"] = "completed"
-        assert goals.GoalManager(sid).is_waiting() is False
-        cli._last_goal_barrier_check = 0.0
-        with patch("cli._cprint"):
-            cli._maybe_resume_parked_goal()
+        assert not goals.GoalManager(sid).is_waiting(resuming=True)
+        _record_tool_result(db, sid, "write_file", {"path": "review.md", "content": "ok"}, "wrote file", 2)
+        cli.conversation_history.append({"role": "assistant", "content": "I saved the review."})
+        cli._last_turn_result = {"completed": True, "final_response": "I saved the review."}
+        cli._maybe_continue_goal_after_turn()
+        assert len(calls) == 1 and goals.GoalManager(sid).state.turns_used == 1
         assert cli._pending_input.qsize() == 1
         assert "wait for external consolidation" in cli._pending_input.get_nowait()
     finally:
@@ -767,8 +764,9 @@ def test_real_exited_target_lifts_barrier_for_a_continuation(
 
     sid, db, manager = _new_goal()
     calls: list[dict] = []
-    _stub_judge(monkeypatch, {"verdict": "wait", "wait_on_session": "watcher-exited", "reason": "watcher"}, calls)
-    manager.evaluate_after_turn("Waiting on the watcher.", user_initiated=True)
+    monkeypatch.setattr(goals, "_session_waiting", lambda _session_id: True)
+    manager.wait_on_session("watcher-exited", reason="watcher")
+    assert goals.GoalManager(sid).is_waiting()
     monkeypatch.setattr(goals, "_session_waiting", lambda _session_id: False)
     _stub_judge(monkeypatch, {"verdict": "continue", "reason": "inspect the completed watcher result"}, calls)
     # The continuation acts on the watcher's result, so it is progress rather than a ladder park.
@@ -780,7 +778,7 @@ def test_real_exited_target_lifts_barrier_for_a_continuation(
     state = goals.GoalManager(sid).state
     assert decision["verdict"] == "continue"
     assert state is not None and state.waiting_on_session is None
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
 def test_classic_cli_settle_keeps_turn_start_for_goal_hook(hermes_home, monkeypatch):

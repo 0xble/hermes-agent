@@ -195,10 +195,18 @@ async def test_silent_continue_repark_keeps_notice_identity_after_db_reload(herm
     """Quiet ladder parks stay silent and keep their notice identity through backoff and reload."""
     harness = _harness(hermes_home)
     _, adapter, entry, _, _ = harness
-    with patch.object(goals, "count_active_delegations", return_value=active_delegations), patch.object(
+    if active_delegations:
+        with patch.object(goals, "count_active_delegations", return_value=1), patch.object(goals, "judge_goal") as judge:
+            held = await _turn(harness, "Waiting for the external review.")
+            _restart_db()
+            held = await _turn(harness, "NO_REPLY")
+            judge.assert_not_called()
+            assert not held.is_parked() and held.state.turns_used == 0
+            assert held.is_waiting(resuming=True) and not adapter.sent
+    with patch.object(goals, "count_active_delegations", return_value=0), patch.object(
         goals, "collect_goal_evidence", return_value=[]
     ), patch.object(goals, "judge_goal", return_value=("continue", REASON, False, None, False)):
-        for _ in range(1 if active_delegations else goals.DEFAULT_MAX_CONSECUTIVE_NO_PROGRESS):
+        for _ in range(goals.DEFAULT_MAX_CONSECUTIVE_NO_PROGRESS):
             mgr = await _turn(harness, "Waiting for the external review.")
         assert mgr.is_parked()
         assert adapter.sent == []  # the no-progress ladder is quiet, with or without delegations
