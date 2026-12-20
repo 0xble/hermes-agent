@@ -100,7 +100,8 @@ async def test_restart_before_first_model_call_is_replayed_once_by_the_successor
     assert len(turns) == 2 and turns[0] != turns[1]  # the replay is its own outbox turn, not a duplicate
 
 
-def test_requeue_archives_only_the_unstarted_turn_rows(tmp_path):
+@pytest.mark.parametrize('grouped', [False, True])
+def test_requeue_archives_only_the_unstarted_turn_rows(tmp_path, grouped):
     """The replay writes the input once: the stopped turn's user row and its failed-turn boundary
     are archived, earlier history is untouched, and the successor's recovery leaves the row queued."""
     from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
@@ -114,8 +115,14 @@ def test_requeue_archives_only_the_unstarted_turn_rows(tmp_path):
         epoch = begin_runtime_epoch(db, instance_id='old')
         admitted, _ = db.admissions.admit(epoch=epoch, principal_id='messaging:x', session_id=sid,
                                           request_id='r1', payload={'text': 'try again'}, intent='queue')
-        claimed = db.admissions.claim(epoch=epoch, session_id=sid)
+        batch = ()
+        if grouped:
+            sibling, _ = db.admissions.admit(epoch=epoch, principal_id='messaging:x', session_id=sid,
+                                             request_id='r2', payload={'text': 'and this'}, intent='queue')
+            batch = (sibling.admission_id,)
+        claimed = db.admissions.claim(epoch=epoch, session_id=sid, head=admitted.admission_id, batch=batch)
         assert claimed.admission_id == admitted.admission_id
+        assert tuple(r.admission_id for r in claimed.batch) == batch
         seed_messages(db, sid, {'role': 'user', 'content': 'try again'},
                       {'role': 'assistant', 'content': 'Your request was not processed.',
                        'display_kind': FAILED_TURN_DISPLAY_KIND})
@@ -124,8 +131,9 @@ def test_requeue_archives_only_the_unstarted_turn_rows(tmp_path):
         assert [m.content for m in db.messages.read_transcript(sid)] == ['earlier', 'earlier answer']
         successor = begin_runtime_epoch(db, instance_id='new')
         assert db.admissions.recover(epoch=successor) == 0
-        again = db.admissions.claim(epoch=successor, session_id=sid)
+        again = db.admissions.claim(epoch=successor, session_id=sid, head=admitted.admission_id, batch=batch)
         assert again.admission_id == claimed.admission_id and again.generation > claimed.generation
+        assert tuple(r.admission_id for r in again.batch) == batch
         # Only the started generation goes back: an older claim's generation requeues nothing.
         assert not db.admissions.requeue_unstarted(epoch=successor, admission_id=claimed.admission_id,
                                                    generation=claimed.generation)

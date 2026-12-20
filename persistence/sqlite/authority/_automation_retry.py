@@ -13,7 +13,7 @@ import time
 
 from persistence.core.errors import AuthorityRefusal
 
-from ._runtime import _admission, _epoch, _retire_admission_workers, _row, _session
+from ._runtime import _admission, _epoch, _requeue_unstarted_execution, _retire_admission_workers, _row, _session
 
 __all__ = [
     "REFUSAL_PREFIX",
@@ -100,8 +100,7 @@ def defer_refused(holder, *, epoch, admission_id, generation, retried, stop_acce
         if stop_accepted():
             conn.execute('DELETE FROM state_meta WHERE key=?', (REFUSAL_PREFIX + admission_id,))
             return False
-        conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=NULL,generation=NULL "
-                     "WHERE admission_id=?", (admission_id,))
+        members = _requeue_unstarted_execution(conn, current, owner_epoch=None)
         old = conn.execute('SELECT value FROM state_meta WHERE key=?', (REFUSAL_PREFIX + admission_id,)).fetchone()
         prior = json.loads(old[0]) if old else {}
         now = time.time()
@@ -116,9 +115,11 @@ def defer_refused(holder, *, epoch, admission_id, generation, retried, stop_acce
                 _archive_unstarted_turn(conn, current['target_session_id'], transcript_mark)
         if exhaustion_due_at is not None or prior.get('exhausted'):
             state.update(exhausted=True, since=prior.get('since', since if since is not None else now))
-        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
-                     'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                     (REFUSAL_PREFIX + admission_id, json.dumps(state)))
+        # A cancelled head must not let another receipt shed this attempt's backoff.
+        value = json.dumps(state)
+        conn.executemany('INSERT INTO state_meta(key,value) VALUES(?,?) '
+                         'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                         ((REFUSAL_PREFIX + member, value) for member in members))
         return True
     return holder._execute_write(write)
 

@@ -138,6 +138,7 @@ class GoalState:
     goal: str
     status: str = "active"          # active | paused | done | cleared
     turns_used: int = 0
+    round: int = 0  # A budget reset revokes queued continuations from the prior round.
     max_turns: int = DEFAULT_MAX_TURNS
     created_at: float = 0.0
     last_turn_at: float = 0.0
@@ -228,7 +229,7 @@ class GoalState:
         raw_subgoals = data.get("subgoals") or []
         wakes = data.get("handed_off_wakes")
         ints = {k: int(data.get(k) or 0) for k in (
-            "turns_used", "consecutive_parse_failures", "consecutive_transport_failures",
+            "turns_used", "round", "consecutive_parse_failures", "consecutive_transport_failures",
             "waiting_on_delegations", "waiting_seconds", "consecutive_no_progress", "backoff_level",
             "consecutive_continuation_failures", "waiting_retry_count", "blocker_checks")}
         floats = {k: float(data.get(k) or 0.0) for k in (

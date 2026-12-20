@@ -1718,8 +1718,11 @@ def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConf
     try:
         from hermes_cli.config_effective import load_user_config_effective
         cfg_path = _get_hermes_home() / "config.yaml"
-        if config_exists(cfg_path):
-            cfg = load_user_config_effective(cfg_path)
+        has_user_config = config_exists(cfg_path)
+        cfg = load_user_config_effective(cfg_path) or {}
+        # Managed defaults apply without a user file. Scheduling still requires explicit opt-in.
+        if not has_user_config and isinstance(cfg.get("cron"), dict):
+            cfg["cron"].pop("allow_agent_scheduling", None)
     except Exception as exc:
         logger.warning("Job '%s': failed to load config.yaml, using defaults: %s", job_id, exc)
     jc = _resolve_cron_job_config(job, cfg)

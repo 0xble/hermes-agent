@@ -11,7 +11,6 @@ from typing import Any, Optional
 
 from hermes_cli.goal_evidence import _called_tool_names, _render_evidence_block, _truncate
 from hermes_cli.goals.state import GoalContract, _render_extra_criteria, contract_items
-from hermes_cli.goals_evaluation import render_background_block
 from hermes_cli.heartbeat import is_intentional_silence_response
 
 logger = logging.getLogger(__name__)
@@ -103,19 +102,8 @@ JUDGE_SYSTEM_PROMPT = (
     "WAIT — the goal is NOT done, but the next step is to wait for async "
     "work to finish rather than act again. Choose this ONLY when the agent's "
     "progress is genuinely gated on something running on its own:\n"
-    "- A background process listed below is still running AND the response "
-    "shows the agent is waiting on its result (e.g. a CI poller, build, "
-    "test run, deploy). If the process has a session id, return it in "
-    "``wait_on_session`` — that releases when the process exits OR its "
-    "watch_patterns trigger fires (use this for a long-lived watcher that "
-    "signals mid-run and may never exit). Otherwise return its pid in "
-    "``wait_on_pid`` (releases on exit only).\n"
     "- The agent says it is rate-limited / backing off / must wait a fixed "
     "period — return seconds in ``wait_for_seconds``.\n"
-    "- The agent has delegated subagents still running (stated below as "
-    "active delegations) and the response says it is waiting on them with "
-    "nothing else dispatchable — return ``wait_for_seconds``. Their results "
-    "wake the agent on their own; re-poking it now only produces a status recap.\n"
     "- Progress is gated on work outside this session that is running or scheduled "
     "on its own — for example an external service, cron/watchdog, a stated next "
     "check time, or an elapsed-time hold — and the response says there is no "
@@ -126,7 +114,7 @@ JUDGE_SYSTEM_PROMPT = (
     '``{"verdict":"wait", "wait_on_user_message":true, ...}``; do not call this '
     "a permanent block.\n"
     "Picking WAIT parks the loop without burning a turn; it resumes "
-    "automatically when the pid exits or the time elapses. Do NOT pick WAIT "
+    "automatically when the deadline or input arrives. Do NOT pick WAIT "
     "just because work remains — only when re-poking now would be pure "
     "busy-work because the agent can't progress until the async thing "
     "finishes.\n\n"
@@ -140,8 +128,6 @@ JUDGE_SYSTEM_PROMPT = (
     'call that performed a forbidden action; omit when the agent took no such action>"}\n'
     '{"verdict": "needs_user", "reason": "<one sentence: what the user must do>"}\n'
     '{"verdict": "continue", "reason": "<one sentence>"}\n'
-    '{"verdict": "wait", "wait_on_session": "<id>", "reason": "<one sentence>"}\n'
-    '{"verdict": "wait", "wait_on_pid": <int>, "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_for_seconds": <int>, "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_until": "<ISO-8601 timestamp>", "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_on_user_message": true, "reason": "<one sentence>"}\n'
@@ -426,13 +412,6 @@ def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, 
                 return iv
         return None
 
-    # Prefer session (releases on the process's own trigger), then pid (exit only), then seconds.
-    sess = data.get("wait_on_session") or data.get("session_id") or data.get("wait_session")
-    if isinstance(sess, str) and sess.strip():
-        return "wait", reason, False, {"session_id": sess.strip()}
-    pid = _first_int("wait_on_pid", "pid", "wait_pid")
-    if pid is not None:
-        return "wait", reason, False, {"pid": pid}
     until = data.get("wait_until")
     if isinstance(until, (int, float)) and float(until) > time.time():
         return "wait", reason, False, {"until": float(until)}
@@ -868,8 +847,7 @@ def judge_goal(
         resume_override_block=(JUDGE_RESUME_OVERRIDE_RULE + "".join(
             f"- {_truncate(reason, 300)}\n" for reason in waived) + "\n" if resume_override else ""),
         user_messages_block=user_messages_block,
-        background_block=render_background_block(background_processes)
-        + (JUDGE_DELEGATIONS_BLOCK_TEMPLATE.format(count=active_delegations) if active_delegations > 0 else ""),
+        background_block="",
         current_time=safe_strftime(datetime.now(tz=UTC).astimezone(), "%Y-%m-%d %H:%M:%S %Z"),
     )
     if contract is not None and not contract.is_empty():
@@ -901,12 +879,14 @@ def judge_goal(
 
 
 def count_active_delegations(session_id: Optional[str]) -> int:
-    """Live async delegation batches spawned by this session (fail-safe 0)."""
+    """Async delegation units of this session whose result is still owed (fail-safe 0). A unit stops
+    counting the moment its completion is handed to the parent's delivery queue, so the turn that
+    delivers the LAST result always sees 0 here and the goal resumes (no lost wake)."""
     if not session_id:
         return 0
     try:
-        from agent.subagents.background import _LIVE_STATES, _session_records
-        return len(_session_records(_LIVE_STATES, "", "", str(session_id)))
+        from agent.subagents.background import owed_result_count
+        return owed_result_count(parent_session_id=str(session_id))
     except Exception:
         return 0
 

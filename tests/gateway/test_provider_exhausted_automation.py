@@ -83,7 +83,7 @@ def _use_retry_clock(monkeypatch, clock):
     monkeypatch.setattr('persistence.sqlite.authority._automation_retry.time', time)
 
 
-async def _drive(tmp_path, monkeypatch, result_for_first_run):
+async def _drive(tmp_path, monkeypatch, result_for_first_run, *, grouped=False):
     """A delegation result admitted behind a human seed; the first run returns *result_for_first_run*."""
     from gateway.session_results import execution_result
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
@@ -109,7 +109,35 @@ async def _drive(tmp_path, monkeypatch, result_for_first_run):
                  session_key=metadata['gateway_session_key'], parent_session_id=ref.session_id,
                  completion_ids=['deleg-exhausted'])
     assert await runner._inject_watch_notification('Finished research', event) is True
+    if grouped:
+        second = dict(event, delegation_id='deleg-second', completion_ids=['deleg-second'])
+        assert await runner._inject_watch_notification('Second result', second) is True
     return runner, authority, ref, clock, seen
+
+
+@pytest.mark.asyncio
+async def test_refused_result_batch_requeues_every_receipt_before_retry(tmp_path, monkeypatch):
+    refusal = {'pre_execution_runtime_refusal': True, 'api_calls': 0, 'messages': []}
+    _runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, refusal, grouped=True)
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        assert len(row['batch_ids']) == 1
+        ids = [row['admission_id'], *row['batch_ids']]
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        queued = list_session_admissions(authority, session_id=ref.session_id)
+        assert [r['admission_id'] for r in queued] == ids
+        assert all(r['status'] == 'queued' and r['generation'] is None for r in queued)
+        for identity in ids:
+            assert retry_state(authority.persistence, identity) == {'attempt': 1, 'due_at': 1010.0}
+        assert (await authority._claim_next(ref, live))[0] == 'automation_wait'
+        clock.now = 1010.0
+        await authority._drain(ref)
+        assert len(seen) == 2 and 'Finished research' in seen[0] and 'Second result' in seen[1]
+        assert list_session_admissions(authority, session_id=ref.session_id) == []
+        assert all(retry_state(authority.persistence, identity) == {} for identity in ids)
+    finally:
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -527,6 +555,7 @@ async def test_shutdown_requeue_preserves_spent_exhaustion_budget(tmp_path, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('grouped', [False, True])
 @pytest.mark.parametrize('cancel_drain', [False, True])
 @pytest.mark.parametrize('result', [
     _receipt_226344(),
@@ -534,14 +563,14 @@ async def test_shutdown_requeue_preserves_spent_exhaustion_budget(tmp_path, monk
     {'interrupted': True, 'interrupt_source': 'gateway_user_turn_preemption', 'api_calls': 0, 'messages': []},
 ], ids=['exhaustion', 'refusal', 'unseen'])
 async def test_a_stop_accepted_while_the_requeue_commits_never_runs_the_re_offer(
-        tmp_path, monkeypatch, cancel_drain, result):
+        tmp_path, monkeypatch, cancel_drain, result, grouped):
     """The Stop lands after the requeue's in-write check: its stamp for this request, set before the
     requeue commits, fences the re-offer, and the next claim settles it interrupted unrun."""
-    from gateway.session_contract import SessionActor
+    from gateway.session_controls import AuthorityConnection
     from gateway.session_runtime_workers import mutation_tasks
     from tests.gateway.test_prompt_queued_controls import _completions
-    _runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, result)
-    actor = SessionActor('app-viewer', authority.profile_id, frozenset({'session:control'}), 'viewer')
+    runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, result, grouped=grouped)
+    conn = AuthorityConnection(authority, object(), {'user_id': 'human'})
     accepted = retry._stop_accepted
     entered, release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
@@ -560,27 +589,49 @@ async def test_a_stop_accepted_while_the_requeue_commits_never_runs_the_re_offer
         frames = []
         live.event_stream.observers.add(frames.append)
         row, _ = await authority._claim_next(ref, live)
+        if grouped:
+            # Stop must pause the next human input before waiting for the retry writer.
+            from gateway.platforms.event import MessageEvent
+            from gateway.session_ingress_context import native_callback
+            from tests.gateway.test_automation_notification_category import _SOURCE
+            adapter = runner._adapter_for_source(live.source)
+            event = MessageEvent(text='follow-up', source=adapter.build_source(**_SOURCE, message_id='next'),
+                                 message_id='next')
+            with native_callback(runner, event, tmp_path):
+                follower = await authority.admit_native(event)
+            pending = get_session_admission(authority, admission_id=follower.admission_id)
         task = asyncio.create_task(authority._execute_claimed(ref, live, row))
         await asyncio.wait_for(entered.wait(), 30)
-        stop = asyncio.create_task(authority.interrupt(actor, ref, row['generation']))
-        while authority.pending_stops.get(ref.session_id) != row['generation']:
+        stop = asyncio.create_task(conn.interrupt(ref, {'execution_generation': row['generation'],
+                                                       'hold_queue': grouped}))
+        while not stop.done() and authority.pending_stops.get(ref.session_id) != row['generation']:
             await asyncio.sleep(0)
+        held_before_commit = set(live.held_requests)
         if cancel_drain:
             task.cancel()
         release.set()
-        assert (await stop).execution_state in ('running', 'idle')
+        assert (await stop)['execution_state'] in ('running', 'idle')
         if cancel_drain:
             with pytest.raises(asyncio.CancelledError):
                 await task
         else:
             assert await task == (None, 'deferred')
         await asyncio.gather(*mutation_tasks(authority))
-        assert retry._request_key(row) in _durable_stops(authority)
+        members = (row, *row.get('batch_rows', ()))
+        assert len(members) == (2 if grouped else 1)
+        stops = _durable_stops(authority)
+        assert all(retry._request_key(member) in stops for member in members)
+        if grouped:
+            assert held_before_commit == {pending['request_id']}
+            assert (await authority._claim_next(ref, live))[0] == 'held'
+            await authority.cancel_queued(conn.actor, ref, follower.admission_id)
+            frames.clear()
         await authority._drain(ref)
-        settled = get_session_admission(authority, admission_id=row['admission_id'])
-        assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
-        assert _completions(frames) == [(row['admission_id'], 'cancelled')]  # the ordinary Stop completion
-        assert retry_state(authority.persistence, row['admission_id']) == {}
+        for member in members:
+            settled = get_session_admission(authority, admission_id=member['admission_id'])
+            assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
+            assert retry_state(authority.persistence, member['admission_id']) == {}
+        assert _completions(frames) == [(r['admission_id'], 'cancelled') for r in members]
         clock.now += 3600
         await authority._drain(ref)
         assert seen == []

@@ -13,8 +13,9 @@ After every fault the same invariants hold:
 
 * the faulted turn ends (the adapter's processing-complete hook fires for that message)
   within TURN_DEADLINE_S — or within INTERRUPT_DEADLINE_S of /stop, a busy follow-up or
-  SIGTERM when every configured timeout is LONG_TIMEOUT_S — and the user was sent
-  something (answer or surfaced error) before it ended;
+  SIGTERM when every configured timeout is LONG_TIMEOUT_S. The user sees an answer or
+  surfaced error before completion, except that /stop sends its own acknowledgment
+  within the same interrupt deadline and SIGTERM shuts the gateway down;
 * provider main calls for the faulted turn stay <= MAX_PROVIDER_CALLS_PER_FAILED_TURN;
 * the gateway event loop keeps ticking (100 ms heartbeat inside the gateway process);
 * the SAME chat then accepts a new message and gets exactly one scripted answer, with the
@@ -40,6 +41,7 @@ from typing import Any, Callable
 
 import pytest
 
+from agent.i18n import t
 from tests.e2e.core.chaos._gateway_harness import SHUTDOWN_DEADLINE_S, Event, GatewayProc
 from tests.e2e.core.chaos._helpers import (
     INTERRUPT_DEADLINE_S,
@@ -360,6 +362,7 @@ def run_scenario(scn: Scenario, srv: FakeLLMServer, root: Path) -> dict[str, Any
         t0 = time.monotonic()
         fault_id = gw.send_user(f"please work {marker}", chat=CHAT)
         deadline = TURN_DEADLINE_S
+        stop_mark = None
         if scn.ender:
             if scn.when == "tool":
                 assert _wait_until(lambda: _hung_tool_pids(tag), TURN_DEADLINE_S), (
@@ -376,6 +379,7 @@ def run_scenario(scn: Scenario, srv: FakeLLMServer, root: Path) -> dict[str, Any
                                        f"{scn.id}: other chat while wedged")
                 stats["other_chat_s"] = round(other_s, 2)
                 t0, deadline = time.monotonic(), INTERRUPT_DEADLINE_S
+                stop_mark = gw.mark()
                 gw.send_user("/stop", chat=CHAT)
             elif scn.ender == "busy":
                 busy_deadline = INTERRUPT_DEADLINE_S if scn.long_timeouts else TURN_DEADLINE_S
@@ -395,16 +399,26 @@ def run_scenario(scn: Scenario, srv: FakeLLMServer, root: Path) -> dict[str, Any
                     f"{scn.id}: gateway died by signal {gw.exit_code}{gw.log_tail()}")
 
         if scn.ender != "sigterm":
+            # Ignore any early completion from parking the original inbound before /stop.
+            completion_start = stop_mark if stop_mark is not None else start
             done = gw.wait_for(_is_complete(fault_id), max(0.0, deadline - (time.monotonic() - t0)),
-                               "fault turn", since=start)
+                               "fault turn", since=completion_start)
             turn_s = time.monotonic() - t0
-            assert done is not None, (
+            assert done is not None and done.mono <= t0 + deadline, (
                 f"{scn.id}: faulted turn still running after {deadline}s; "
                 f"sends={gw.sends_since(start)}{gw.log_tail()}")
             stats["turn_s"] = round(turn_s, 2)
-            surfaced = [e for e in gw.events_between(start, done.idx) if _is_send(CHAT)(e)]
-            assert surfaced, f"{scn.id}: the turn ended without telling the user anything{gw.log_tail()}"
-            _settle(gw, fault_id, start, f"{scn.id}: faulted turn")
+            if stop_mark is not None:
+                # The inline command can release the interrupted turn before sending its reply.
+                ack = gw.wait_for(_is_send(CHAT, t("gateway.stop.stopped")),
+                                  max(0.0, t0 + deadline - time.monotonic()), "/stop", since=stop_mark)
+                assert ack is not None and ack.mono <= t0 + deadline, (
+                    f"{scn.id}: no /stop acknowledgment within {deadline}s; "
+                    f"sends={gw.sends_since(stop_mark)}{gw.log_tail()}")
+            else:
+                surfaced = [e for e in gw.events_between(start, done.idx) if _is_send(CHAT)(e)]
+                assert surfaced, f"{scn.id}: the turn ended without telling the user anything{gw.log_tail()}"
+            _settle(gw, fault_id, completion_start, f"{scn.id}: faulted turn")
             if scn.fault in ("parallel", "toolhang"):
                 assert gw.wait_for(_is_send(CHAT, f"tools settled {nonce}"), 0.1, "answer", since=start), (
                     f"{scn.id}: final answer after the tool batch never delivered: {gw.sends_since(start)}")

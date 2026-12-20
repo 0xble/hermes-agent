@@ -76,7 +76,8 @@ task must execute once each, while a repeated provider update remains suppressed
 
 The generation is part of the identity because a claim can run twice: a native
 turn that the owner's own restart or shutdown interrupted before its first model
-call goes back to its FIFO place (`requeue_unstarted_claim`), the stopping owner
+call goes back to its FIFO place (`requeue_unstarted_claim`). All receipts in the same
+execution return together. The stopping owner
 sends nothing for it, and the successor runs it under a new generation. Without
 the generation the replay is dropped as a duplicate of the first claim. A turn
 that made a model call, or any API, LOCAL or managed claim, still settles

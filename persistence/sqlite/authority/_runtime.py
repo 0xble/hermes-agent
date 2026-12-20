@@ -150,6 +150,29 @@ def _admission(conn, admission_id):
     return row
 
 
+def _execution_rows(conn, row):
+    """Every live member of ``row``'s execution in FIFO order: the started or unknown rows on its target at its
+    ``(owner_epoch, generation)``. A grouped claim starts its head and siblings at one generation, and every verb
+    moves them together, so the shared generation is the durable group key. ``[row]`` for a row with no generation."""
+    if row['generation'] is None:
+        return [row]
+    return conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status IN ('started','unknown') "
+                        "AND owner_epoch IS ? AND generation=? ORDER BY seq",
+                        (row['target_session_id'], row['owner_epoch'], row['generation'])).fetchall() or [row]
+
+
+def _requeue_unstarted_execution(conn, row, *, owner_epoch):
+    """A proven unstarted turn returns every receipt in its generation, or none."""
+    members = _execution_rows(conn, row)
+    if any(member['status'] != 'started' for member in members):
+        raise AuthorityRefusal('stale_generation')
+    ids = tuple(member['admission_id'] for member in members)
+    conn.executemany("UPDATE session_admissions SET status='queued',outcome=NULL,owner_epoch=?,"
+                     "generation=NULL,transcript_mark=NULL WHERE admission_id=?",
+                     ((owner_epoch, identity) for identity in ids))
+    return ids
+
+
 def _retire_admission_workers(conn, row, owner_epoch):
     """Retire the worker rows this admission's generation owns on BOTH the logical
     FIFO owner and its current physical transcript (reset/compression move the private
@@ -257,7 +280,8 @@ def _worker_assignment(conn, execution_id, session_id, generation):
     return row
 
 
-def _linked_worker_admission(conn, session_id, generation, owner_epoch, statuses):
+def _linked_worker_execution(conn, session_id, generation, owner_epoch, statuses):
+    """One worker execution in FIFO order. Grouped receipts must share a target."""
     statuses = tuple(statuses)
     if statuses == ('started', 'unknown'):
         # Drive from the narrow covering partial index before fetching historical payload/lineage rows. The
@@ -279,9 +303,9 @@ def _linked_worker_admission(conn, session_id, generation, owner_epoch, statuses
                   SELECT 1 FROM json_each(session_admissions.lineage_json) WHERE value=?
               )) ORDER BY seq""",
             (generation, owner_epoch, *statuses, session_id, session_id)).fetchall()
-    if len(rows) > 1:
+    if len({row['target_session_id'] for row in rows}) > 1:
         raise AuthorityRefusal('admission_conflict')
-    return rows[0] if rows else None
+    return rows
 
 
 def _secret_digest(secret):

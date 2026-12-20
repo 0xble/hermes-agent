@@ -19,6 +19,7 @@ _MESSAGES = [{"role": "user", "content": "first"}, {"role": "assistant", "conten
 
 def _agent(platform="telegram"):
     return SimpleNamespace(
+        _interrupt_requested=False,
         _compression_feasibility_checked=True,
         compression_enabled=True, platform=platform, _oneshot_session=False, _delegate_depth=0,
         _persist_disabled=False, api_mode="chat_completions", codex_responses_native_compaction=False,
