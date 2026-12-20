@@ -297,6 +297,11 @@ jobs:
   desktop-core:
     # The deterministic Desktop core E2E suite (transcript integrity, backend
     # lifecycle/orphans, clarify+approval). Its only caller was the retired ci.yaml.
+    # A called workflow can't exceed its caller's grant: without actions: read here
+    # GitHub rejects the whole nightly at startup.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/e2e-desktop-core.yml
   qualification:
     if: always()
