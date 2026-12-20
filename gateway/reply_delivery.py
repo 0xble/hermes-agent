@@ -30,6 +30,19 @@ async def settle_stale_local_reply(runner, result, kind, expected):
     await settle_local_reply_for_runner(runner, result, local_silence_verdict(result, kind, expected))
 
 
+def apply_local_receipt(runner, receipt, result, silent, source, kind, expected) -> None:
+    """Carry the terminal verdict into replay without resurrecting a silent reply."""
+    from gateway.response_filters import strip_trailing_silence_marker
+
+    if not isinstance(receipt, dict):
+        return
+    receipt['silenced'] = bool(silent)
+    if silent:
+        receipt.update(final_response='', pre_transform_response=None)
+    elif runner._silence_allowed_for_source(source, kind, expected, result):
+        receipt['final_response'] = strip_trailing_silence_marker(receipt.get('final_response'))
+
+
 async def settle_queued_local_reply(runner, context, result, text, original, candidate):
     from gateway.response_filters import is_intentional_silence_response, strip_trailing_silence_marker
     silent = local_silence_verdict(result, context.persist_user_display_kind, context.reply_expected, candidate=candidate)
@@ -42,14 +55,8 @@ async def settle_queued_local_reply(runner, context, result, text, original, can
     if result.get('silence_turn_id') and not silent and not result.get('response_previewed'):
         if not is_intentional_silence_response(text):
             context.queued_held_reply = strip_trailing_silence_marker(text)
-    if isinstance(original, dict):
-        original['silenced'] = silent
-        if silent:
-            original.update(final_response='', pre_transform_response=None)
-        elif runner._silence_allowed_for_source(
-            context.source, context.persist_user_display_kind, context.reply_expected, result,
-        ):
-            original['final_response'] = strip_trailing_silence_marker(original.get('final_response'))
+    apply_local_receipt(runner, original, result, silent, context.source,
+                        context.persist_user_display_kind, context.reply_expected)
     return silent, text
 
 

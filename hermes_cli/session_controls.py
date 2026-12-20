@@ -1052,7 +1052,7 @@ def refresh_goal_continuation(event: Any, session_id: str) -> Optional[str]:
         if manager.is_waiting(resuming=True):
             return None
         if round_key := getattr(event, "_goal_round", None):
-            from gateway.run_goals import goal_round_key
+            from gateway.run_goal_wait import goal_round_key
             if round_key != goal_round_key(manager.state):
                 return None
         if "goal_continuation_round" in metadata:

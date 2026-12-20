@@ -1756,75 +1756,39 @@ def test_batch_model_rejection_notice_prepended(monkeypatch):
     assert text.index("SUBAGENT MODEL REJECTED") < text.index("TASK 1/2")
 
 
-def test_batch_model_rejection_notice_absent_when_clean(monkeypatch):
-    """Ordinary summaries must not grow a model-rejection notice."""
-    _patch_delegation_cfg(monkeypatch, model="upstage/solar-pro4")
-    evt = _make_async_evt(
-        is_batch=True,
-        model="upstage/solar-pro4",
-        goals=["task a"],
-        results=[
-            {
-                "task_index": 0,
-                "status": "completed",
-                "summary": "did the work",
-                "api_calls": 3,
-                "exit_reason": "completed",
-                "truncated": False,
-            },
-        ],
+def _single_task_notice(model, summary, *, truncated=True):
+    event = _make_async_evt(
+        is_batch=True, model=model, goals=["task a"],
+        results=[{
+            "task_index": 0, "status": "completed", "summary": summary,
+            "api_calls": 1 if truncated else 3,
+            "exit_reason": "max_iterations" if truncated else "completed",
+            "truncated": truncated,
+        }],
     )
-    text = format_process_notification(evt)
+    text = format_process_notification(event)
     assert text is not None
-    assert "SUBAGENT MODEL REJECTED" not in text
+    return text
+
+
+def test_batch_model_rejection_notice_absent_when_clean(monkeypatch):
+    model = "upstage/solar-pro4"
+    _patch_delegation_cfg(monkeypatch, model=model)
+    assert "SUBAGENT MODEL REJECTED" not in _single_task_notice(model, "did the work", truncated=False)
 
 
 def test_batch_model_rejection_notice_requires_configured_model_in_text(monkeypatch):
-    """A model_not_found pattern naming a DIFFERENT model than the configured
-    delegation model is task-level noise, not a config-level rejection."""
-    _patch_delegation_cfg(monkeypatch, model="upstage/solar-pro4")
-    evt = _make_async_evt(
-        is_batch=True,
-        model="upstage/solar-pro4",
-        goals=["task a"],
-        results=[
-            {
-                "task_index": 0,
-                "status": "completed",
-                "summary": "HTTP 400: other/model-x is not a valid model ID",
-                "api_calls": 1,
-                "exit_reason": "max_iterations",
-                "truncated": True,
-            },
-        ],
-    )
-    text = format_process_notification(evt)
-    assert text is not None
+    model = "upstage/solar-pro4"
+    _patch_delegation_cfg(monkeypatch, model=model)
+    text = _single_task_notice(model, "HTTP 400: other/model-x is not a valid model ID")
     assert "SUBAGENT MODEL REJECTED" not in text
 
 
 def test_batch_model_rejection_notice_covers_a_local_server_without_the_model(monkeypatch):
-    """llama-server's router names the id between "model" and "not found"; it is the same
-    config-level rejection as a hosted provider's "not a valid model ID"."""
+    """A local router places the model ID between the words model and not found."""
     model = "Inkling-2-Mini-UD-IQ3_XXS"
     _patch_delegation_cfg(monkeypatch, model=model, provider="custom")
-    evt = _make_async_evt(
-        is_batch=True,
-        model=model,
-        goals=["task a"],
-        results=[
-            {
-                "task_index": 0,
-                "status": "completed",
-                "summary": f"HTTP 400: model '{model}' not found",
-                "api_calls": 1,
-                "exit_reason": "max_iterations",
-                "truncated": True,
-            },
-        ],
-    )
-    text = format_process_notification(evt)
-    assert text is not None
+    text = _single_task_notice(model, f"HTTP 400: model '{model}' not found")
     assert "SUBAGENT MODEL REJECTED" in text
 
 

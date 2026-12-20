@@ -65,6 +65,7 @@ def test_saturated_pool_refunds_pre_api_attempt_and_recovers(monkeypatch):
     monkeypatch.setattr(loop, "_should_skip_model_call_for_reference_handoff", lambda *_a: False)
 
     agent = SimpleNamespace(
+        _interrupt_requested=False,
         compression_enabled=True,
         context_compressor=_compressor(),
         model="test/model",

@@ -178,6 +178,8 @@ async def test_messaging_fifo_keeps_one_continuation():
     waiting = [event for event in waiting if event is not None]
     assert len(waiting) == 1, [event.text for event in waiting]
     assert waiting[0].text.startswith(CONTINUATION)
-    with patch("hermes_cli.goals.count_active_delegations", return_value=1):
-        assert not runner._goal_still_active_for_session(entry.session_id)
-    assert runner._goal_still_active_for_session(entry.session_id)
+    from hermes_cli.session_controls import refresh_goal_continuation
+
+    with patch("hermes_cli.goals.manager.count_active_delegations", return_value=1):
+        assert refresh_goal_continuation(waiting[0], entry.session_id) is None
+    assert refresh_goal_continuation(waiting[0], entry.session_id) == waiting[0].text

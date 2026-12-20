@@ -1709,6 +1709,16 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             return gate_decision
         return None
 
+    def _normalize_judge_wait(self, verdict, reason, wait_directive):
+        # A legacy judge may still name a process. Only explicit waits can park on one.
+        if verdict == "wait" and wait_directive and ("pid" in wait_directive or "session_id" in wait_directive):
+            remaining = self.automatic_continuation_floor_remaining()
+            if remaining:
+                wait_directive, reason = {"seconds": math.ceil(remaining)}, _MIN_CONTINUATION_GAP_REASON
+            else:
+                verdict, wait_directive = "continue", None
+        return verdict, reason, wait_directive
+
     def _evaluate_after_turn(
         self, last_response: str, *, user_initiated: bool = True,
         external_event: bool = False,
@@ -1795,13 +1805,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             resume_override=state.resume_override_reasons(),
             user_messages_block=_render_user_messages_block(self.session_id, state.created_at),
         )
-        # A legacy judge may still name a process. Only explicit waits can park on one.
-        if verdict == "wait" and wait_directive and ("pid" in wait_directive or "session_id" in wait_directive):
-            remaining = self.automatic_continuation_floor_remaining()
-            if remaining:
-                wait_directive, reason = {"seconds": math.ceil(remaining)}, _MIN_CONTINUATION_GAP_REASON
-            else:
-                verdict, wait_directive = "continue", None
+        verdict, reason, wait_directive = self._normalize_judge_wait(verdict, reason, wait_directive)
         # Track attempts before early returns so successes reset the outage; parse failures stay silent.
         outage_notice = "" if parse_failed else _judge_outage_notice(failed=bool(transport_failed))
 

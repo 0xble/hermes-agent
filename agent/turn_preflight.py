@@ -87,6 +87,16 @@ class PreflightGateVerdict:
     result: Optional[dict[str, Any]] = None
 
 
+def _warn_if_uncompressed_overflow(agent: Any, request_pressure_tokens: int) -> None:
+    # Uncompressed session guard: compression is disabled, so warn (deduped) when
+    # the request exceeds the context window; the turn-context preflight re-arms.
+    _ctx_len = getattr(getattr(agent, "context_compressor", None), "context_length", None)
+    if isinstance(_ctx_len, int) and _ctx_len > 0 and request_pressure_tokens > _ctx_len:
+        _warn_fn = getattr(agent, "_warn_uncompressed_context_overflow", None)
+        if callable(_warn_fn):
+            _warn_fn(request_pressure_tokens, _ctx_len)
+
+
 def run_preflight_compression(
     agent: Any, v: PreflightGateVerdict, *, compressor: Any, request_pressure_tokens: int,
     provider_overflow_preflight: bool, defer_preflight: Any, moa_prepared_request: Any,
@@ -291,13 +301,7 @@ def run_preflight_compression(
                 int(getattr(compressor, "threshold_tokens", 0) or 0),
             )
     elif not agent.compression_enabled and len(v.messages) > 1:
-        # Uncompressed session guard: compression is disabled, so warn (deduped) when
-        # the request exceeds the context window; the turn-context preflight re-arms.
-        _ctx_len = getattr(getattr(agent, "context_compressor", None), "context_length", None)
-        if isinstance(_ctx_len, int) and _ctx_len > 0 and request_pressure_tokens > _ctx_len:
-            _warn_fn = getattr(agent, "_warn_uncompressed_context_overflow", None)
-            if callable(_warn_fn):
-                _warn_fn(request_pressure_tokens, _ctx_len)
+        _warn_if_uncompressed_overflow(agent, request_pressure_tokens)
 
     if provider_overflow_preflight:
         # Any other gate blocking the forced preflight (e.g. uncompressible one-

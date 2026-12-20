@@ -276,6 +276,15 @@ const mayAliasAttachedFork = (ctx: SlashActionCtx) => Boolean(ctx.attachments?.l
 
 const ATTACHMENTS_REFUSED = /does not take attachments/i
 
+function slashStoredSession(
+  options: SlashCommandOptions | undefined,
+  routedId: string | null | undefined,
+  selectedId: string | null
+) {
+  return options?.storedSessionId ??
+    (options?.sessionId ? ($sessionStates.get()[options.sessionId]?.storedSessionId ?? null) : (routedId ?? selectedId))
+}
+
 function invocationFiles(options: SlashCommandOptions | undefined, syncAttachmentsForSubmit: SlashCommandDeps['syncAttachmentsForSubmit'], copy: SlashCommandDeps['copy']) {
   const invocationAttachments = options?.attachments?.length ? options.attachments : undefined
 
@@ -363,11 +372,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
       let submitted: SubmitTextResult = true
 
-      const initialStoredId =
-        options?.storedSessionId ??
-        (options?.sessionId
-          ? ($sessionStates.get()[options.sessionId]?.storedSessionId ?? null)
-          : (initialRoutedId ?? initialSelectedId))
+      const initialStoredId = slashStoredSession(options, initialRoutedId, initialSelectedId)
 
       const destination =
         options?.destination ?? captureSubmissionDestination(initialStoredId ?? initialRuntimeId, ambientRequestGateway)
@@ -590,6 +595,44 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
         let slashExecError: unknown = null
 
+        const parkKickoff = (dispatch: CommandDispatch, message: string, displayText: string | undefined) => {
+          // Gate on the TARGET session's own busy state, not the foreground
+          // view's — see isTargetSessionBusy. `busyRef` mirrors whatever chat
+          // is on screen, while this command runs against the session
+          // resolveTargetSessionId picked, routinely a different one.
+          //
+          // Parked on the same stored session the output writer is bound to
+          // rather than re-reading the globals — a session switch between
+          // dispatch and this branch would otherwise queue the kickoff on
+          // whichever chat is now in front (#63352).
+          const queued = options?.fromQueue
+            ? 'idle'
+            : queueKickoffIfSessionBusy({
+                ...(dispatch.type === 'send' && dispatch.moaToken ? { moaToken: dispatch.moaToken } : {}),
+                displayText,
+                foregroundBusy: busyRef.current,
+                attachments: ctx.attachments,
+                id: submissionId,
+                sessionId,
+                storedSessionId,
+                text: message
+              })
+
+          if (queued !== 'idle') {
+            // A parked kickoff carries the attachments on its queue entry and sends them on
+            // drain; a 'busy' refusal sent nothing, so they stay with the caller.
+            if (queued === 'queued') {
+              markAttachmentsConsumed()
+            }
+
+            renderSlashOutput(BUSY_KICKOFF_TEXT[queued])
+
+            return true
+          }
+
+          return false
+        }
+
         const handleDispatch = async (
           dispatch: NonNullable<ReturnType<typeof parseCommandDispatch>>
         ): Promise<void> => {
@@ -668,37 +711,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           // when the backend is older than this app.
           const displayText = dispatchDisplayText(dispatch, message)
 
-          // Gate on the TARGET session's own busy state, not the foreground
-          // view's — see isTargetSessionBusy. `busyRef` mirrors whatever chat
-          // is on screen, while this command runs against the session
-          // resolveTargetSessionId picked, routinely a different one.
-          //
-          // Parked on the same stored session the output writer is bound to
-          // rather than re-reading the globals — a session switch between
-          // dispatch and this branch would otherwise queue the kickoff on
-          // whichever chat is now in front (#63352).
-          const queued = options?.fromQueue
-            ? 'idle'
-            : queueKickoffIfSessionBusy({
-                ...(dispatch.type === 'send' && dispatch.moaToken ? { moaToken: dispatch.moaToken } : {}),
-                displayText,
-                foregroundBusy: busyRef.current,
-                attachments: ctx.attachments,
-                id: submissionId,
-                sessionId,
-                storedSessionId,
-                text: message
-              })
-
-          if (queued !== 'idle') {
-            // A parked kickoff carries the attachments on its queue entry and sends them on
-            // drain; a 'busy' refusal sent nothing, so they stay with the caller.
-            if (queued === 'queued') {
-              markAttachmentsConsumed()
-            }
-
-            renderSlashOutput(BUSY_KICKOFF_TEXT[queued])
-
+          if (parkKickoff(dispatch, message, displayText)) {
             return
           }
 

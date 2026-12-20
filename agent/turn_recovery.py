@@ -1707,6 +1707,19 @@ def _is_genuine_nous_rate_limit(agent: Any, api_error: Exception, error_context:
     return _genuine
 
 
+def _rate_limit_reset(api_error: Exception, error_context: Any, *, log_overage: bool = False):
+    """Prefer the multiplexer token bucket to a generic provider reset deadline."""
+    from agent.retry_utils import tpm_overage_cooldown_seconds
+
+    tpm_window = tpm_overage_cooldown_seconds(api_error)
+    if tpm_window is None:
+        return error_context.get("reset_at") if isinstance(error_context, dict) else None
+    reset_at = time.time() + tpm_window
+    if log_overage:
+        logger.info("TPM overage detected (Limit/Used/Requested); recording %.0fs route cooldown", tpm_window)
+    return reset_at
+
+
 def route_classified_error(
     agent: Any, api_error: Exception, classified: Any, _retry: TurnRetryState, *, error_msg: str,
     error_context: Any, recovered_with_pool: bool, base_url: Any, model: Any,
@@ -1871,16 +1884,7 @@ def route_classified_error(
             False if classified.reason == FailoverReason.upstream_rate_limit or _provider_wide_overload
             else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
         )
-        reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
-        # OpenAI TPM responses from the local multiplexer include explicit accounting.
-        # That is stronger evidence than a gateway's occasionally absurd prose Retry-After
-        # (e.g. 138h): arm this route for the short token bucket window and let the shared
-        # cooldown record carry the event across child processes.
-        from agent.retry_utils import tpm_overage_cooldown_seconds
-        tpm_window = tpm_overage_cooldown_seconds(api_error)
-        if tpm_window is not None:
-            reset_at = time.time() + tpm_window
-            logger.info("TPM overage detected (Limit/Used/Requested); recording %.0fs route cooldown", tpm_window)
+        reset_at = _rate_limit_reset(api_error, error_context, log_overage=True)
         from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
         if (
             not pool_may_recover
@@ -1920,11 +1924,7 @@ def route_classified_error(
         )
         if not pool_may_recover:
             agent._buffer_diagnostic_status(_eager_fallback_status(classified, _is_upstream, _is_transport_failure))
-            reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
-            from agent.retry_utils import tpm_overage_cooldown_seconds
-            tpm_window = tpm_overage_cooldown_seconds(api_error)
-            if tpm_window is not None:
-                reset_at = time.time() + tpm_window
+            reset_at = _rate_limit_reset(api_error, error_context)
             if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
                 return _fallback_break()
 
