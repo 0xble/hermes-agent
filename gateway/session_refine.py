@@ -43,7 +43,7 @@ async def refine_local_session(runner, source, focus, *, focus_text=None, on_sta
     ref = SessionRef(authority.profile_id, source.chat_id)
 
     def load():
-        target = transcript_target(authority, ref)
+        target = transcript_target(authority, ref, live)
         rows = authority_persistence(authority).messages.read_conversation(target, ConversationRequest(include_lineage=True))
         return target, [row.as_openai_message() for row in rows]
 

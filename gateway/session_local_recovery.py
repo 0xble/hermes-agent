@@ -467,8 +467,15 @@ def _route_already_restored(store, route, target, lineage):
     return current is not None and current.session_id == target and target in lineage
 
 
-def transcript_target(authority, ref):
-    """The current physical transcript of logical *ref* (a local receipt's entry, else the tip)."""
+def transcript_target(authority, ref, live=None):
+    """The current physical transcript of logical *ref* (a local receipt's entry, else the tip).
+
+    A worker-thread caller passes the *live* entry it read on the loop right after ``authorize``,
+    which already restored it there. The read is then storage-only: it never re-reads or restores the
+    live map, since idle retirement may drop the entry while the worker runs and only the owner loop
+    may restore or republish it."""
+    if live is not None:
+        return stored_transcript_target(authority, ref, live)
     live = authority.sessions[ref.session_id]
     if live.source is not None and live.source.platform == Platform.LOCAL:
         restore_local_session(authority, ref.session_id)
@@ -536,7 +543,8 @@ async def prepare_history(authority, ref):
     ``reconcile_local_replies`` and ``display_rows`` are storage work plus the in-process cached resume limit,
     so they run on the store's own pool: an attach never queues behind slow work on asyncio.to_thread's shared one."""
     store = authority_persistence(authority)
-    target = await store.aio.call(transcript_target, authority, ref)
+    live = authority.sessions[ref.session_id]  # on the loop, with no yield since the caller's authorize
+    target = await store.aio.call(transcript_target, authority, ref, live)
     from gateway.reply_delivery import reconcile_local_replies
     await store.aio.call(reconcile_local_replies, store, target)
     return target, await store.aio.call(display_rows, store, target)

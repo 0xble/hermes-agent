@@ -220,6 +220,78 @@ async def test_a_row_appended_during_prepare_counts_against_the_archive_budget(t
 
 
 @pytest.mark.asyncio
+async def test_an_idle_retirement_during_the_resume_prepare_still_resumes(tmp_path, monkeypatch):
+    """Idle retirement may drop the live entry while ``prepare_history`` resolves the target in a worker
+    (CI jobs 154979855854, 155041265071: ``KeyError`` -> -32603). The resume still answers from the
+    receipt, and the re-authorize after the prepare brings the conversation back."""
+    from gateway import session_local_recovery as recovery
+    from gateway.session_retirement import retire_idle
+    authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    _append(authority.persistence, physical, 'QUESTION', 'ANSWER')
+    loop, retired, armed = asyncio.get_running_loop(), [], []
+    real_target, real_prepare = recovery.transcript_target, recovery.prepare_history
+
+    def retire_then_target(authority_, ref_, *live):
+        if armed and not retired:  # inside prepare_history's worker, before its target read
+            retired.append(asyncio.run_coroutine_threadsafe(retire_idle(
+                authority_, ref_.session_id, authority_.sessions[ref_.session_id], physical), loop).result(10))
+        return real_target(authority_, ref_, *live)
+
+    async def armed_prepare(authority_, ref_):
+        armed.append(True)
+        return await real_prepare(authority_, ref_)
+    monkeypatch.setattr(recovery, 'transcript_target', retire_then_target)
+    monkeypatch.setattr(recovery, 'prepare_history', armed_prepare)
+    rows = (await _resume(authority, actor, ref))['messages']
+    assert retired == [True]  # the entry really left memory inside the window
+    assert [row['content'] for row in rows] == ['QUESTION', 'ANSWER']
+    assert ref.session_id in authority.sessions
+
+
+@pytest.mark.asyncio
+async def test_a_worker_read_after_idle_retirement_answers_without_resurrecting(tmp_path, monkeypatch):
+    """Retirement may land before or while the worker resolving a read's target runs. The read answers
+    from the durable receipt, writes no route state, and the entry stays retired: only the owner loop
+    restores or republishes it."""
+    from gateway.session_local_recovery import transcript_target
+    from gateway.session_retirement import retire_idle
+    authority, _actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    live = authority.sessions[ref.session_id]
+    assert await retire_idle(authority, ref.session_id, live, physical)
+    store = authority.runner.session_store
+    store._update_entry(live.route, lambda e: e.metadata.update({'terminal_cwd': str(tmp_path)}), metadata_only=True)
+    route = {key: entry.to_dict() for key, entry in store._entries.items()}
+    assert await asyncio.to_thread(transcript_target, authority, ref, live) == physical
+    assert ref.session_id not in authority.sessions
+    assert {key: entry.to_dict() for key, entry in store._entries.items()} == route  # no route write
+
+
+@pytest.mark.asyncio
+async def test_a_rollback_restore_rewind_read_after_idle_retirement_answers(tmp_path, monkeypatch):
+    """A whole-tree ``/rollback`` restore reads the transcript in a worker to pick the turn it rewinds.
+    Retirement landing after the authorize leaves that read on the authorized entry: it still finds the
+    newest user turn, and the entry stays retired."""
+    from gateway import session_mutations, session_tui_ops
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_retirement import retire_idle
+    authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    _append(authority.persistence, physical, 'QUESTION', 'ANSWER')
+    live = authority.sessions[ref.session_id]
+    assert await retire_idle(authority, ref.session_id, live, physical)
+    rewound = []
+
+    async def record_rewind(authority_, actor_, ref_, request):
+        rewound.append(request['payload']['target_message_id'])
+        return {'rewound_count': 2}
+    monkeypatch.setattr(session_mutations, 'mutate_session', record_rewind)
+    conn = AuthorityConnection(authority, object(), {'user_id': 'owner'})
+    conn.actor = actor
+    assert await session_tui_ops._rewind_last_turn(conn, ref, live) == 2
+    assert rewound == [transcript_rows(authority.persistence, physical)[0]['id']]
+    assert ref.session_id not in authority.sessions
+
+
+@pytest.mark.asyncio
 async def test_a_delete_during_the_resume_prepare_answers_not_found(tmp_path, monkeypatch):
     """``attach`` awaits the lineage read between its authorize and the live-entry lookup: a delete committed
     by another connection in that window answers ``not_found``, never an internal error (review of #140971)."""
@@ -314,6 +386,7 @@ async def test_rollback_turn_rewind_never_targets_an_archived_turn(tmp_path, mon
         'session_id': ref.session_id, 'request_id': 'undo', 'operation': 'rewind',
         'expected_revision': handle.revision, 'expected_generation': handle.execution_generation,
         'payload': {'target_message_id': next(m['id'] for m in transcript_rows(db, tip) if m['content'] == 'TAIL_Q')}})
-    live = [m['content'] for m in transcript_rows(db, tip)]
-    assert await _rewind_last_turn(SimpleNamespace(authority=authority, actor=actor), ref) == 0
-    assert [m['content'] for m in transcript_rows(db, tip)] == live == [SUMMARY]
+    kept = [m['content'] for m in transcript_rows(db, tip)]
+    conn = SimpleNamespace(authority=authority, actor=actor)
+    assert await _rewind_last_turn(conn, ref, authority.sessions[ref.session_id]) == 0
+    assert [m['content'] for m in transcript_rows(db, tip)] == kept == [SUMMARY]
