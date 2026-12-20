@@ -45,6 +45,33 @@ _LITERAL_HASH_RE = re.compile(
     _RICH_LITERAL_REGION + r"|(?P<prefix>^" + _BLOCK_PREFIX + r")(?P<hashes>#+)(?=[^\s#])",
     re.MULTILINE | re.DOTALL,
 )
+
+
+def remove_orphan_pipe_lines(text: str) -> str:
+    """Drop malformed standalone pipe lines while preserving fenced examples.
+
+    A line containing only ``|`` is not a valid GFM table by itself, but Telegram's
+    Rich Markdown parser treats it as an empty table container. Models sometimes
+    emit one while transitioning into a labeled list. Remove that artifact at the
+    rich-message boundary, without touching literal pipes in fenced code.
+    """
+    if "|" not in text:
+        return text
+
+    out: list[str] = []
+    in_fence = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            out.append(line)
+            in_fence = not in_fence
+        elif not in_fence and stripped == "|":
+            continue
+        else:
+            out.append(line)
+    return "".join(out)
+
+
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _MATH_DELIM_RE = re.compile(r"\$\$")
 # Line ends display math cannot cross: a blank line (also inside a quote) or a tilde fence opener
