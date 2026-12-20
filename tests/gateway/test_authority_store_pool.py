@@ -212,11 +212,12 @@ def test_claim_next_lists_and_claims_on_the_store_pool_while_default_is_saturate
     class _Admissions:
         def list(self, *, session_id):
             threads.append(("list", threading.current_thread().name))
-            return []
+            return [{"admission_id": "adm-1", "request_id": "req-1", "status": "queued", "payload": {"text": "x"}}]
 
         def claim(self, **kwargs):
             threads.append(("claim", threading.current_thread().name))
-            return types.SimpleNamespace(admission_id="adm-1", request_id="req-1", status="claimed")
+            assert kwargs["head"] == "adm-1"
+            return types.SimpleNamespace(admission_id="adm-1", request_id="req-1", status="started")
 
     store = _store(admissions=_Admissions())
     stamped = []
@@ -237,7 +238,7 @@ def test_claim_next_lists_and_claims_on_the_store_pool_while_default_is_saturate
             row, first = asyncio.run(scenario())
     finally:
         store.executor.shutdown(wait=True)
-    assert first is None and row.admission_id == "adm-1" and len(stamped) == 1
+    assert first["admission_id"] == row.admission_id == "adm-1" and stamped == [row]
     assert [step for step, _ in threads] == ["list", "claim"]
     assert _on_store_pool([name for _, name in threads]), threads
 

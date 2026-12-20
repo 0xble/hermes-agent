@@ -9,6 +9,7 @@ from copy import deepcopy
 from gateway.config import Platform
 from gateway.session_completion_notes import _NOTED_PRODUCERS, _producer
 from gateway.session_operator import check_local_input, is_viewer_input
+from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
 from session_rules.automation import automation_descriptor
 
@@ -83,6 +84,10 @@ async def ready_batch(authority, ref, live, pending):
         if not kind or row['request_id'] in live.held_requests:
             break
         name, key = kind
+        # A retry owns its deadline, Stop fence and attempt budget even after it becomes due.
+        if name == 'result' and await authority_persistence(authority).aio.admissions.retry_clock(
+                admission_id=row['admission_id']):
+            break
         if name not in keys and keys:
             # A native reply needs its own delivery envelope. Closing a chat also
             # makes results notes; a disconnected viewer alone does not.
@@ -177,11 +182,7 @@ async def claim_ready(authority, store, ref, live, prepared, batch, *, queued, p
             except AuthorityRefusal:
                 await authority._return_claim(store, claimed)
                 raise
-            # The transactional claim can still discover a row when the read-side snapshot
-            # was empty. In that case there is no snapshot row to fence, so avoid indexing
-            # past the snapshot while still checking any batch rows that were validated.
-            first_unpassed = queued[len(passing)] if len(passing) < len(queued) else None
-            if held_through(live, queued, first_unpassed) is not None or any(
+            if held_through(live, queued, queued[len(passing)]) is not None or any(
                     r['request_id'] in live.held_requests for r in batch):
                 await authority._return_claim(store, claimed)
                 # The Stop's hold may have published this row as started: show it queued (held).

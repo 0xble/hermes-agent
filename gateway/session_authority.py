@@ -162,7 +162,7 @@ class LiveSession:
     steered_generation: int | None = None
     # Steering closes before a retry is saved. Stop still targets that claim until it commits.
     deferring_generation: int | None = None
-    deferring_request: str | None = None
+    deferring_requests: tuple[str, ...] = ()
     # Count committed overtakes of the same queue head, never preflight reads or stopped claims.
     passed_head: tuple[str, int] = ('', 0)
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1364,7 +1364,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         handle = self._handle(ref)
         if handle.execution_generation != generation:
             raise AuthorityRefusal('stale_generation')
-        live, agent, deferring = self.sessions[ref.session_id], None, False
+        live, agent, deferring = self.sessions[ref.session_id], None, ()
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
             # agent is called: an adoption racing the call consumes them. The agent is called outside it.
@@ -1375,7 +1375,8 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                     # The worker returned, only its pending retry needs stopping. Stamped before
                     # anything awaits: the requeue may already be past its in-write check.
                     from gateway.session_automation_retry import note_claim_stop
-                    agent, deferring = None, note_claim_stop(self, live.deferring_request)
+                    agent = None
+                    deferring = tuple((key, note_claim_stop(self, key)) for key in live.deferring_requests)
                 elif adopted_generation != generation:
                     # Its execution returned and only the settlement is left: nothing to stop, and the route's
                     # agent may already be the NEXT turn's (own-agent runs install it before their claim).
@@ -1398,7 +1399,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         if deferring:
             # The in-memory stamp dies with the process: state.db carries the Stop too.
             from gateway.session_automation_retry import persist_claim_stop
-            await persist_claim_stop(self, live.deferring_request, deferring)
+            await asyncio.shield(asyncio.gather(*(persist_claim_stop(self, key, stamp) for key, stamp in deferring)))
         return self._handle(ref)
 
     async def _classic_turn_holds(self, route):

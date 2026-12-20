@@ -33,7 +33,7 @@ async def _restarted(tmp_path, monkeypatch):
         for name, home in homes:
             adapter = _StubAdapter(PlatformConfig(enabled=True, token=f'{name}-fixture', typing_indicator=False),
                                    Platform.TELEGRAM)
-            async def send(chat_id, text, **kwargs):
+            async def send(chat_id, content, **kwargs):
                 return SendResult(success=True, message_id='fixture-reply')
             monkeypatch.setattr(adapter, 'send', send)
             adapter.gateway_runner = runner
@@ -56,7 +56,9 @@ async def _restarted(tmp_path, monkeypatch):
                         receipt = await authority.admit_native(event)
                     saved[name][kind] = receipt.ref.session_id
                     if kind == 'allowed':
-                        follower = MessageEvent(text=f'{name}-follower', source=source, message_id=f'{name}-follower')
+                        # A different reply context keeps this follower queued during the first turn.
+                        follower = MessageEvent(text=f'{name}-follower', source=source, message_id=f'{name}-follower',
+                                                reply_to_message_id=event.message_id)
                         with native_callback(runner, follower, home, profile=None if name == 'default' else name):
                             assert (await authority.admit_native(follower)).ref == receipt.ref
                 parent = saved[name]['allowed']

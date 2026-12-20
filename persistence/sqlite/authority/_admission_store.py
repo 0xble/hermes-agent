@@ -28,6 +28,7 @@ from ._runtime import (
     _execution_rows,
     _json,
     _requeue_transfer,
+    _requeue_unstarted_execution,
     _retire_admission_workers,
     _row,
     _session,
@@ -522,8 +523,7 @@ def requeue_unstarted_claim(holder, *, epoch: int, admission_id: str, generation
         row = _admission(conn, admission_id)
         if row['status'] != 'started' or row['owner_epoch'] != epoch or row['generation'] != generation:
             return False
-        conn.execute("UPDATE session_admissions SET status='queued',outcome=NULL,generation=NULL "
-                     "WHERE admission_id=?", (admission_id,))
+        _requeue_unstarted_execution(conn, row, owner_epoch=epoch)
         for transfer in transfers or ():
             _requeue_transfer(conn, admission_id=transfer, epoch=epoch, generation=generation)
         if type(transcript_mark) is int:

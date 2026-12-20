@@ -160,8 +160,6 @@ def test_the_dry_run_changes_no_file_unit_config_or_process(scratch):
     # Other processes on this machine can come and go between scans. Compare this home's move.
     assert "Serve/dashboard background services" in preview.stdout
     assert "Backend migration plan (dry run — nothing changed)" in preview.stdout
-    assert f"a process started by hand, pid {old.pid} on 127.0.0.1:{port}" in preview.stdout
-    assert f"the gateway's Webapp on 127.0.0.1:{port}" in preview.stdout
 
     assert _snapshot(user) == before
     assert old.poll() is None and get_process_start_time(old.pid) == born
@@ -175,12 +173,16 @@ def test_the_dry_run_changes_no_file_unit_config_or_process(scratch):
         # A process started by hand inside CI's container gets manual container instructions,
         # not a host-service migration. Exercise that real classification without mocking /proc.
         assert text.returncode == EXIT_UNSUPPORTED
-        assert "container cannot be migrated automatically" in text.stdout
+        for output in (preview.stdout, text.stdout):
+            assert "container cannot be migrated automatically" in output
+            assert f"webapp.host: 127.0.0.1, webapp.port: {port}" in output
         (entry,) = plan["unsupported"]
         assert entry["supervisor"] == "container"
         assert any(f"webapp.host: 127.0.0.1, webapp.port: {port}" in step for step in entry["steps"])
     else:
-        assert f"a process started by hand, pid {old.pid} on 127.0.0.1:{port}" in text.stdout
+        for output in (preview.stdout, text.stdout):
+            assert f"a process started by hand, pid {old.pid} on 127.0.0.1:{port}" in output
+            assert f"the gateway's Webapp on 127.0.0.1:{port}" in output
         assert plan["old_backend"]["pid"] == old.pid
         # An unavailable user systemd can block preflight, but cannot change the scratch home.
         assert text.returncode in (0, 3)

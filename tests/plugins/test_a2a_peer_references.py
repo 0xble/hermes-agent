@@ -21,7 +21,7 @@ async def test_peer_file_and_folder_references_attach_nothing(tmp_path, monkeypa
     event = MessageEvent(text=security.wrap_inbound("peer1", "Summarise @file:notes.txt and @folder:."),
                          source=source)
 
-    text = await _make_runner()._prepare_inbound_message_text(event=event, source=source, history=[])
+    text = await _make_runner(tmp_path)._prepare_inbound_message_text(event=event, source=source, history=[])
 
     assert "host-notes-content" not in text
     assert "Attached Context" not in text

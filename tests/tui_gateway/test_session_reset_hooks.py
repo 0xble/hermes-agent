@@ -91,6 +91,28 @@ def test_invalid_replacement_does_not_close_or_reset(lifecycle, replacement):
     lifecycle.assert_not_called()
 
 
+def test_reset_requires_the_calling_client_on_both_sessions(lifecycle):
+    from tui_gateway.transport import bind_transport, reset_transport
+
+    for sid in ("old", "new"):
+        server._init_session(sid, sid + "-stored", SimpleNamespace(session_id=sid + "-stored"), [], source="tui")
+    # Both sessions have stdio attached, but the calling peer only has the predecessor.
+    caller = SimpleNamespace(closed=False, write=lambda frame: True)
+    server._sessions["old"]["transport"].attach(caller)
+    lifecycle.reset_mock()
+    token = bind_transport(caller)
+    try:
+        result = call("session.close", session_id="old", reset_to_session_id="new")
+        assert "error" in result
+        assert "old" in server._sessions
+        lifecycle.assert_not_called()
+        server._sessions["new"]["transport"].attach(caller)
+        assert call("session.close", session_id="old", reset_to_session_id="new")["result"]["closed"]
+        assert len(resets(lifecycle)) == 1
+    finally:
+        reset_transport(token)
+
+
 def test_ordinary_initial_open_and_close_are_not_reset(lifecycle):
     created = call("session.create", cols=80)["result"]
     sid = created["session_id"]

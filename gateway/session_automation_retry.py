@@ -124,7 +124,8 @@ def _close_for_deferral(authority, ref, row, *, intervened=False):
     with live.event_stream.lock:
         if intervened or _steer_reached_claim(authority, ref, row):
             return False
-        live.deferring_generation, live.deferring_request = row['generation'], _request_key(row)
+        live.deferring_generation = row['generation']
+        live.deferring_requests = tuple(_request_key(r) for r in (row, *row.get('batch_rows', ())))
         if authority.executing.get(ref.session_id) == row['generation']:
             authority.executing.pop(ref.session_id)
         return True

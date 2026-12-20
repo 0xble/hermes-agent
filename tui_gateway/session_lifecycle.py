@@ -10,6 +10,9 @@ if False:
         FanoutTransport,
         _persistence_for,
         _session_owns_pending_process_notification,
+        _session_transport_contains,
+        _stdio_transport,
+        current_transport,
     )
 
 import logging
@@ -847,14 +850,11 @@ def _close_session_rpc(rid, params: dict) -> dict:
             replacement = _sessions.get(replacement_id)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             old_key = _session_lookup_key(old)  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
             new_key = _session_lookup_key(replacement) if replacement else None  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
-            old_transports = (old or {}).get("transport")
-            new_transports = (replacement or {}).get("transport")
-            old_peers = old_transports.transports() if hasattr(old_transports, "transports") else [old_transports]
-            new_peers = new_transports.transports() if hasattr(new_transports, "transports") else [new_transports]
-            same_client = any(left is right for left in old_peers for right in new_peers)
+            caller = current_transport() or _stdio_transport
             if (not replacement or not old_key or not new_key or old_key == new_key
                     or not _live_profile_matches(replacement, old.get("profile_home"))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
-                    or not same_client
+                    or not _session_transport_contains(old, caller)
+                    or not _session_transport_contains(replacement, caller)
                     or replacement.get("auth_user_id") != old.get("auth_user_id")):
                 return _err(rid, 4008, "reset replacement must be a distinct live session owned by the same client and profile")  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
         session = _pop_session_by_id(params.get("session_id", ""))

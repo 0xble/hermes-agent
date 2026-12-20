@@ -13,7 +13,7 @@ from persistence.sqlite.authority._admission_store import (
     admit_session_input, claim_session_input, get_session_admission, recover_session_inputs,
     resolve_unknown_session_input,
 )
-from persistence.sqlite.authority._runtime import _linked_worker_admission, _secret_digest
+from persistence.sqlite.authority._runtime import _linked_worker_execution, _secret_digest
 from persistence.sqlite.conversation._store.sessions import create_session
 from persistence.sqlite.workers._executions import adopt_worker_execution, register_worker_execution
 from persistence_assembly import open_persistence, profile_scope
@@ -116,12 +116,12 @@ def test_linked_admission_matches_original_query_for_1050_seeded_cases(tmp_path)
             statements = []
             db._conn.set_trace_callback(statements.append)
             try:
-                if len(expected) > 1:
+                if len({row['target_session_id'] for row in expected}) > 1:
                     with pytest.raises(RuntimeStoreError, match='admission_conflict'):
-                        _linked_worker_admission(db._conn, sid, generation, epoch, statuses)
+                        _linked_worker_execution(db._conn, sid, generation, epoch, statuses)
                 else:
-                    actual = _linked_worker_admission(db._conn, sid, generation, epoch, statuses)
-                    assert (dict(actual) if actual else None) == (dict(expected[0]) if expected else None)
+                    actual = _linked_worker_execution(db._conn, sid, generation, epoch, statuses)
+                    assert [dict(row) for row in actual] == [dict(row) for row in expected]
             finally:
                 db._conn.set_trace_callback(None)
             actual_rows = db._conn.execute(statements[-1]).fetchall()

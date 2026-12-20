@@ -161,6 +161,18 @@ def _execution_rows(conn, row):
                         (row['target_session_id'], row['owner_epoch'], row['generation'])).fetchall() or [row]
 
 
+def _requeue_unstarted_execution(conn, row, *, owner_epoch):
+    """A proven unstarted turn returns every receipt in its generation, or none."""
+    members = _execution_rows(conn, row)
+    if any(member['status'] != 'started' for member in members):
+        raise AuthorityRefusal('stale_generation')
+    ids = tuple(member['admission_id'] for member in members)
+    conn.executemany("UPDATE session_admissions SET status='queued',outcome=NULL,owner_epoch=?,"
+                     "generation=NULL,transcript_mark=NULL WHERE admission_id=?",
+                     ((owner_epoch, identity) for identity in ids))
+    return ids
+
+
 def _retire_admission_workers(conn, row, owner_epoch):
     """Retire the worker rows this admission's generation owns on BOTH the logical
     FIFO owner and its current physical transcript (reset/compression move the private
@@ -269,6 +281,7 @@ def _worker_assignment(conn, execution_id, session_id, generation):
 
 
 def _linked_worker_execution(conn, session_id, generation, owner_epoch, statuses):
+    """One worker execution in FIFO order. Grouped receipts must share a target."""
     statuses = tuple(statuses)
     if statuses == ('started', 'unknown'):
         # Drive from the narrow covering partial index before fetching historical payload/lineage rows. The
@@ -283,9 +296,6 @@ def _linked_worker_execution(conn, session_id, generation, owner_epoch, statuses
               )) ORDER BY session_admissions.seq""",
             (generation, owner_epoch, session_id, session_id)).fetchall()
     else:
-        """The admissions of the one execution linked to the worker's session (target or lineage) at
-        ``(owner_epoch, generation)``, in FIFO order; a grouped claim's members share one target. Rows
-        of two targets are ``admission_conflict``."""
         placeholders = ','.join('?' for _ in statuses)
         rows = conn.execute(f"""SELECT * FROM session_admissions
             WHERE generation=? AND owner_epoch=? AND status IN ({placeholders})
@@ -296,19 +306,6 @@ def _linked_worker_execution(conn, session_id, generation, owner_epoch, statuses
     if len({row['target_session_id'] for row in rows}) > 1:
         raise AuthorityRefusal('admission_conflict')
     return rows
-
-
-def _linked_worker_admission(conn, session_id, generation, owner_epoch, statuses):
-    """Compatibility view for callers that still expect one admission row.
-
-    Grouped executions use ``_linked_worker_execution`` and return every member. Older
-    read-only callers retain the former single-row contract while the same conflict
-    check remains enforced.
-    """
-    rows = _linked_worker_execution(conn, session_id, generation, owner_epoch, statuses)
-    if len(rows) > 1:
-        raise AuthorityRefusal('admission_conflict')
-    return rows[0] if rows else None
 
 
 def _secret_digest(secret):
