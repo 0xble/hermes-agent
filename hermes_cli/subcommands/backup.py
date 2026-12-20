@@ -29,6 +29,10 @@ def build_backup_parser(subparsers, *, cmd_backup: Callable) -> None:
     backup_parser.add_argument(
         "-l", "--label", help="Label for the snapshot (only used with --quick)")
     backup_parser.add_argument(
+        "--include-large", action="store_true",
+        help="With --quick, also copy state files over 1 GiB (such as a large state.db); "
+             "by default they are skipped")
+    backup_parser.add_argument(
         "-k", "--keep", type=_non_negative_keep, default=3, metavar="N",
         help="After a full backup, delete older hermes-backup-*.zip files in the output "
              "directory beyond the newest N (default 3; 0 keeps everything)")

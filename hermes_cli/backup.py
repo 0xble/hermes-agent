@@ -1185,6 +1185,7 @@ _QUICK_STATE_FILES = (
 )
 
 _QUICK_DEFAULT_KEEP = 20
+QUICK_SNAPSHOT_MAX_FILE_SIZE = 1 << 30  # interactive cap: a 100 GB state.db copy fills the disk in minutes
 
 
 def _quick_snapshot_root(hermes_home: Optional[Path] = None) -> Path:
@@ -2233,12 +2234,11 @@ def cmd_backup(args) -> None:
 
 def run_quick_backup(args) -> None:
     """CLI entry point for hermes backup --quick."""
-    label = getattr(args, "label", None)
-    snap_id = create_quick_snapshot(label=label)
+    cap = None if getattr(args, "include_large", False) else QUICK_SNAPSHOT_MAX_FILE_SIZE
+    snap_id = create_quick_snapshot(label=getattr(args, "label", None), max_file_size=cap)
     if snap_id:
         print(f"State snapshot created: {snap_id}")
-        snaps = list_quick_snapshots()
-        print(f"  {len(snaps)} snapshot(s) stored in {display_hermes_home()}/state-snapshots/")
+        print(f"  {len(list_quick_snapshots())} snapshot(s) stored in {display_hermes_home()}/state-snapshots/")
         print(f"  Restore with: /backup snapshot restore {snap_id}")
     else:
         print("No state files found to snapshot.")

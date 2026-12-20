@@ -74,7 +74,7 @@ candidate sync/check/rollback scripts, or the pre-contract context ports.
   `backup-zip-timestamps`, `vanished-entry-test-contract`, `snapshot-prune-latch`,
   `full-zip-failure-accounting`, `config-backup-content`, `sqlite-backup-wal-snapshot`,
   `sqlite-close-guard-upstream`, `update-backup-outcome`,
-  `cron-restore-respects-deletes`,
+  `cron-restore-respects-deletes`, `quick-snapshot-size-cap`,
   `evidence` (records, not patches), `candidate-tooling` (candidate sync/check scripts and
   their review fallback), `slice-14-request-update` (the parent-only native update request).
   `maintenance-contract` is owned by the root contract.
@@ -142,6 +142,13 @@ Fork-Patch-Backfill: 0ed2d3b8d7f2587be3dfe4b54aaa43b570102f62; candidate-tooling
   dropping `not errors` from the prune gate, and routing vanished entries back to `on_error`,
   each fail exactly one of them.
   Retire it if the two classifications are ever merged back into one.
+- `quick-snapshot-size-cap`: `hermes backup --quick` and `/snapshot create` skip files over
+  1 GiB (`QUICK_SNAPSHOT_MAX_FILE_SIZE`), the same cap the pre-update snapshot uses, and
+  `--include-large` opts back in. A manual `--quick` on a 111 GB `state.db` wrote about 80 GB
+  into `state-snapshots/` in 8 minutes on 2026-12-20. Upstream main `53720f7b72a` still passes
+  no cap and has no matching issue or PR. Verify with
+  `scripts/run_tests.sh tests/hermes_cli/test_quick_snapshot_size_cap.py`. Retire when an
+  accepted upstream release caps the interactive quick paths. Rollback restores uncapped copies.
 - `snapshot-prune-latch`: a file omitted for size is a standing property of that file, so it
   must not latch the snapshot prune off forever. A capture failure still blocks the prune; a
   size skip prunes while protecting any snapshot that still holds a file this run omitted, so

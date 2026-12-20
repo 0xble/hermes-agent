@@ -1210,6 +1210,7 @@ Create a zip archive of your Hermes configuration, skills, sessions, and data. T
 | `-o`, `--output <path>` | Output path for the zip file (default: `~/hermes-backup-<timestamp>.zip`). |
 | `-q`, `--quick` | Quick snapshot: only critical state files (config.yaml, state.db, .env, auth, cron jobs). Much faster than a full backup. |
 | `-l`, `--label <name>` | Label for the snapshot (only used with `--quick`). |
+| `--include-large` | With `--quick`, also copy state files over 1 GiB. By default they are skipped and listed in the snapshot manifest, so a large `state.db` doesn't fill the disk. Use the full backup to capture it. |
 | `-k`, `--keep <N>` | After a full backup, delete older `hermes-backup-*.zip` files in the output directory beyond the newest N (default 3; `0` keeps everything). Custom-named zips are never touched. |
 | `--routines-paused` | Every scheduled job in the archive is paused the way `hermes cron pause` pauses it (its first resume starts at its next run); this machine's own jobs keep running. Ends with `Routines paused: <count>`. The Hermes Cloud transfer (Desktop and `hermes cloud transfer`) passes it, so a cloud agent never runs a routine this machine also runs, whatever version it is on. |
 
@@ -1235,6 +1236,7 @@ hermes backup                           # Full backup to ~/hermes-backup-*.zip
 hermes backup -o ~/backups/hermes.zip   # Full backup to specific path
 hermes backup --quick                   # Quick state-only snapshot
 hermes backup --quick --label "pre-upgrade"  # Quick snapshot with label
+hermes backup --quick --include-large   # Also copy state files over 1 GiB
 ```
 
 ## `hermes checkpoints`

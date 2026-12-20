@@ -603,8 +603,9 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             print(f"  {i:3}  {s['id']:<35} {s.get('file_count', 0):>5} {size_str:>10} {label}")
 
     def _snapshot_create(self, parts) -> None:
-        from hermes_cli.backup import create_quick_snapshot
-        snap_id = create_quick_snapshot(label=" ".join(parts[2:]) if len(parts) > 2 else None)
+        from hermes_cli.backup import QUICK_SNAPSHOT_MAX_FILE_SIZE, create_quick_snapshot
+        snap_id = create_quick_snapshot(label=" ".join(parts[2:]) if len(parts) > 2 else None,
+                                        max_file_size=QUICK_SNAPSHOT_MAX_FILE_SIZE)
         print(f"  {_t('snapshot.created', snapshot_id=snap_id)}" if snap_id
               else f"  {_t('snapshot.nothing_to_snapshot')}")
 
