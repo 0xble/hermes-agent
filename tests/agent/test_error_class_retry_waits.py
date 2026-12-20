@@ -220,7 +220,7 @@ def _drive_overloaded_primary(agent):
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
         patch("agent.turn_api_error.interruptible_backoff_sleep", side_effect=record),
-        patch("agent.turn_recovery.interruptible_backoff_sleep", side_effect=record),
+        patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", side_effect=record),
         patch("agent.agent_runtime_helpers.time.sleep"),
         patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
         patch("agent.auxiliary_client.resolve_provider_client", return_value=(fb_client, "claude-opus-5-5")),

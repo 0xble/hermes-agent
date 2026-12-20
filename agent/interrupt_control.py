@@ -64,8 +64,8 @@ def stamp_interrupt_result(agent, result: dict, interrupted: bool) -> None:
     """Copy the interrupt cause into the finalized result, including message-less system stops."""
     if not interrupted:
         return
-    if agent._interrupt_message:
-        result["interrupt_message"] = agent._interrupt_message
+    if message := getattr(agent, "_interrupt_message", None):
+        result["interrupt_message"] = message
     if issuer := interrupt_issuer(agent):
         result["interrupt_source"] = issuer
 

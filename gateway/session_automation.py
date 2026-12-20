@@ -770,10 +770,35 @@ def _identity_origin(descriptor):
     return _IDENTITY_ORIGINS.get(parts[0])
 
 
+GOAL_WAKE = 'goal-continuation'
+
+
+def goal_wake_round(request_id):
+    """``(is a /goal continuation wake, its goal round or None)``, read from the admission identity
+    ``route_wake_identity`` gave it (``[producer, route, '<round>:<nonce>']``). A wake admitted before
+    rounds were recorded carries a bare nonce and reads as round ``None``."""
+    try:
+        parts = json.loads(request_id) if isinstance(request_id, str) and request_id.startswith('[') else None
+    except ValueError:
+        return False, None
+    if not isinstance(parts, list) or len(parts) != 3 or parts[0] != GOAL_WAKE or not isinstance(parts[2], str):
+        return False, None
+    head, sep, _nonce = parts[2].partition(':')
+    return True, head if sep else None
+
+
+def queued_goal_wakes(rows, route):
+    """The route's still-queued /goal continuation rows (never a user's input or another producer's)."""
+    return [row for row in rows if row.status == 'queued' and row.principal_id == 'automation:' + route
+            and goal_wake_round(row.request_id) == (True, None)]
+
+
 def restore_origin(event, descriptor):
     """Re-name a restored automation event's producer from its row (``_identity_origin``): any other
     producer's row restores as ``None``. ``internal``, execution trust, stays as it is."""
     event.set_turn_origin(_identity_origin(descriptor))
+    if (key := goal_wake_round(descriptor.get("identity"))[1]):
+        event._goal_round = key
     return event
 
 
@@ -886,9 +911,10 @@ def restore_local_automation(authority, ref, row):
 
 
 async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, replay=None,
-                           goal_wait=None, check=None, unique_request=False, relay_topic=False):
+                           goal_wait=None, check=None, unique_request=False, relay_topic=False, coalesce=None):
     """Capture and commit within the existing ordered tracked admission reservation.
 
+    A matching queued row may serve a coalesced continuation. A wait needs its own atomic acknowledgement.
     ``replaces``: a queued automation row of the same session this input supersedes (a liveness
     tick carrying the output of the one still waiting). Its cancellation commits in this admission's
     own transaction, so neither lands without the other. ``fold``: ``replaces`` is a completion this
@@ -901,7 +927,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     import asyncio
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_runtime_workers import tracked_write
-    from persistence.authority.admissions import QueuedFold
+    from persistence.authority.admissions import GoalWaitAck, QueuedFold
     authority._require_admission_open()
     prepared, replaced = {}, []
     store = authority_persistence(authority)
@@ -946,6 +972,16 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             # (its output already ran) refuses the replacement. A folded completion must also still be the
             # queued tail but for the finishing process's ticks. An existing-only replay's gate refuses the
             # new write the store would otherwise make; the gate is bypassed only by an exact existing row.
+            epoch = getattr(event, '_stop_epoch', None)
+            if epoch is not None and authority.route_epoch(entry.session_key) != epoch:
+                raise AuthorityRefusal('stale_generation', field='route')
+            if coalesce is not None and not isinstance(goal_wait, GoalWaitAck):
+                waiting = next((r for r in store.admissions.list(session_id=sid)
+                                if r.status == 'queued' and coalesce(r)), None)
+                if waiting is not None:
+                    if replay is not None:
+                        replay.created = False
+                    return admission_row(waiting)
             owner_gate = authority.gate_refusal(check)
             existing_only = replay is not None and replay.existing_only
 
@@ -1234,7 +1270,7 @@ def route_wake_identity(runner, source, producer, request_id=None) -> str:
 
 
 async def admit_route_wake(runner, adapter, source, text, producer, metadata=None, *, event=None, request_id=None,
-                           replay=None, heartbeat_session_id=None, check=None):
+                           replay=None, heartbeat_session_id=None, check=None, coalesce=None, stop_epoch=None):
     """Compatibility boolean for producers whose adapter fallback is still supported. A producer that
     names its own ``request_id`` (a plugin card's id) gets the admission's replay dedupe and reads
     created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``. A heartbeat-form
@@ -1244,4 +1280,4 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     return await admit_route_wake_receipt(
         runner, adapter, source, text, producer, metadata, event=event,
         identity=route_wake_identity(runner, source, producer, request_id), replay=replay,
-        heartbeat_session_id=heartbeat_session_id, check=check) is not None
+        heartbeat_session_id=heartbeat_session_id, check=check, coalesce=coalesce, stop_epoch=stop_epoch) is not None

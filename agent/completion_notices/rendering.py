@@ -7,6 +7,9 @@ import time
 from dataclasses import dataclass
 from contextlib import suppress
 
+from agent.error_classifier_missing_model import names_missing_model
+from agent.subagents import config as delegate_tool_config
+
 # Shared with retention consumers: every process/delegation notice is framed by
 # PROCESS_NOTIFICATION_END, including the gateway's coalesced completion variant.
 PROCESS_NOTICE_OPEN = "[IMPORTANT: "
@@ -16,8 +19,6 @@ PROCESS_NOTICE_OPENERS = (PROCESS_NOTICE_OPEN, HEARTBEAT_NOTICE_OPEN, DELEGATION
 WATCH_STATUS_EVENT_TYPES = ("watch_disabled", "watch_overflow_tripped", "watch_overflow_released")
 GATEWAY_PROCESS_EVENT_TYPES = ("heartbeat", "watch_match", *WATCH_STATUS_EVENT_TYPES, "async_delegation")
 PROCESS_NOTIFICATION_EVENT_TYPES = ("completion", *GATEWAY_PROCESS_EVENT_TYPES)
-
-from agent.subagents import config as delegate_tool_config
 
 
 def _cut_is_user_stop(reason) -> bool:
@@ -58,28 +59,35 @@ class ProcessNotificationBatch:
 
     def _live(self, registry) -> list:
         return [(event, text) for event, text in self.notifications
-                if not registry.is_completion_consumed(event.get("session_id", ""))]
+                if event.get("type", "completion") != "completion"
+                or not registry.is_completion_consumed(event.get("session_id", ""))]
 
     def render(self, registry) -> str | None:
-        messages = [text for _event, text in self._live(registry)]
+        live = self._live(registry)
+        messages = [text for _event, text in live]
         if not messages:
             return None
         if len(messages) == 1:
             return messages[0]
+        if any(event.get("type", "completion") != "completion" for event, _ in live):
+            return "\n\n".join(messages)
         header = (f"{PROCESS_NOTICE_OPEN}{len(messages)} background processes completed. "
                   "Treat these results as one batch and give one consolidated response; "
                   "preserve failures and actionable results.]")
         return "\n\n".join((header, *messages))
 
     def display_text(self, registry) -> str:
-        return process_completion_display_text([event for event, _text in self._live(registry)])
+        events = [event for event, _text in self._live(registry)]
+        if any(event.get("type", "completion") != "completion" for event in events):
+            return f"{len(events)} background results"
+        return process_completion_display_text(events)
 
 
 def group_process_notifications(notifications):
-    """Group consecutive completions only; watches and delegations are barriers."""
+    """One result batch per drain; liveness ticks retain their own presentation."""
     batch = []
     for event, text in notifications:
-        if event.get("type", "completion") == "completion":
+        if event.get("type", "completion") in ("completion", "async_delegation", "watch_match", "watch_disabled"):
             batch.append((event, text))
         else:
             if batch:
@@ -123,21 +131,6 @@ def _format_age(seconds: float) -> str:
     return f"{h}h" + (f"{m}m" if m else "")
 
 
-def _model_not_found_patterns() -> list[str]:
-    """Model-not-found phrases from ``agent.error_classifier`` (the failover path's
-    own list, so nothing drifts); a minimal built-in set if the import fails.
-
-    Imported from ``agent.error_classifier`` so the batch renderer applies the SAME classification the
-    failover path consumes — no hand-copied pattern list to drift. Fails open to a minimal built-in set so a
-    classifier import problem never hides the per-task blocks. See #97667.
-    """
-    try:
-        from agent.error_classifier import _MODEL_NOT_FOUND_PATTERNS
-        return list(_MODEL_NOT_FOUND_PATTERNS)
-    except Exception:
-        return ["is not a valid model", "model not found", "model_not_found"]
-
-
 def _delegation_config() -> dict:
     """Active delegation config; ``{}`` on any error."""
     try:
@@ -146,7 +139,7 @@ def _delegation_config() -> dict:
         return {}
 
 
-def _rejected_by_model(result, model, patterns) -> bool:
+def _rejected_by_model(result, model) -> bool:
     """One result whose own failure text names the configured model with a
     model-not-found phrase. A task that finished normally (``exit_reason ==
     "completed"``) returned its own answer, not a provider error: a summary that
@@ -155,7 +148,7 @@ def _rejected_by_model(result, model, patterns) -> bool:
     if result.get("exit_reason") == "completed":
         return False
     text = " ".join(str(x) for x in (result.get("error"), result.get("summary")) if x).lower()
-    return model in text and any(p in text for p in patterns)
+    return model in text and names_missing_model(text)
 
 
 def _delegation_model_rejections(results, config) -> int:
@@ -165,8 +158,7 @@ def _delegation_model_rejections(results, config) -> int:
     model = str((config or {}).get("model") or "").lower()
     if not model:
         return 0
-    patterns = _model_not_found_patterns()
-    return sum(_rejected_by_model(r, model, patterns) for r in results or [])
+    return sum(_rejected_by_model(r, model) for r in results or [])
 
 
 def _delegation_model_not_found(results, config) -> bool:

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from run_agent import AIAgent
-from agent.turn_recovery import abort_turn_on_interrupt
+from agent.turn_interrupt_exit import abort_turn_on_interrupt
 from tests.agent.test_run_agent import _make_tool_defs
 
 

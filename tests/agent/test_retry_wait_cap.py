@@ -52,7 +52,7 @@ def _drive(agent, retry_after: str, status: int = 429):
     # module's reference; patch both so any wait at all is recorded.
     with (
         patch("agent.turn_api_error.interruptible_backoff_sleep", side_effect=_fake_sleep),
-        patch("agent.turn_recovery.interruptible_backoff_sleep", side_effect=_fake_sleep),
+        patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", side_effect=_fake_sleep),
     ):
         result = agent.run_conversation("hello")
     return result, calls, sleeps
