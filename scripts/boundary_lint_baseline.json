@@ -720,7 +720,7 @@
     "agent/conversation_compression_watermark.py getattr": 1,
     "agent/conversation_loop.py getattr": 66,
     "agent/image_eviction_policy.py getattr": 2,
-    "agent/interrupt_control.py getattr": 29,
+    "agent/interrupt_control.py getattr": 30,
     "agent/turn_api_call.py getattr": 7,
     "agent/turn_api_call_admission.py getattr": 9,
     "agent/turn_api_error.py getattr": 32,

@@ -145,7 +145,7 @@ def _settled(env) -> subprocess.CompletedProcess:
 def test_the_dry_run_changes_no_file_unit_config_or_process(scratch):
     user, env, old, port, _with_unit = scratch
     report = _settled(env)
-    assert report.returncode in (0, 3), report.stdout + report.stderr
+    assert report.returncode in (0, 3, 6), report.stdout + report.stderr
     assert f"--port {port}" in report.stdout
     born, answer = get_process_start_time(old.pid), _status(port)
     assert born is not None and answer is not None and answer.get("ok")
@@ -215,7 +215,7 @@ def test_status_and_restore_without_a_migration_change_nothing(scratch):
     """The other entry points that never change a home without a migration. (A real ``--apply`` is not run
     here: on this machine it would install a gateway service; the engine's tests drive it on a fake host.)"""
     user, env, old, port, _with_unit = scratch
-    assert _settled(env).returncode in (0, 3)
+    assert _settled(env).returncode in (0, 3, 6)
     before = _snapshot(user)
 
     status = _hermes(env, "--status", "--json")

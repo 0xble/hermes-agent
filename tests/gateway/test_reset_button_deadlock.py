@@ -90,6 +90,12 @@ async def test_new_session_reset_hook_has_distinct_transition_ids(monkeypatch):
     monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook",
                         lambda name, **kwargs: calls.append((name, kwargs)) or [])
     runner = _make_runner_with_cached_agent(lambda: None)
+    session_key = runner.session_store._generate_session_key.return_value
+    runner.session_store._entries[session_key] = SessionEntry(
+        session_key=session_key, session_id="sess-old",
+        created_at=datetime.now(), updated_at=datetime.now(),
+        platform=Platform.TELEGRAM, chat_type="dm",
+    )
     try:
         await runner._handle_reset_command(_make_event("/new"))
     finally:

@@ -122,6 +122,7 @@ def test_cli_queued_goal_respects_pause_and_does_not_swallow_matching_user_text(
     viewer = cli.cli
     viewer._pending_input = queue.Queue()
     viewer._last_assistant_response_text = lambda: "not finished"
+    viewer._last_turn_result = {"final_response": "not finished", "completed": True}
     mgr = viewer._get_goal_manager()
     mgr.set("finish the report")
     other = goals.GoalManager(viewer.session_id)

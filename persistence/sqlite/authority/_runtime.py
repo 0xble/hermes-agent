@@ -298,6 +298,19 @@ def _linked_worker_execution(conn, session_id, generation, owner_epoch, statuses
     return rows
 
 
+def _linked_worker_admission(conn, session_id, generation, owner_epoch, statuses):
+    """Compatibility view for callers that still expect one admission row.
+
+    Grouped executions use ``_linked_worker_execution`` and return every member. Older
+    read-only callers retain the former single-row contract while the same conflict
+    check remains enforced.
+    """
+    rows = _linked_worker_execution(conn, session_id, generation, owner_epoch, statuses)
+    if len(rows) > 1:
+        raise AuthorityRefusal('admission_conflict')
+    return rows[0] if rows else None
+
+
 def _secret_digest(secret):
     _text(secret)
     return hashlib.sha256(secret.encode('utf-8')).hexdigest()
