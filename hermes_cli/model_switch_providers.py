@@ -14,6 +14,7 @@ import threading as _threading
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 from agent.command_token_source import build_command_token_provider, materialize_probe_api_key
+from hermes_cli.model_alias_runtime import user_alias_table
 from hermes_cli.providers import custom_provider_aliases, custom_provider_slug, get_label
 from utils import base_url_host_matches, same_base_url_origin
 
@@ -1629,30 +1630,6 @@ def _extra_headers_from_config(entry: Any) -> dict[str, str]:
         return {}
     from hermes_cli.config import normalize_extra_headers
     return normalize_extra_headers(entry.get("extra_headers"))
-
-
-def user_alias_table(cfg: Any, reserved: Any = ()) -> dict[str, tuple[str, Any]]:
-    """``{lowercased name: (section, raw entry)}`` for the user's direct aliases, in the ONE precedence
-    every reader uses (``model_switch._load_direct_aliases`` for the live pick, ``alias_credential_on_disk``
-    for persistence): a ``model_aliases`` entry with a ``model`` overrides a *reserved* (built-in) name and
-    a case-variant spelling listed before it; a ``model.aliases`` entry fills only a name nothing claimed
-    yet, its first spelling winning. ``section`` is ``"model_aliases"`` or ``"model.aliases"``."""
-    table: dict[str, tuple[str, Any]] = {}
-    if not isinstance(cfg, dict):
-        return table
-    top = cfg.get("model_aliases")
-    for name, entry in (top.items() if isinstance(top, dict) else ()):
-        if isinstance(entry, dict) and entry.get("model", ""):
-            table[str(name).strip().lower()] = ("model_aliases", entry)
-    model_cfg = cfg.get("model")
-    nested = model_cfg.get("aliases") if isinstance(model_cfg, dict) else None
-    for name, value in (nested.items() if isinstance(nested, dict) else ()):
-        key = str(name).strip().lower()
-        if key and key not in table and key not in reserved and (
-                (isinstance(value, dict) and str(value.get("model") or "").strip())
-                or (isinstance(value, str) and value.strip())):
-            table[key] = ("model.aliases", value)
-    return table
 
 
 def named_alias_needs_custom_route(target: str, base_url: str, credential: dict[str, str]) -> bool:

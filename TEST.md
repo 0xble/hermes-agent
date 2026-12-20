@@ -1,6 +1,6 @@
-# Gateway acceptance tests
+# Hermes acceptance tests
 
-## Goal turns, model choices and compacted history
+## Goal turns and compacted history
 
 Run in a clean checkout with a test environment. The local gateway journey
 requires Linux. The other cases also run on macOS. Use the repository test
@@ -11,17 +11,37 @@ HERMES_PYTHON="$PWD/.venv/bin/python" HERMES_TEST_WORKERS=2 \
   scripts/run_tests.sh tests/gateway/test_goal_single_pending_continuation.py \
   tests/gateway/test_goal_continuation_idle_admission.py \
   tests/gateway/test_telegram_goal_human_priority.py \
-  tests/hermes_cli/test_model_alias_migration.py \
   tests/gateway/test_compacted_history_housekeeping.py
 ```
 
 Check that a burst of prompts leaves 1 goal continuation, that a human can
 still go first and that an idle turn waits before waking once. The journey
-advances only the test gateway's goal clock. Replaying a model migration
-must preserve saved choices. The housekeeping tests use disposable stores
-to check backup identity, pins, interrupted work and search results.
+advances only the test gateway's goal clock. The housekeeping tests use
+disposable stores to check backup identity, pins, interrupted work and search
+results.
 
-## Reaction turns
+## Saved model choices
+
+In the candidate checkout, set `HERMES_PYTHON` to the test interpreter. These
+checks use temporary profiles, synthetic jobs and a local routing database.
+They need no credentials, network, gateway or real profile.
+
+```sh
+scripts/run_tests.sh tests/hermes_cli/test_model_alias_migration.py \
+  tests/hermes_cli/test_model_alias_db_migration.py \
+  tests/hermes_cli/test_config_migration_transaction.py
+```
+
+Exercise `python -m hermes_cli.config_migrations_model_aliases --home DIR`
+on a temporary profile with a legacy `model.attended` route, a different
+explicit `attended` alias, a cron job pinned to `@attended` and a custom
+fallback list. First append `--dry-run` and check that no input changed.
+Applying the migration should remove automatic switching, keep the explicit
+alias and ordered chain, and store the bare job alias. A second run should
+report no changes. The job and a saved topic should resolve the explicit
+alias through the native scheduler and gateway without making a model call.
+
+## Reaction turn acceptance test
 
 Run from the candidate's linked worktree with its existing `.venv`. This test needs neither model credentials nor a live gateway. It uses a Telegram adapter with a local, in-memory transport and never sends to Telegram or Slack.
 

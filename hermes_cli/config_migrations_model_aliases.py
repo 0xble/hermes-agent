@@ -1,4 +1,4 @@
-"""Retire fork preset authoring in favour of upstream aliases and model_map.
+"""Translate legacy model references without choosing routes for the profile.
 
 The public module command supports a read-only dry run against a selected home.
 The config registry uses the same transformation during an authorized update.
@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 import re
 from typing import Any
+
+from hermes_cli.model_alias_runtime import user_alias_table
 
 _REFERENCE = re.compile(r"\A@([A-Za-z0-9_-]+)\Z")
 _ALIAS_FIELDS = ("model", "provider", "base_url", "api_key", "key_env", "reasoning_effort", "service_tier")
@@ -45,7 +47,11 @@ def rewrite_references(value: Any, aliases: dict, changes: list[str], path: str 
         else:
             result[key] = rewrite_references(item, aliases, changes, here)
     if any(isinstance(value.get(k), str) and _REFERENCE.fullmatch(value[k]) for k in ("model", "default")):
-        for key in ("provider", "base_url", "api_key", "api_mode"):
+        # Nested model.aliases can inherit model.provider, including aliases
+        # other than the selected default. A stored job has no such readers.
+        if path != "model" or not value.get("aliases"):
+            result.pop("provider", None)
+        for key in ("base_url", "api_key", "api_mode"):
             result.pop(key, None)
     # Topic roles already store a bare name. Promote old expanded overrides into that same owner.
     override = value.get("model_override")
@@ -58,6 +64,11 @@ def rewrite_references(value: Any, aliases: dict, changes: list[str], path: str 
     return result
 
 
+def _alias_routes(cfg: dict) -> dict:
+    """Use the runtime's case and section precedence, preserving each raw route."""
+    return {key: entry for key, (_, entry) in user_alias_table(cfg).items()}
+
+
 def _migrate_aliases(cfg: dict, changes: list[str]) -> dict:
     presets = cfg.pop("model_presets", {}) or {}
     # Only attach model_aliases once a route lands in it, so a config with nothing to retire is never rewritten.
@@ -65,25 +76,40 @@ def _migrate_aliases(cfg: dict, changes: list[str]) -> dict:
     aliases = {} if aliases is None else aliases
     if not isinstance(aliases, dict) or not isinstance(presets, dict):
         raise ValueError("model_aliases and the retiring model_presets must be mappings")
+    existing = _alias_routes(cfg)
     for name, entry in presets.items():
         name = name.strip().lower()
         if not isinstance(entry, dict) or not entry.get("model"):
             raise ValueError(f"model_presets.{name} has no model")
         route = {k: copy.deepcopy(entry[k]) for k in _ALIAS_FIELDS if k in entry}
-        if name in aliases and any(aliases[name].get(k) != route.get(k) for k in ("provider", "model")):
-            raise ValueError(f"model_aliases.{name} conflicts with the retiring preset")
-        aliases[name] = {**route, **aliases.get(name, {})}
+        if name in existing:
+            current = existing[name]
+            if not isinstance(current, dict) or any(current.get(k) != route.get(k) for k in ("provider", "model")):
+                raise ValueError(f"model_aliases.{name} conflicts with the retiring preset")
+            changes.append(f"model_presets.{name}: kept existing alias")
+            continue
+        aliases[name] = existing[name] = route
         changes.append(f"model_presets.{name} -> model_aliases.{name}")
-    model = cfg.get("model") or {}
-    attended = model.get("attended") if isinstance(model, dict) else None
-    if isinstance(attended, dict) and attended.get("model") and "attended" not in aliases:
-        aliases["attended"] = {k: copy.deepcopy(attended[k]) for k in _ALIAS_FIELDS if k in attended}
-        changes.append("model.attended -> model_aliases.attended (stored references)")
+    model = cfg.get("model")
+    if isinstance(model, dict):
+        # Old topic and cron pins can live outside this document. Keep their route
+        # as a plain alias once, without overriding a newer explicit definition.
+        if "attended" in model:
+            attended = model.pop("attended")
+            if isinstance(attended, dict) and attended.get("model") and "attended" not in existing:
+                aliases["attended"] = {k: attended[k] for k in _ALIAS_FIELDS if k in attended}
+                changes.append("model.attended -> model_aliases.attended (stored references)")
+            else:
+                changes.append("model.attended: removed automatic switching")
+        for key in ("idle_revert_minutes", "compact_before_switch_tokens"):
+            if key in model:
+                del model[key]
+                changes.append(f"model.{key}: removed automatic switching")
     return aliases
 
 
 def _migrate_delegation(delegation: dict, changes: list[str]) -> bool:
-    retired = False
+    retired = "model_preset" in delegation
     for key in ("by_parent", "inherit_parent_aliases"):
         if key in delegation:
             delegation.pop(key)
@@ -92,8 +118,14 @@ def _migrate_delegation(delegation: dict, changes: list[str]) -> bool:
     if delegation.get("subagents"):
         raise ValueError("Named custom subagents need explicit model_map descriptions before migration")
     delegation.pop("subagents", None)
-    if delegation.pop("model_preset", None):
-        retired = True
+    # A current selection wins. Otherwise rewrite_references translates the
+    # original preset into the same bare alias the default backend resolves.
+    if "model_preset" in delegation:
+        if str(delegation.get("model") or "").strip() or not str(delegation["model_preset"] or "").strip():
+            del delegation["model_preset"]
+            changes.append("delegation.model_preset: removed unused preset")
+        else:
+            delegation.pop("model", None)
     return retired
 
 
@@ -107,23 +139,16 @@ def migrate_document(config: dict) -> tuple[dict, list[str]]:
     retired = _migrate_delegation(delegation, changes)
     if delegation or retired:
         cfg["delegation"] = delegation
-    if retired:
-        from hermes_cli.config_migrations_delegation_roles import install_role_routes
-        install_role_routes(cfg, aliases, changes)
-    elif delegation.get("backend") == "model_map":
-        from hermes_cli.config_migrations_delegation_roles import install_cron_fallbacks
-        install_cron_fallbacks(cfg, changes)
-    from hermes_cli.config_migrations_delegation_roles import retire_opus_review_fallbacks
-    retire_opus_review_fallbacks(cfg, changes)
     if aliases:
         cfg["model_aliases"] = aliases
-    settings = delegation.get("backends", {}).get("model_map", {})
-    for option in settings.get("options", []):
-        alias = aliases.get(option.get("model"))
-        if isinstance(alias, dict) and option.get("provider") != alias.get("provider"):
-            option["provider"] = alias["provider"]
-            changes.append(f"model_map.{option.get('name')}: provider follows model_aliases")
-    cfg = rewrite_references(cfg, aliases, changes)
+    cfg = rewrite_references(cfg, _alias_routes(cfg), changes)
+    settings = (cfg.get("delegation") or {}).get("backends", {}).get("model_map", {})
+    if retired and settings.get("options"):
+        from hermes_cli.config_value_checks import _validate_model_map_options
+        issues = []
+        _validate_model_map_options(settings["options"], issues, "delegation.backends.model_map", cfg)
+        changes.extend(f"delegation: your model_map is kept as written, but {issue.message}. {issue.hint}"
+                       for issue in issues)
     return cfg, changes
 
 
@@ -160,7 +185,7 @@ def migrate_model_aliases(config: dict, results: dict, quiet: bool) -> None:
     after, changes = migrate_document(config)
     if _PLAN_INPUTS.get() is None and _local_files_allowed():
         home = Path(get_hermes_home())
-        aliases = after.get("model_aliases", {})
+        aliases = _alias_routes(after)
         # Stored routes are part of this step. Deferred effects are best effort, so
         # deferring this write could advance the stamp past a failed migration.
         # migrate_stores validates every document before its first idempotent write.
@@ -171,7 +196,7 @@ def migrate_model_aliases(config: dict, results: dict, quiet: bool) -> None:
         _keep()
     results["config_added"].extend(changes)
     if changes and not quiet:
-        _print("  Migrated fork presets to upstream model_aliases and advanced-delegation model_map.")
+        _print("  Migrated legacy model settings to native aliases.")
 
 
 def main(argv=None) -> int:
@@ -187,7 +212,7 @@ def main(argv=None) -> int:
         path = args.home / "config.yaml"
         before = read_config_doc(path) or {}
         after, changes = migrate_document(before)
-        changes += migrate_stores(args.home, after.get("model_aliases", {}), dry_run=args.dry_run)
+        changes += migrate_stores(args.home, _alias_routes(after), dry_run=args.dry_run)
         if not args.dry_run and before != after:
             atomic_config_replace(path, after)
         print("DRY RUN" if args.dry_run else "APPLIED")
