@@ -26,6 +26,7 @@ def runtime(tmp_path, monkeypatch):
     runner = SimpleNamespace(persistence=db, _resolve_profile_home_for_source=lambda _: tmp_path,
                              _session_key_for_source=lambda s: "old-key" if s.thread_id == "17" else "next-key",
                              _delivery_adapter_for=lambda _: adapter,
+                             _plugin_injection_authorized=lambda *args, **kwargs: True,
                              session_store=SimpleNamespace(peek_session_id=lambda key: "old" if key == "old-key" else "next"))
     state = {"generation": "gen", "phase": "pending", "session_id": "old", "session_key": "old-key",
              "target": "", "handoffs": {}, "reason": "Current work is finished."}
@@ -709,6 +710,30 @@ async def test_unresolved_legacy_handoff_never_implies_delivery(runtime, monkeyp
         await work.prepare(r.runner, r.source, r.state)
     move.assert_not_awaited()
     assert not mailbox.published and not mailbox.reads and not handoff["moved"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_context_handoff_needs_reconciliation(runtime, monkeypatch, mailbox):
+    r = runtime
+    item = {"id": "context:next", "kind": "context", "record": {"summary": "old"}}
+    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
+    handoff = {"item": item, "destination": dest, "moved": False,
+               "receipt_id": "legacy-receipt", "address": "hermes:default/next"}
+    r.state["handoffs"][item["id"]] = handoff
+    with pytest.raises(RuntimeError, match="legacy context handoff"):
+        await work.prepare(r.runner, r.source, r.state)
+    assert not mailbox.published and not mailbox.reads
+
+
+@pytest.mark.asyncio
+async def test_partial_receipt_is_pending_not_a_failed_retirement(runtime, monkeypatch, tmp_path):
+    r = runtime
+    r.runner._resolve_profile_home_for_source = lambda _: tmp_path
+    root = tmp_path / "session-relay"
+    root.joinpath("receipts").mkdir(parents=True)
+    rid = "partial-receipt"
+    root.joinpath("receipts", f"{rid}.json").write_text("{")
+    assert await work.read_receipt(r.runner, r.source, rid, 0) is None
 
 
 @pytest.mark.asyncio

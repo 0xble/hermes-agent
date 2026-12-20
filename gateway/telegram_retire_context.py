@@ -60,7 +60,7 @@ def handoff_reference(source, state, item):
         "handoff_generation": state.get("handoff_generation", state["generation"]),
         "source_session": state["session_id"], "sha256": definition_digest(item),
     }
-    return ("Topic handoff\nHermes will move the existing route once delivery is verified. "
+    return ("Topic handoff\nHermes will move the existing responsibility once delivery is verified. "
             "No new run or reply is requested. The original limits still apply. "
             "The saved item is in this profile's state_meta[state_key].handoffs[item_id].item. "
             "Check the handoff generation and gateway.telegram_retire_context.definition_digest(item) "

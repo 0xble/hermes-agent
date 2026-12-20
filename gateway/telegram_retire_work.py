@@ -45,7 +45,7 @@ def note_id(key, text):
 def _read_json(path):
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
         return None
 
 
@@ -72,6 +72,9 @@ def _publish(root, request):
 
 
 async def publish_note(runner, source, request):
+    if not runner._plugin_injection_authorized(source, plugin_id="session-relay",
+                                               target="Telegram DM topic"):
+        raise RuntimeError("session-relay plugin is unavailable or gateway injection is disabled")
     await asyncio.to_thread(_publish, mailbox_root(runner, source), request)
 
 
@@ -197,6 +200,8 @@ async def receipt(runner, source, state, item, dest):
     handoff = state.get("handoffs", {}).get(item["id"], {})
     if item["kind"] == "context":
         if handoff.get("receipt_id"):
+            if handoff.get("transport") != "session-relay-mailbox":
+                raise RuntimeError(f"Unresolved legacy context handoff needs reconciliation: {item['id']}")
             return await confirm_receipt(runner, source, state, handoff, dest)
         await _verify_destination(runner, source, dest)
         body = ("📨 Topic merged\nThe retired topic's lasting subject now lives here. "
@@ -218,7 +223,8 @@ async def receipt(runner, source, state, item, dest):
     # Persist before the bounded wait, including when the read fails or the turn is
     # interrupted. Recovery must read this receipt, not send the handoff again.
     handoff = state.setdefault("handoffs", {}).setdefault(item["id"], {"item": item, "moved": False})
-    handoff.update(receipt_id=receipt_id, address=target, destination=dest)
+    handoff.update(receipt_id=receipt_id, address=target, destination=dest,
+                   transport="session-relay-mailbox")
     await save(runner, source, state)
     return await confirm_receipt(runner, source, state, handoff, dest)
 
