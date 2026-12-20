@@ -74,6 +74,32 @@ def test_swap_after_lstat_cannot_chmod_replacement_target(tmp_path, monkeypatch)
     assert stat.S_IMODE(target.stat().st_mode) == 0o666
 
 
+def test_sidecar_unlinked_before_the_pin_is_skipped(tmp_path, monkeypatch):
+    """SQLite's last holder can unlink -shm between the lstat() and the O_PATH pin; that sidecar is gone, not a
+    failure, so a concurrent opener must not raise ENOENT out of the 0600 tightening (#68805 race). The O_PATH branch
+    is forced so the pin itself is exercised on every platform."""
+    db_path = tmp_path / "state.db"
+    db_path.write_bytes(b"regular")
+    shm = tmp_path / "state.db-shm"
+    shm.write_bytes(b"shm")
+    unlinked = []
+    real_open = os.open
+
+    def unlink_then_open(path, *args, **kwargs):
+        if not unlinked and Path(path) == shm:
+            unlinked.append(path)
+            shm.unlink()
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "O_PATH", getattr(os, "O_PATH", 0), raising=False)
+    monkeypatch.setattr(os, "open", unlink_then_open)
+    _secure_state_db_files(db_path)
+
+    assert unlinked
+    assert not shm.exists()
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+
 @pytest.mark.parametrize("foreign", ["link", "target"])
 def test_main_db_link_owned_by_another_user_fails_closed(tmp_path, monkeypatch, foreign):
     """A state.db link counts as the operator's only when the link and its target are both this user's; either end
