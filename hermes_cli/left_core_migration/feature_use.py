@@ -17,11 +17,9 @@ logger = logging.getLogger(__name__)
 
 
 def advanced_delegation_in_use(home: Path, *, process_env: bool = False) -> bool:
-    """The migrated backend, or fork routes an update has not converted yet."""
+    """Only a selected plugin backend requires installation. Legacy presets become aliases."""
     delegation = _read_config(home).get("delegation")
-    return isinstance(delegation, dict) and (
-        delegation.get("backend") in {"model_map", "profile_routes"}
-        or any(key in delegation for key in ("model_preset", "by_parent", "subagents")))
+    return isinstance(delegation, dict) and delegation.get("backend") in {"model_map", "profile_routes"}
 
 
 def spotify_in_use(home: Path, *, process_env: bool = False) -> bool:

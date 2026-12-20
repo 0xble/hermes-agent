@@ -14,23 +14,18 @@ own lifecycle, routing schema, effort, tier and actual-route result reporting.
 The general parent map and uncensored-parent exception are fully retired.
 
 Migration: `python -m hermes_cli.config_migrations_model_aliases --home HOME --dry-run`,
-then without `--dry-run`. Automatic config migration v54 shares the transformation.
+then without `--dry-run`. Automatic config migration v58 shares the transformation.
 It rewrites cron/jobs.json, the legacy sessions JSON mirror and authoritative
 gateway_routing topic rows in the selected home's state.db. Dry run opens an
 existing selected database read-only without initializing it. Apply uses the native
 SessionDB writer guard and one transaction, comparing original routing rows so a
 concurrent edit aborts rather than being overwritten. Transcripts are untouched.
-No live state.db was opened during preparation. Isolated database proof uses
-newly created topic rows.
 
-The migration installs the decided worker, explorer and coder options, enables
-advanced-delegation, and leaves 5 Claude options commented until the proxy protects
-Brian's 25% reserve. The existing update/startup plugin migration installs the
-official Advanced Delegation plugin when legacy routing or the migrated backend
-requires it. A later explicit plugin removal remains respected. The supplied
-custom proxy IDs and fallback IDs are preserved. The shared proxy's API-key pool
-and the user's stated free-credit and auto-top-up policy remain an external
-billing-state limitation, not something this migration changes or can prove.
+An old `delegation.model_preset` becomes a bare alias when no current model
+is selected. Migration preserves the configured backend, model map, providers
+and fallback order. It never creates role defaults or chooses a review model.
+The update/startup plugin migration installs Advanced Delegation only for a
+selected `model_map` or `profile_routes` backend. An explicit removal still wins.
 
 Retire this seam when upstream persists and resolves alias names at all these
 boundaries. Contract tests: tests/hermes_cli/test_model_alias_migration.py and
@@ -64,7 +59,11 @@ reasoning overrides take precedence over the alias effort and model defaults.
 Automatic activity-based switching is retired. Legacy activity, route and pin
 fields round-trip in stored sessions without affecting model selection.
 Previously saved picks with no deadline remain until changed or reset.
-An existing alias named `attended` remains a manual choice.
+Saved topic roles and scheduled jobs can explicitly select `attended`, including
+meeting preparation. These references live outside the config file. Migration
+preserves an existing alias or converts a legacy `model.attended` route once,
+then removes the automatic controls. Retire the alias only after moving its
+stored consumers and their authoring instructions to another explicit choice.
 
 Without slash-admin gating, the restricted env path for `/model reset --all`
 accepts a human DM principal listed in the platform or gateway env allowlist.

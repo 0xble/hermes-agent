@@ -14,6 +14,7 @@ A counterexample a reviewer finds joins ``_SHAPES`` / ``_spellings`` / ``known``
 
 from __future__ import annotations
 
+from functools import cache
 import os
 import random
 import stat
@@ -175,7 +176,7 @@ def test_every_plugin_list_reader_gives_the_loaders_verdict(
     import hermes_constants
     import hermes_yaml as yaml
     from hermes_cli import plugins as plugins_mod
-    from hermes_cli import plugins_discovery
+    from hermes_cli import plugins_cmd, plugins_discovery
     from hermes_cli.left_core_migration import LEFT_CORE
     from hermes_cli.plugin_catalog import entry_from_mapping
     from hermes_cli.plugin_identity import one_bundled_walk
@@ -194,6 +195,17 @@ def test_every_plugin_list_reader_gives_the_loaders_verdict(
         return real_scan(directory, source, prefix=prefix, depth=depth, skip_names=skip_names)
 
     monkeypatch.setattr(plugins_discovery, "scan_directory", _cached_bundled_scan)
+
+    # The CLI walks the same immutable bundle separately to resolve exact keys.
+    # Read each bundled manifest once per plugin. Rescan every generated user tree.
+    read_info = plugins_cmd._read_manifest_info
+    bundled_info = cache(read_info)
+
+    def _manifest_info(d, prefix):
+        read = bundled_info if d.is_relative_to(bundled_root) else read_info
+        return read(d, prefix)
+
+    monkeypatch.setattr(plugins_cmd, "_read_manifest_info", _manifest_info)
 
     row = next((f for f in LEFT_CORE if f.plugin == plugin), None)
     entry = entry_from_mapping({"name": plugin, "repo": "https://github.com/NousResearch/hermes-official-plugins",
