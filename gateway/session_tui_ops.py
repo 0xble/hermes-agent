@@ -309,7 +309,7 @@ async def rollback(connection, ref, params, *, kind):
     taken = []
     result = await asyncio.to_thread(run)
     if kind == 'restore' and result.get('success') and not file_path:
-        result['history_removed'] = await _rewind_last_turn(connection, ref, taken[0] if taken else None)
+        result['history_removed'] = await _rewind_last_turn(connection, ref, live, taken[0] if taken else None)
     return result
 
 
@@ -348,15 +348,19 @@ def _fit_frame(text, budget):
     return ''.join(kept).removesuffix('\n')
 
 
-async def _rewind_last_turn(connection, ref, taken=None):
+async def _rewind_last_turn(connection, ref, live, taken=None):
     """Drop the newest user turn and everything after it (main's full ``/rollback`` restore) via the
     owner's revision-fenced ``rewind`` mutation; 0 when the transcript has no user turn, or when that turn
-    ended before the checkpoint taken at ``taken`` (``/undo`` already removed the turn that made it)."""
+    ended before the checkpoint taken at ``taken`` (``/undo`` already removed the turn that made it).
+    *live* is the entry authorize returned: the worker reads storage through it, never the live map."""
     authority = connection.authority
     from session_rules.turns import user_originated_turn_view
-    from gateway.session_local_recovery import local_history
+    from gateway.session_local_recovery import local_history, transcript_target
+
+    def read():
+        return local_history(authority, ref, target=transcript_target(authority, ref, live))
     from agent.checkpoints.undo_hint import rollback_rewinds_newest_turn
-    rows = [row for row in await asyncio.to_thread(local_history, authority, ref) if not row.get('archived')]
+    rows = [row for row in await asyncio.to_thread(read) if not row.get('archived')]
     users = [i for i, row in enumerate(rows) if isinstance(row.get('row_id'), int)
              and user_originated_turn_view(row) is not None]
     if not users or not rollback_rewinds_newest_turn(rows, users, taken):

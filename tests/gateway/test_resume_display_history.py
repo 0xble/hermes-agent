@@ -267,6 +267,31 @@ async def test_a_worker_read_after_idle_retirement_answers_without_resurrecting(
 
 
 @pytest.mark.asyncio
+async def test_a_rollback_restore_rewind_read_after_idle_retirement_answers(tmp_path, monkeypatch):
+    """A whole-tree ``/rollback`` restore reads the transcript in a worker to pick the turn it rewinds.
+    Retirement landing after the authorize leaves that read on the authorized entry: it still finds the
+    newest user turn, and the entry stays retired."""
+    from gateway import session_mutations, session_tui_ops
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_retirement import retire_idle
+    authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    _append(authority.persistence, physical, 'QUESTION', 'ANSWER')
+    live = authority.sessions[ref.session_id]
+    assert await retire_idle(authority, ref.session_id, live, physical)
+    rewound = []
+
+    async def record_rewind(authority_, actor_, ref_, request):
+        rewound.append(request['payload']['target_message_id'])
+        return {'rewound_count': 2}
+    monkeypatch.setattr(session_mutations, 'mutate_session', record_rewind)
+    conn = AuthorityConnection(authority, object(), {'user_id': 'owner'})
+    conn.actor = actor
+    assert await session_tui_ops._rewind_last_turn(conn, ref, live) == 2
+    assert rewound == [transcript_rows(authority.persistence, physical)[0]['id']]
+    assert ref.session_id not in authority.sessions
+
+
+@pytest.mark.asyncio
 async def test_a_delete_during_the_resume_prepare_answers_not_found(tmp_path, monkeypatch):
     """``attach`` awaits the lineage read between its authorize and the live-entry lookup: a delete committed
     by another connection in that window answers ``not_found``, never an internal error (review of #140971)."""
@@ -361,6 +386,7 @@ async def test_rollback_turn_rewind_never_targets_an_archived_turn(tmp_path, mon
         'session_id': ref.session_id, 'request_id': 'undo', 'operation': 'rewind',
         'expected_revision': handle.revision, 'expected_generation': handle.execution_generation,
         'payload': {'target_message_id': next(m['id'] for m in transcript_rows(db, tip) if m['content'] == 'TAIL_Q')}})
-    live = [m['content'] for m in transcript_rows(db, tip)]
-    assert await _rewind_last_turn(SimpleNamespace(authority=authority, actor=actor), ref) == 0
-    assert [m['content'] for m in transcript_rows(db, tip)] == live == [SUMMARY]
+    kept = [m['content'] for m in transcript_rows(db, tip)]
+    conn = SimpleNamespace(authority=authority, actor=actor)
+    assert await _rewind_last_turn(conn, ref, authority.sessions[ref.session_id]) == 0
+    assert [m['content'] for m in transcript_rows(db, tip)] == kept == [SUMMARY]
