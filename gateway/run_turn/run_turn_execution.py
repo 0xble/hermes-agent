@@ -18,6 +18,7 @@ from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
 from gateway.platforms.event import turn_origin_for_event
 from gateway.platform_registry import registered_trait
 from gateway.platforms.helpers import typing_metadata_for_turn
+from gateway.reply_delivery import settle_queued_local_reply
 from gateway.response_filters import display_kind_for_event, reply_expected_metadata
 from gateway.run_turn import (
     TurnContext, SessionSource, _NO_REASONING_OVERRIDE, _tool_call_logger,
@@ -702,11 +703,12 @@ class GatewayTurnExecutionMixin:
             from gateway.response_filters import reaction_answered
             if (reaction_answered(_delivery_result)
                     or self._silence_allowed_for_source(
-                        turn_ctx.source, silence_kind, turn_ctx.reply_expected, _delivery_result)):
+                        turn_ctx.source, silence_kind, _silence_reply_expected, _delivery_result)):
                 logger.info(
                     "Queued follow-up for session %s: suppressing intentional silence marker before continuing.",
                     session_key or "?",
                 )
+                _silent = True
                 first_response = ""
             else:
                 logger.warning(
@@ -715,6 +717,9 @@ class GatewayTurnExecutionMixin:
                 )
                 first_response = _unexpected_silence_reply()
                 _already_streamed = False
+        if turn_ctx.source.platform == Platform.LOCAL:
+            _silent, first_response = await settle_queued_local_reply(
+                self, turn_ctx, _delivery_result, first_response, result, _silent)
         await self._record_room_silence_decision(
             session_key, _delivery_result, _silent,
             display_kind=turn_ctx.persist_user_display_kind, reply_expected=turn_ctx.reply_expected)

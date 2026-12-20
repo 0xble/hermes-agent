@@ -49,6 +49,7 @@ def test_restart_manager_finds_real_foreign_state_db_holder(tmp_path):
         holder.wait(timeout=30)
 
     assert foreign_state_db_holders(db) == []
+
 @pytest.mark.parametrize("suffix", ["-wal", "-shm"])
 def test_restart_manager_finds_foreign_sqlite_sidecar_holder(tmp_path, suffix):
     """A foreign sidecar-only handle is still a holder of this SQLite resource family."""

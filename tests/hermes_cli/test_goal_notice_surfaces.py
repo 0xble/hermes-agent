@@ -66,7 +66,9 @@ def test_cli_barrier_lift_keeps_wake_and_cleanup(monkeypatch, enabled):
     manager = Mock()
     manager.is_parked.return_value = True
     manager.lifted_barrier_prompt.return_value = "Continue after wait"
-    manager.state = SimpleNamespace(waiting_since=123, created_at="instance")
+    manager.is_waiting.return_value = False
+    manager.session_id = "target"
+    manager.state = SimpleNamespace(waiting_since=123, created_at="instance", round=2)
     client = cli_loops_mixin.CLILoopsMixin()
     client._get_goal_manager = lambda: manager
     client._pending_input = queue.Queue()
@@ -75,7 +77,9 @@ def test_cli_barrier_lift_keeps_wake_and_cleanup(monkeypatch, enabled):
     with patch("cli._cprint") as output:
         client._maybe_resume_parked_goal()
     assert output.call_count == int(enabled)
-    assert client._pending_input.get_nowait() == "Continue after wait"
+    reminder = client._pending_input.get_nowait()
+    assert reminder == "Continue after wait" and reminder.owner == ("target", "instance", 2)
+    manager.is_waiting.assert_called_once_with(resuming=True)
     manager.mark_automatic_continuation_dispatched.assert_called_once_with(expected_instance="instance")
     manager.clear_lifted_wait.assert_called_once_with(123)
 

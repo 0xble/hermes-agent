@@ -9,6 +9,7 @@ import time
 from typing import Any, Optional
 from persistence.sqlite._state.common import _BOUNDARY_END_REASONS, _ended_by_compression, is_automatic_end_reason
 from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _non_continuation_child_sql, _sql_json_extract
+from persistence.sqlite.conversation._store.compaction_display import carried_text
 from persistence.sqlite.conversation._store.core import _session_row_dict
 from persistence.sqlite.conversation._store.identity import _compaction_messages, _newest_message_uid_rows
 from persistence.sqlite.conversation._store.messages import _carry_parent_timestamps, _execute_transcript_write, _insert_message_rows, _is_explicit_fork_child_row, _tail_rows_after_watermark, clone_tail_survivors
@@ -444,7 +445,8 @@ def _publish_compression_child_on_conn(
     # and duplicating them in the lineage display read (#59661).
     _carry_parent_timestamps(holder, conn, parent_session_id, messages)
     total_messages, total_tool_calls = _insert_message_rows(
-        holder, conn, child_session_id, _compaction_messages(messages))
+        holder, conn, child_session_id, _compaction_messages(messages),
+        originals=carried_text(conn, parent_session_id, messages))
     if watermark is not None:
         # Clone the parent's concurrent tail into the child after the handoff (its newest generation per
         # message_uid the handoff did not already carry); originals stay in the closed parent for lineage recovery.

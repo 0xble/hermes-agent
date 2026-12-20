@@ -87,7 +87,7 @@ def _drive(agent, behaviour):
         patch.object(agent, "_cleanup_task_resources"),
         patch("agent.fallback_cooldown._monotonic", clock),
         patch("agent.turn_api_error.interruptible_backoff_sleep", side_effect=fake_sleep),
-        patch("agent.turn_recovery.interruptible_backoff_sleep", side_effect=fake_sleep),
+        patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", side_effect=fake_sleep),
         patch("agent.agent_runtime_helpers.time.sleep"),
         patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
         patch("agent.auxiliary_client.resolve_provider_client",

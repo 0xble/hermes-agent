@@ -12,6 +12,7 @@ from typing import Any
 
 from hermes_state_write_metrics import add_write_rows, write_phase
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.compaction_display import durable_copy
 from persistence.sqlite.conversation._store.display_fold import one_step_rows
 from persistence.sqlite.conversation._store.messages_sql import (
     _INSERT_MESSAGE_SQL, _coerce_timestamp, _parse_tool_calls, _tool_calls_count,
@@ -51,7 +52,7 @@ def _insert_page(conn, sql: str, session_id: str, page: list[tuple[dict[str, Any
 
 
 def insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
-                        prune_checkpoints: bool = True) -> tuple[int, int]:
+                        originals: dict[str, Any] | None = None, prune_checkpoints: bool = True) -> tuple[int, int]:
     """Insert *messages* in pages (at most ``_INSERT_PAGE_ROWS`` rows, ``_INSERT_PAGE_BYTES`` of bound values,
     and the connection's variable limit) on the caller's transaction -> ``(inserted, tool_call_count)``.
     Never commits: FTS and row publication stay atomic with the caller's other writes."""
@@ -82,8 +83,9 @@ def insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: li
             # the live dict never disagree. Tool calls get their per-occurrence ids the same way.
             stamp_message_uid(msg)
             _stamp_tool_call_uids(msg, tool_calls, batch_tool_index)
+            stored = durable_copy(msg, originals, message_timestamp) if originals else msg
             params = _message_row_params(holder,
-                session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=role == "assistant")
+                session_id, role, stored, tool_calls, message_timestamp, keep_reasoning=role == "assistant")
             size = _bound_bytes(params)
         if page and (len(page) >= row_limit or page_bytes + size > _INSERT_PAGE_BYTES):
             _insert_page(conn, _INSERT_MESSAGE_SQL, session_id, page)

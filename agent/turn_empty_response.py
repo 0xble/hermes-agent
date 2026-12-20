@@ -22,7 +22,7 @@ from agent.message_metadata import append_message
 from agent.reasoning_summaries import is_responses_reasoning_summary
 from agent.message_sanitization import _sanitize_surrogates
 from agent.turn_context_compaction import _refund_api_call
-from agent.turn_recovery import interruptible_backoff_sleep
+from agent.turn_interrupt_exit import interruptible_backoff_sleep
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -228,7 +228,8 @@ def take_housekeeping_reply_line(agent: Any) -> Optional[str]:
     # The final IS the response streamed before the housekeeping tool: name that identity
     # so a client settles the text it already shows instead of painting it a second time.
     # A held turn never showed it: its rewrite goes out as a new final.
-    if getattr(agent, "_hold_stream", False) is not True:
+    from agent.reply_delivery import reply_held
+    if not reply_held(agent):
         agent._response_was_previewed = True
         agent._reused_response_text = final_response
     return final_response

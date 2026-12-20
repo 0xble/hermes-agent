@@ -30,7 +30,7 @@ from hermes_cli.goal_notices import notice_level
 from gateway.run_background_admission import BACKGROUND_RESERVATION_ATTR
 from gateway.run_loop_acceptance import LOOP_TICK_METADATA, claim_of_identity, loop_tick_id
 from gateway.run_goal_notices import GatewayGoalNoticeMixin, _goal_notice_kind, _goal_notice_outbound_class
-from gateway.run_goal_wait import pause_failed_goal, settlement_event
+from gateway.run_goal_wait import admit_goal_continuation, pause_failed_goal, settlement_event
 from gateway.session_persistence import authority_persistence
 from gateway.shutdown_goal_wakes import track_goal_settlement
 from gateway.run_loop_wake import GatewayLoopWakeMixin
@@ -587,7 +587,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
                 loop_tick = list(legacy_tick)
         wake = {key: metadata[key] for key in (
             GOAL_CONTINUATION_METADATA_KEY, "goal_continuation_session_id", "goal_continuation_instance",
-            "goal_continuation_created_at", "gateway_internal_retry_count",
+            "goal_continuation_created_at", "goal_continuation_round", "gateway_internal_retry_count",
         ) if key in metadata} if queued and instance is not None else None
         return {**({"terminal_wake": wake} if wake else {}),
                 "user_turn": self._is_user_turn_event(event),
@@ -653,7 +653,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
         user_initiated: bool = False, external_event: bool = False, notice_event: bool = False,
         goal_instance: Optional[float] = None,
         invalidation_epoch: Optional[int] = None,
-        run_generation: int | None = None, turn_received_at: float | None = None,
+        run_generation: int | None = None, turn_received_at: float | None = None, stop_epoch: int | None = None,
     ) -> None:
         """Judge after delivery and admit the continuation behind work already admitted to the route.
         If no admission or live adapter drain can own it, hand it to the durable goal-wait watcher.
@@ -661,6 +661,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
         from gateway.wake import automatic_route_available
 
         def is_current():
+            if stop_epoch is not None and self._route_stop_epoch(self._session_key_for_source(source)) != stop_epoch:
+                return False
             return invalidation_epoch is None or (
                 self._session_invalidation_epoch(self._session_key_for_source(source))
                 == invalidation_epoch)
@@ -690,14 +692,6 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
         if source is not None and not await automatic_route_available(self, source, idle_backoff=True):
             return
 
-        _bg_procs, _active_deleg = None, 0
-        with suppress(Exception):
-            from hermes_cli.goals import count_active_delegations, gather_background_processes as _gather_bg
-            # Only THIS session's processes (gateway turns register under turn_ctx.session_id):
-            # subagents' pollers must not park the parent's goal.
-            _bg_procs = _gather_bg(owner_task_id=getattr(session_entry, "session_id", None) or None)
-            _active_deleg = count_active_delegations(getattr(session_entry, "session_id", None))
-
         # judge_goal() is a synchronous aux-LLM HTTP call (10-40 s; would block Discord heartbeats).
         # _run_in_executor_with_context carries the profile secret scope / aux runtime contextvars
         # without which aux credential resolution fails under multiplexing.
@@ -712,8 +706,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
                 return mgr.evaluate_after_turn(
                     final_response or "", user_initiated=user_initiated,
                     external_event=external_event, notice_event=notice_event,
-                    turn_started_at=turn_started_at, background_processes=_bg_procs,
-                    active_delegations=_active_deleg,
+                    turn_started_at=turn_started_at,
                 )
         from gateway.session_authorities import active_authority
         from gateway.session_runtime_workers import track_mutation
@@ -740,7 +733,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             runner = cast("GatewayRunner", self)
             adapter = runner._delivery_adapter_for(source)
             route = runner._session_key_for_source(source)
-            owned, identity = await self._admit_goal_continuation(session_entry, source, mgr, prompt, adapter, route)
+            owned, identity = await admit_goal_continuation(
+                runner, source, mgr, prompt, adapter, route, stop_epoch=stop_epoch)
             if owned:
                 return
             # No durable row and no live adapter drain owns this wake. Without a handoff the goal
@@ -770,49 +764,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
         else:
             await asyncio.shield(track_mutation(authority, settle()))
 
-    async def _admit_goal_continuation(self, session_entry, source, mgr, prompt, adapter, route):
-        """``(owned, identity)``: owned once a durable row, the unmanaged adapter FIFO, or a privacy
-        suspension owns the wake; ``identity`` is the durable request id an admission attempt used."""
-        import json
-        import uuid
-        from gateway.session_authorities import active_authority
-        runner = cast("GatewayRunner", self)
-        event = self._synthetic_prompt_event(
-            source, prompt, reply_expected=False, goal_continuation=True,
-            goal_session_id=mgr.session_id, goal_state=mgr.state,
-        )
-        authority = active_authority(self)
-        managed = authority is not None or hasattr(self, "session_authority") or hasattr(self, "session_authorities")
-        if not managed and source.platform != Platform.LOCAL:
-            # Bookkeeping can outlive the adapter's join timeout. Check and enqueue without
-            # yielding: after the drain releases this key, a slot would block the idle watcher.
-            task = getattr(adapter, "_session_tasks", {}).get(route)
-            if task is not None and not task.done() and not task.cancelling():
-                runner._enqueue_fifo(route, event, adapter)
-            return getattr(event, "_gateway_accepted", False) is True, None
-        # The adapter slot would jump ahead of already durable human rows.
-        from gateway.session_route_wake import admit_route_wake_receipt
-        from persistence.authority.admissions import GoalContinuation
-        event.metadata.update(gateway_session_strict=True, gateway_session_id=mgr.session_id)
-        identity = json.dumps(["goal-continuation", route, uuid.uuid4().hex], separators=(",", ":"))
-
-        try:
-            guard = GoalContinuation(mgr.session_id, mgr.state.to_json())
-            receipt = await admit_route_wake_receipt(self, adapter, source, prompt, "goal-continuation",
-                                                     event=event, identity=identity,
-                                                     goal_wait_factory=lambda: guard)
-        except Exception:  # health: allow BLE001 -- the watcher handoff owns every refusal
-            logger.warning("goal continuation: admission failed for session %s; handing to goal watcher",
-                           mgr.session_id, exc_info=True)
-            return False, identity
-        if receipt is None:
-            logger.warning("goal continuation: no durable admission for session %s; handing to goal watcher",
-                           mgr.session_id)
-            return False, identity
-        return True, identity
-
     async def _defer_post_turn_hooks(
-        self, *, agent_result, source, is_internal, event, session_key, generation, invalidation_epoch=None,
+        self, *, agent_result, source, is_internal, event, session_key, generation, invalidation_epoch=None, stop_epoch=None,
     ) -> None:
         """Let the durable FIFO settle and the transport answer before auxiliary bookkeeping.
 
@@ -838,7 +791,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
                 async with self._goal_profile_scope(source):
                     await self._run_post_turn_hooks(
                         agent_result=agent_result, source=source, is_internal=is_internal, event=event,
-                        invalidation_epoch=invalidation_epoch, existing_session_only=deferred)
+                        invalidation_epoch=invalidation_epoch, existing_session_only=deferred, stop_epoch=stop_epoch)
             except Exception:
                 logger.warning("Post-delivery goal/loop bookkeeping failed", exc_info=True)
             finally:
@@ -1044,7 +997,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
     # health: allow CC -- retry exhaustion warning/pause must remain adjacent to post-turn settlement to preserve the one-retry contract.
     async def _run_post_turn_hooks(
         self, *, agent_result: Any, source: Any, is_internal: bool, event: Any = None,
-        invalidation_epoch: Optional[int] = None, existing_session_only: bool = False,
+        invalidation_epoch: Optional[int] = None, existing_session_only: bool = False, stop_epoch: int | None = None,
     ) -> None:
         """Run goal and loop bookkeeping after an agent turn returns."""
         from gateway.session_authorities import active_authority
@@ -1218,6 +1171,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
                 goal_kwargs["goal_instance"] = instance
             if invalidation_epoch is not None:
                 goal_kwargs["invalidation_epoch"] = invalidation_epoch
+            if stop_epoch is not None:
+                goal_kwargs["stop_epoch"] = stop_epoch
             hooks.insert(0, ("goal continuation", self._post_turn_goal_continuation, goal_kwargs))
         for label, hook, hook_kwargs in hooks:
             if hook == self._post_turn_goal_continuation and invalidation_epoch is not None and (
@@ -1877,7 +1832,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             mgr = GoalManager(
                 session_id=sid, default_max_turns=max_turns, min_continuation_gap_seconds=min_gap,
             )
-            return mgr, mgr.lifted_barrier_prompt()
+            return mgr, None if mgr.is_waiting(resuming=True) else mgr.lifted_barrier_prompt()
 
         mgr, prompt = await self._run_in_executor_with_context(_check)
         if not prompt:
