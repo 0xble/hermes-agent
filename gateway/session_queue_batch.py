@@ -177,7 +177,11 @@ async def claim_ready(authority, store, ref, live, prepared, batch, *, queued, p
             except AuthorityRefusal:
                 await authority._return_claim(store, claimed)
                 raise
-            if held_through(live, queued, queued[len(passing)]) is not None or any(
+            # The transactional claim can still discover a row when the read-side snapshot
+            # was empty. In that case there is no snapshot row to fence, so avoid indexing
+            # past the snapshot while still checking any batch rows that were validated.
+            first_unpassed = queued[len(passing)] if len(passing) < len(queued) else None
+            if held_through(live, queued, first_unpassed) is not None or any(
                     r['request_id'] in live.held_requests for r in batch):
                 await authority._return_claim(store, claimed)
                 # The Stop's hold may have published this row as started: show it queued (held).
