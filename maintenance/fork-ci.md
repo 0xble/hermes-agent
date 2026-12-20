@@ -1278,20 +1278,10 @@ Roll back the commits carrying `Fork-Patch: fork-ci-reliability` for this change
 
 Contract tests: `tests/gateway/test_owner_loop_claim_read.py`, `tests/gateway/test_owner_loop_cron_polling.py`, `tests/gateway/test_slack_thread_watermark_off_loop.py`, `tests/gateway/test_session_mutation_model_busy.py`, `tests/gateway/test_completion_delivery.py`, `tests/gateway/test_claim_reopen_off_loop.py`, `tests/gateway/test_mutation_prepare_off_loop.py`, `tests/gateway/test_owner_loop_writes_a2a_hosted_create.py`, `tests/gateway/test_owner_loop_writes_bot_chat_create.py`, `tests/gateway/test_owner_loop_writes_cron_create.py`, `tests/gateway/test_ingress_admission_off_loop.py`, `tests/gateway/test_session_bot_retry.py`, `tests/gateway/test_thread_tracker_mark_off_loop.py`
 
-## Windows holder pid and preflight venv write volume
+## Preflight venv write volume
 
-The `fork-ci-reliability` identity covers two test adaptations behind nightly
-failures that began after `99df548c80d` enabled the reply-anchor holder test on
-Windows (hosted jobs 153181543031, 154070327042, 153181543029, 154070327106).
-
-`tests/persistence_sqlite/core/test_reply_anchor_index.py` expected the offline-build refusal
-to name `Popen.pid`. On Windows a venv `python.exe` is a launcher that starts the
-real interpreter as a child, and the refusal correctly names that child, the
-process that holds `state.db`. The holder now prints `os.getpid()` and the refusal
-must name exactly that pid. A launcher-wrapped control reproduces the hosted
-mismatch with the old assertion and passes with the new one. The refusal,
-timeout-interrupt and offline-build assertions are unchanged, and no product
-holder scan changes.
+The `fork-ci-reliability` identity covers the test adaptation behind nightly
+preflight venv write volume on the hosted runners.
 
 `tests/hermes_cli/test_release_extras_preflight.py` builds about 125 venvs. With
 `EnvBuilder` defaults each copies the interpreter, about 9.5 GB of writes per run
@@ -1303,8 +1293,7 @@ commits. POSIX venvs now symlink the interpreter, while Windows keeps its
 launcher. The join deadline and its assertion are unchanged. Do not raise that
 deadline to pass.
 
-Retire the holder adaptation if the test stops running through a venv launcher.
 Revisit the venv setting if this file stops building real environments. Roll back
 the commits carrying `Fork-Patch: fork-ci-reliability` for this change together.
 
-Contract tests: `tests/persistence_sqlite/core/test_reply_anchor_index.py`, `tests/hermes_cli/test_release_extras_preflight.py`
+Contract tests: `tests/hermes_cli/test_release_extras_preflight.py`
