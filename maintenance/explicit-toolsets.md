@@ -1,5 +1,10 @@
 # Explicit toolsets
 
+Fork patch identity: `explicit-toolsets`
+
+Contract tests: `tests/gateway/test_session_policy_explicit_pick.py`,
+  `tests/tools/test_delegate_toolset_scope.py`
+
 The Io runtime branch carries the 5 upstream commits from `410176be97e`
 through `698a04b8948`. They restrict an explicit toolset selection in
 `gateway/session_policy.py`. The default profile can include plugins and MCP
