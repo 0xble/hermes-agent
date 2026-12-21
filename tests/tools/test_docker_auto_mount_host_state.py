@@ -61,6 +61,11 @@ def _environment(**kwargs):
     return docker_env.DockerEnvironment(image="python:3.14", task_id="mount-policy", **kwargs)
 
 
+def _sandbox_binds(home):
+    sandbox = home / "sandboxes/docker/mount-policy"
+    return [f"{sandbox}/home:/root", f"{sandbox}/workspace:/workspace"]
+
+
 def _binds(commands):
     run = next(cmd for cmd in reversed(commands) if cmd[1] == "run")
     return [run[i + 1] for i, value in enumerate(run) if value == "-v"]
@@ -79,7 +84,7 @@ def test_disabled_skips_collectors_and_preserves_explicit_volumes(monkeypatch, d
 
 
 @pytest.mark.parametrize("kwargs", [{}, {"auto_mount_host_state": True}])
-def test_default_and_true_keep_all_automatic_mounts(monkeypatch, daemon, tmp_path, kwargs):
+def test_persistent_default_and_true_keep_all_automatic_mounts(monkeypatch, daemon, tmp_path, kwargs):
     credential = tmp_path / "token.json"
     credential.write_text("{}")
     skills = tmp_path / "skills"
@@ -91,9 +96,9 @@ def test_default_and_true_keep_all_automatic_mounts(monkeypatch, daemon, tmp_pat
     mounts = {name: [{"host_path": str(src), "container_path": dst}]
               for (name, _, _), (src, dst) in zip(docker_env._RO_MOUNT_SOURCES, entries, strict=True)}
     getters = _getters(monkeypatch, mounts=mounts)
-    _, commands, _ = daemon
-    _environment(**kwargs)
-    assert _binds(commands) == [f"{src}:{dst}:ro" for src, dst in entries]
+    _, commands, home = daemon
+    _environment(persistent_filesystem=True, **kwargs)
+    assert _binds(commands) == _sandbox_binds(home) + [f"{src}:{dst}:ro" for src, dst in entries]
     for getter in getters:
         getter.assert_called_once_with()
 
@@ -140,16 +145,16 @@ def test_disabled_rejects_container_with_automatic_cache_bind(monkeypatch, daemo
     mounts["get_cache_directory_mounts"] = [
         {"host_path": str(cache), "container_path": "/root/.hermes/cache/documents"}]
     _getters(monkeypatch, mounts=mounts)
-    containers, commands, _ = daemon
-    first = _environment(shared_container_key="trusted-shared")
-    assert _binds(commands) == [f"{cache}:/root/.hermes/cache/documents:ro"]
+    containers, commands, home = daemon
+    first = _environment(persistent_filesystem=True, shared_container_key="trusted-shared")
+    assert _binds(commands) == _sandbox_binds(home) + [f"{cache}:/root/.hermes/cache/documents:ro"]
     if legacy:
         containers[first._container_id].pop("hermes-auto-mount-host-state")
 
     getters = _getters(monkeypatch)
-    second = _environment(auto_mount_host_state=False, shared_container_key="trusted-shared")
+    second = _environment(auto_mount_host_state=False, persistent_filesystem=True, shared_container_key="trusted-shared")
     assert second._container_id != first._container_id
-    assert _binds(commands) == []
+    assert _binds(commands) == _sandbox_binds(home)
     for getter in getters:
         getter.assert_not_called()
 

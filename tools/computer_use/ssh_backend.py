@@ -41,10 +41,11 @@ class _SSHDriverSession(_CuaDriverSession):
             self._cancel_scope = None
             self._closed.set()
 
-    def _connection_parameters(self):
+    async def _connection_parameters(self):
         from mcp import StdioServerParameters
         argv = self.node.ssh_argv(self.node.cua_driver, "mcp")
-        return StdioServerParameters(command=argv[0], args=argv[1:], env=self._child_env)
+        # The SSH node manages its own driver. No local daemon startup or diagnostic fallback.
+        return StdioServerParameters(command=argv[0], args=argv[1:], env=self._child_env), None, ""
 
     def _startup_timeout(self) -> float:
         return remaining()

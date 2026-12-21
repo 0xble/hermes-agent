@@ -62,7 +62,8 @@ def reserve_child_store(parent, *, persistence=None):
     # Every child RPC hops off a running loop, not only this reservation: the child is built, run
     # and closed inside delegate_task's callback, and its constructor already reads the store
     # (ContextCompressor.bind_session_state), which WorkerRPC refuses on Relay's loop.
-    store = ChildSessionStore(partial(call_off_event_loop, parent.rpc), scope, outbox)
-    # The child's persists resend after an answer timeout under the worker's own Stop reader.
-    store.stop_watch = getattr(parent, 'stop_watch', None)
-    return store
+    child_store = ChildSessionStore(partial(call_off_event_loop, parent.rpc), scope, outbox)
+    # Same owner as the parent, so the same tool.dispatch support.
+    child_store.records_tool_dispatch = parent.records_tool_dispatch
+    child_store.stop_watch = getattr(parent, "stop_watch", None)
+    return child_store

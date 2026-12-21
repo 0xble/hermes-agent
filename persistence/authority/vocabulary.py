@@ -104,6 +104,7 @@ def retry_input(payload: Any) -> Any:
 
 # Adding a receipt verb requires declaring its ownership here as well as its handler.
 _ASSIGNED_ONLY = frozenset({
+    'receipt.annotations', 'tool.dispatch',
     'session.title', 'session.title_source', 'session.next_title', 'session.title_collision',
     'session.activity', 'session.activity_clear', 'session.billing_route', 'session.api_content',
     'session.message_api_content', 'session.user_content', 'session.end', 'session.lifecycle',

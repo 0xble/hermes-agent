@@ -84,9 +84,15 @@ def _matches_evaluation(current: GoalState | None, expected: str) -> bool:
 _judged_goal: ContextVar[tuple[GoalManager, str] | None] = ContextVar("judged_goal", default=None)
 
 
+def is_judging(manager: GoalManager) -> bool:
+    judged = _judged_goal.get()
+    return judged is not None and judged[0] is manager
+
+
 @contextmanager
 def judge_snapshot(manager: GoalManager):
     manager.superseded = False
+    manager._edited_turn = None
     state = manager.state
     token = _judged_goal.set((manager, state.to_json()) if state is not None else None)
     try:
@@ -116,6 +122,7 @@ def save_during_evaluation(manager: GoalManager) -> bool:
         commit_goal_snapshot(manager.session_id, judged[1], state, db, evaluation=True)
     except GoalEvaluationConflict:
         manager.superseded = True
+        manager._edited_turn = (judged[1], state)
         manager.refresh()
     else:
         _judged_goal.set((manager, state.to_json()))
@@ -140,11 +147,11 @@ def _reload_if_readable(manager: GoalManager, db: SessionDB | None) -> None:
 
 def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: SessionDB, *, precondition=None, evaluation=False) -> None:
     """Validate and commit in the SessionDB writer transaction, including unchanged results."""
-    from hermes_cli.goals.manager import GoalState, _meta_key
+    from hermes_cli.goals.manager import GoalState, NEEDS_USER_PAUSE_PREFIX, _meta_key, _stamp_blocker
 
     def commit(cursor):
-        row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
-        current = GoalState.from_json(row[0]) if row and row[0] else None
+        raw = cursor.get(_meta_key(session_id))
+        current = GoalState.from_json(raw) if raw else None
         if current is None:
             raise GoalEvaluationConflict
         if evaluation and _matches_evaluation(current, expected):
@@ -158,6 +165,9 @@ def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: S
         validate_peer_completion(state)
         if state.to_json() != expected:
             state.mutation_id = uuid.uuid4().hex
+            if (current.status == "active" and state.status == "paused"
+                    and (state.paused_reason or "").startswith(NEEDS_USER_PAUSE_PREFIX)):
+                _stamp_blocker(cursor, state)
             cursor.set(_meta_key(session_id), state.to_json())
 
     try:
@@ -206,8 +216,8 @@ def hand_off_continuation_to_watcher(
         if committed is not None and committed(conn):
             return None
         key = own_key
-        row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
-        state = GoalState.from_json(row[0]) if row and row[0] else None
+        raw = conn.get(key)
+        state = GoalState.from_json(raw) if raw else None
         if state is None or state.status == "cleared":
             # Compression may have rotated the session while admission was in flight: the goal
             # row moved to the child unchanged. Follow compression edges only (never reset or
@@ -215,8 +225,8 @@ def hand_off_continuation_to_watcher(
             successor = compression_successor(sid, cursor=conn)
             if successor:
                 key = _meta_key(successor)
-                row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
-                state = GoalState.from_json(row[0]) if row and row[0] else None
+                raw = conn.get(key)
+                state = GoalState.from_json(raw) if raw else None
         if state is None or not continuation_pending(state, decided) or not is_current():
             return None
         state.waiting_since = state.waiting_until = time.time()
@@ -246,6 +256,8 @@ def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: A
     if not manager.session_id:
         return manager._evaluate_after_turn(last_response, **kwargs)
     expected = state.to_json()
+    evaluator = None
+    manager._edited_turn = None
     db = None
     try:
         try:
@@ -275,6 +287,8 @@ def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: A
             )
         return decision
     except GoalEvaluationConflict:
+        if evaluator is not None and evaluator.state is not None:
+            manager._edited_turn = (expected, evaluator.state)
         _reload_if_readable(manager, db)
         return _decision(
             manager.state.status if manager.state else None, False, None, "interrupted",

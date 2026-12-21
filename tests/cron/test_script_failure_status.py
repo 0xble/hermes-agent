@@ -34,7 +34,9 @@ def script_run(tmp_path, monkeypatch):
     monkeypatch.setattr("cron.delivery_queue.enqueue", queued)
     monkeypatch.setattr("cron.detached_authority.detached_assignment", lambda *_: None)
 
-    def canonical(job, *, execution_id, extra_prompt=None, cancel_event=None):
+    def canonical(job, *, execution_id, extra_prompt=None, cancel_event=None, pregate=None):
+        # Simulate an owner without negotiated gate forwarding. It runs its own script.
+        assert pregate is not None
         from gateway.session_contract import SessionRef
         from gateway.session_cron import execute
 

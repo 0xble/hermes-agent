@@ -11,9 +11,8 @@ class OutboxCapacityError(WorkerPersistenceError):
     """A definitely-unsent operation did not fit; the prior journal is intact."""
 
 
-# Match the existing worker WebSocket budget; compression must not turn a
-# disk-sized journal into an unbounded allocation or an unsendable RPC frame.
-MAX_WORKER_FRAME_BYTES = 8 * 1024 * 1024
+# Bound the encoded journal and request by the owner listener cap.
+from agent.runtime_session_store import _OWNER_REPLY_MAX_BYTES as MAX_WORKER_FRAME_BYTES
 
 
 def encode_journal(journal, max_bytes):
@@ -48,11 +47,12 @@ def read_journal(path, max_bytes):
 
 
 def check_worker_frame(scope, entry):
-    # The canonical owner separately caps the UTF-8 payload at 4 MiB. Do not
+    from agent.runtime_session_store import RECEIPT_PAYLOAD_MAX_BYTES
+    # The canonical owner separately caps the UTF-8 payload. Do not
     # journal something its receipt transaction is guaranteed to refuse.
     payload = json.dumps(entry['payload'], ensure_ascii=False, sort_keys=True,
                          separators=(',', ':'), allow_nan=False)
-    if len(payload.encode('utf-8', errors='surrogatepass')) > 4 * 1024 * 1024:
+    if len(payload.encode('utf-8', errors='surrogatepass')) > RECEIPT_PAYLOAD_MAX_BYTES:
         raise OutboxCapacityError('outbox_full')
     # WorkerRPC uses json.dumps' default spacing. Reserve a request id larger
     # than any practical run rather than assuming compact journal bytes = wire bytes.

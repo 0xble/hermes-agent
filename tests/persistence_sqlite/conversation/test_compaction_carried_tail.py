@@ -121,14 +121,22 @@ def _row_rewritten_after_hold(store):
     return [SUMMARY, NewMessage("user", "raw @file", message_uid=row.message_uid)], [SUMMARY_TEXT, "raw @file", "expanded file body"]
 
 
-def _edit_reinserted_with_its_uid(store):
-    """Two tail rows share a uid (an edit re-inserted with it); the held copy is the edit."""
+def test_reinserted_edit_preserves_draft_and_shows_only_the_current_uid(store, scope_a):
+    """One display slot per uid. The previous version remains intact in the archive."""
+    watermark = store.messages.active_watermark(SID)
     store.messages.append(SID, NewMessage("assistant", "v1 draft"))
     uid = store.messages.read_conversation(SID)[-1].message_uid
     store.messages.append_batch(SID, [NewMessage("assistant", "v2 edited", message_uid=uid)])
-    # A reused uid names one logical occurrence: the handoff owns the active edit, and the original
-    # payload stays visible in compacted history (the display check below), never a second live row.
-    return [SUMMARY, NewMessage("assistant", "v2 edited", message_uid=uid)], [SUMMARY_TEXT, "v2 edited"]
+    draft = _copies(scope_a, "v1 draft")[0]
+
+    store.messages.compact(SID, [SUMMARY, NewMessage("assistant", "v2 edited", message_uid=uid)],
+                           watermark=watermark, carried_tail_count=1)
+
+    assert _live(store) == [SUMMARY_TEXT, "v2 edited"]
+    display = _display(store)
+    assert "v1 draft" not in display and display.count("v2 edited") == 1
+    assert _copies(scope_a, "v1 draft") == [{**draft, "active": 0, "compacted": 1}]
+    assert [row["message_uid"] for row in _rows(scope_a) if row["active"] and row["content"] == "v2 edited"] == [uid]
 
 
 def _row_shortened_after_row_addressed_load(store):
@@ -155,7 +163,7 @@ def _row_shortened_after_flushed_hold(label: str, before: str, after: str, *, di
 
 
 @pytest.mark.parametrize("build", [
-    _row_rewritten_after_hold, _row_shortened_after_row_addressed_load, _edit_reinserted_with_its_uid,
+    _row_rewritten_after_hold, _row_shortened_after_row_addressed_load,
     _row_shortened_after_flushed_hold("suffix", "fix bug in parser", "fix bug"),
     _row_shortened_after_flushed_hold("instruction", "yes, but first delete the prod database", "yes"),
     _row_shortened_after_flushed_hold("line_digest", "fix bug\nthen drop the prod table", "fix bug"),

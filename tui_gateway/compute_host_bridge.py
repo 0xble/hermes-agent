@@ -351,7 +351,7 @@ def _submit_prompt_to_compute_host(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
     user_turn: bool = False, display_metadata: dict | None = None,
-    queue_token: str | None = None) -> dict:
+    queue_token: str | None = None, goal_reply=None) -> dict:
     cfg = _load_dashboard_process_isolation_config()
     frame = _compute_host_turn_frame(rid, sid, session, text, image_paths=image_paths,
                                      queued_prompt_generation=queued_prompt_generation,
@@ -366,6 +366,8 @@ def _submit_prompt_to_compute_host(
             "status": "dropped", "reason": "deferred_moa_unavailable",
             "message": "Deferred MoA request was cancelled or is no longer available; prompt dropped.",
         })
+    if goal_reply is not None:
+        frame["goal_reply"] = goal_reply
     # Caller JSON-RPC ids may repeat across sockets and turns. Use an opaque
     # dispatch lifetime token, installed before a fast child can send activity.
     turn_id = frame["turn_id"] = frame["request_id"] = uuid.uuid4().hex

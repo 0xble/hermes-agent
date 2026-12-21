@@ -1,6 +1,7 @@
 """Trusted messaging admission and the existing TurnRunner invocation boundary."""
 import asyncio
 import logging
+import time
 from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
@@ -203,9 +204,9 @@ async def _await_native_reply(authority, event, receipt, accepted):
             del authority.waiters[receipt.admission_id]
         if adopters.get(receipt.admission_id) is event:
             del adopters[receipt.admission_id]
-        if status == 'terminal' or internal_input(event):
+        if status == 'terminal':
             return None
-        return await _pause_reply(authority, receipt.ref, 'unknown_execution', event)
+        return await _redelivered_unknown(authority, admissions, receipt, row, event)
     if accepted is not None and not accepted.done():
         accepted.set_result(None)
     try:
@@ -491,18 +492,42 @@ def settle_pause_notice(event, delivered):
     if reason == 'unknown_execution':
         from gateway.session_pause_announce import schedule_remember_told
         schedule_remember_told(authority, ref)
+# A pause only the user can lift (/discard, /reset) is repeated on a later message once this
+# long has passed, so a chat that looks dead says why again (#147820). Transient pauses lift
+# on their own and stay once per episode.
+_PAUSE_RENOTIFY_INTERVAL_SECONDS = 900.0
+_TRANSIENT_PAUSE_REASONS = frozenset({'runtime_draining', 'session_busy'})
+
+
+async def _redelivered_unknown(authority, admissions, receipt, row, event):
+    """A redelivered message whose own turn was lost (e.g. before startup recovery reached it): a chat
+    message settles here, exactly once, and the settlement tells the chat. Only a turn that keeps the
+    pause (held, or batched with a Desktop/TUI/API row) is answered with the pause, after re-reading
+    the exact admission and generation: a concurrent drain or recovery may have settled it since (and
+    told the chat itself), so it pauses only while it is still that same unknown execution."""
+    from gateway.session_unattended_unknown import settle_unattended_unknown
+    if await settle_unattended_unknown(authority, receipt.ref):
+        return None
+    now = admissions.get(admission_id=receipt.admission_id)
+    if now is None or now.status != 'unknown' or now.generation != row.generation:
+        return None
+    from gateway.session_refusals import internal_input
+    if internal_input(event):
+        return None
+    return await _pause_reply(authority, receipt.ref, 'unknown_execution', event)
 
 
 def pause_notice(authority, ref, reason, *, event=None):
     """The committed input stays queued behind a paused FIFO (a turn lost across an owner
-    restart, or a head the preflight refused). Tell the platform user once per pause episode
-    through the ordinary reply path; later messages onto the same pause are admitted silently.
-    ``event``: the message whose reply carries the notice. The claim rides it until its sender
-    reports the send (``settle_pause_notice``); the unprompted announcement settles its own."""
+    restart, or a head the preflight refused). Tell the platform user through the ordinary
+    reply path: once per episode for a transient pause, else again on a later message every
+    ``_PAUSE_RENOTIFY_INTERVAL_SECONDS``; messages in between are admitted silently."""
     live = authority.sessions[ref.session_id]
-    if live.pause_notified:
+    now = time.monotonic()
+    if live.pause_notified and (reason in _TRANSIENT_PAUSE_REASONS
+                                or now - live.pause_notified_at < _PAUSE_RENOTIFY_INTERVAL_SECONDS):
         return None
-    live.pause_notified = True
+    live.pause_notified_at = now
     if event is not None:
         event._pause_notice_claim = (authority, ref, live, reason)
     if reason == 'runtime_draining':
@@ -583,29 +608,20 @@ async def _handle_compression_deferred_admission(authority, ref, row, event, cap
             await asyncio.sleep(0.1)
 
 
-async def _resume_or_note(authority, ref, row, retry=None):
+async def _retry_or_note(authority, ref, row, retry=None):
     """``(True, answer)`` when the claim is answered before the source routes, else ``(False, None)``.
 
-    A spared detached worker already started this turn under the previous owner, so it resumes
-    before any route (a completion note, cron) can settle the admission under the running worker.
     *retry* is the claim's retry view (``read_claim_retry``): a retry a Stop ended settles
     interrupted unrun before any note, and a re-offer is the same wake its first claim already
     decided, not a new one.
     """
-    from gateway.session_detached_workers import has_resume
-    if not has_resume(authority, row):
-        if retry is not None and retry['stopped']:
-            from gateway.session_automation_retry import settle_stopped_retry
-            return True, await settle_stopped_retry(authority, row)
-        from gateway.session_completion_notes import note_if_unviewed
-        noted = await note_if_unviewed(  # #134889 LC-7: no viewer, no turn
-            authority, ref, row, re_offer=retry is not None and bool(retry['state']))
-        return noted is not None, noted
-    from gateway.session_managed_worker import managed_policy, admit_managed
-    policy = managed_policy(authority, ref)
-    if policy is None:
-        return False, None
-    return True, await admit_managed(authority, ref, row, policy)
+    if retry is not None and retry['stopped']:
+        from gateway.session_automation_retry import settle_stopped_retry
+        return True, await settle_stopped_retry(authority, row)
+    from gateway.session_completion_notes import note_if_unviewed
+    noted = await note_if_unviewed(  # #134889 LC-7: no viewer, no turn
+        authority, ref, row, re_offer=retry is not None and bool(retry['state']))
+    return noted is not None, noted
 
 
 async def execute_admission(authority, ref, row):
@@ -650,7 +666,7 @@ async def _execute_claimed(authority, ref, row):
     raw = authority.take_admission_raw(row['admission_id'])  # every path below ends the row
     from gateway.session_automation_retry import claim_exhaustion_state, read_claim_retry
     retry = await read_claim_retry(authority, ref, row)
-    answered, answer = await _resume_or_note(authority, ref, row, retry)
+    answered, answer = await _retry_or_note(authority, ref, row, retry)
     if answered:
         return answer
     from gateway.session_policy import policy_for_source
@@ -717,6 +733,15 @@ async def _execute_claimed(authority, ref, row):
     author_token = admission_author.set(author if author is not None else row_turn_author(local_policy, row))
     from gateway.session_operator import is_viewer_input
     viewer_token = viewer_turn.set(live if is_viewer_input(row) else None)
+    # Capture human text before the handler adds turn context. A mixed claim has a separate
+    # human-only projection, even if its first receipt belonged to a process completion.
+    payload = row['payload']
+    if (admission_author.get() is None and not payload.get('unattended') and 'kanban_card_v1' not in payload
+            and (is_viewer_input(row) or 'native_text_v1' in payload)):
+        from gateway.session_queue_batch import claimed_goal_reply
+        event._goal_reply = claimed_goal_reply(row)
+    else:
+        event._goal_reply = ()
     api_token = api_execution.set(None)
     from gateway.session_automation_retry import capture_claim
     captured = capture_claim(row, event)
@@ -738,7 +763,8 @@ async def _execute_claimed(authority, ref, row):
                     event.text = '\n'.join(part['text'] for part in prepared['content'] if part.get('type') == 'text')
                 event.allow_gateway_control = False
                 event.internal = True  # trust comes from the private binding and preclaim, never client JSON
-            with _adapter_turn(authority.runner._adapter_for_source(event.source), event):
+            with _adapter_turn(authority.runner._adapter_for_source(event.source), event), \
+                    _wait_evidence(authority, ref, row, live.source, event):
                 response = await _handle_compression_deferred_admission(authority, ref, row, event, captured)
             result = captured.get('terminal_result', captured.get('result'))
             from gateway.session_automation_retry import defer_claimed_refusal
@@ -794,6 +820,49 @@ async def _execute_claimed(authority, ref, row):
         api_execution.reset(api_token)
         admission_author.reset(author_token)
         viewer_turn.reset(viewer_token)
+
+
+def _wait_evidence(authority, ref, row, source, event):
+    """Bind the claim's network-wait evidence sink (``agent/turn_wait_evidence.py``) for its turn.
+
+    Bound only for a native foreground Telegram message. Every other row (API, internal,
+    automation, a restart-recovered row with no native envelope) binds nothing, so its wait stays
+    unrecorded rather than misattributed. The sink writes under this claim's exact owner epoch and
+    generation and answers only for the turn's own top-level agent on this conversation's lineage:
+    the variable reaches subagent threads and detached forks too (``copy_context``; a background
+    review or plugin fork keeps the platform, session id and depth 0, so ``_turn_origin`` marks it),
+    and ``bind_turn`` binds nothing on a single-profile gateway, so neither ambient scope nor a global
+    current session decides it."""
+    from gateway.config import Platform
+    if (source.platform != Platform.TELEGRAM or 'native_text_v1' not in row['payload'] or event.internal
+            or not isinstance(row.get('generation'), int)):
+        return nullcontext()
+    from contextlib import contextmanager
+    from agent.turn_wait_evidence import WaitBinding, admission_wait
+    store = authority_persistence(authority)
+    epoch, admission_id, generation, owner = authority.epoch, row['admission_id'], row['generation'], ref.session_id
+
+    def owns(agent):
+        return (getattr(agent, 'platform', None) == Platform.TELEGRAM.value
+                and not getattr(agent, '_turn_origin', None)
+                and not int(getattr(agent, '_delegate_depth', 0) or 0)
+                and authority.logical_owner(getattr(agent, 'session_id', None)) == owner)
+
+    binding = WaitBinding(
+        owns=owns,
+        record=lambda first, deadline: store.admissions.record_wait(
+            epoch=epoch, admission_id=admission_id, generation=generation, first_observed_at=first,
+            deadline_at=deadline),
+        clear=lambda: store.admissions.clear_wait(epoch=epoch, admission_id=admission_id, generation=generation))
+
+    @contextmanager
+    def bound():
+        token = admission_wait.set(binding)
+        try:
+            yield
+        finally:
+            admission_wait.reset(token)
+    return bound()
 
 
 def _adapter_turn(adapter, event):

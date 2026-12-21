@@ -214,11 +214,29 @@ class GoalState:
     # separate from ``last_turn_at`` because user and external-event turns are allowed to pierce
     # the floor without turning the goal into a sub-minute automatic poller.
     last_automatic_continuation_at: float = 0.0
-    # Needs-user pause: automatic blocker checks spent (MAX_BLOCKER_CHECKS, then a plain hold), when the
+    # External pause: automatic blocker checks spent (MAX_BLOCKER_CHECKS, then a plain hold), when the
     # next idle verify turn is due, and whether the turn just queued is that verify turn.
     blocker_checks: int = 0
     next_blocker_check_at: float = 0.0
     blocker_verify_pending: bool = False
+
+    # Captured when the blocker is saved, not when its turn or slow judge began.
+    blocker_since: float = 0.0
+    blocker_seq: int | None = None
+    resumed_at: float = 0.0
+    # A queued wake belongs to this round even after an in-place change of objective.
+    edited_round_key: str = ""
+    criteria_initialized: bool = False
+    evidence: dict[str, list[str]] = field(default_factory=dict)
+
+    def accepts_reply_at(self, submitted_at: float | None) -> bool:
+        """Unsequenced input must have been submitted strictly after this blocker."""
+        return bool(self.blocker_since and isinstance(submitted_at, (int, float)) and submitted_at > self.blocker_since)
+
+    def display_subgoals(self) -> list[str]:
+        if not self.evidence:
+            return list(self.subgoals)
+        return [("✓ " if self.evidence.get(text, [""])[0] == "done" else "○ ") + text for text in self.subgoals]
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -246,6 +264,12 @@ class GoalState:
             last_reason=data.get("last_reason"),
             paused_reason=data.get("paused_reason"),
             paused_by=str(data.get("paused_by") or ""),
+            resumed_at=float(data.get("resumed_at") or 0),
+            edited_round_key=str(data.get("edited_round_key") or ""),
+            blocker_since=float(data.get("blocker_since") or 0),
+            blocker_seq=data.get("blocker_seq"),
+            criteria_initialized=bool(data.get("criteria_initialized")),
+            evidence=data.get("evidence") or {},
             subgoals=contract_items("subgoals", raw_subgoals),
             waiting_on_pid=(int(data["waiting_on_pid"]) if data.get("waiting_on_pid") else None),
             waiting_on_pid_live_at_park=(
@@ -283,7 +307,7 @@ class GoalState:
     def render_subgoals_block(self) -> str:
         """Numbered ``- N. text`` block; empty when there are no subgoals."""
         return "\n".join(
-            f"- {i}. {text}" for i, text in enumerate(contract_items("subgoals", self.subgoals), start=1)
+            f"- {i}. {text}" for i, text in enumerate(contract_items("subgoals", self.display_subgoals()), start=1)
         )
 
     def _replacement_boundary(self) -> int:

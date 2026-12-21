@@ -172,14 +172,14 @@ async def test_acp_shutdown_cleanup_respects_the_settle_budget(monkeypatch):
     entered, release = asyncio.Event(), Event()
     worker_threads, session_closes = [], []
 
-    def local_session_ids():
+    def acp_session_ids():
         # The sweep's store read: it holds the worker thread until the test releases it.
         worker_threads.append(get_ident())
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(3)
         return ('idle',)
 
-    persistence = SimpleNamespace(bindings=SimpleNamespace(local_session_ids=local_session_ids))
+    persistence = SimpleNamespace(bindings=SimpleNamespace(acp_session_ids=acp_session_ids))
     authority = SimpleNamespace(sessions={}, persistence=persistence)
     runner = authority.runner = SimpleNamespace(session_authority=authority)
     monkeypatch.setattr(session_acp_lifecycle, 'end_idle_acp_session',

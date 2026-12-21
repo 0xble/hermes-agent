@@ -13,7 +13,8 @@ from tests.agent.pruning_helpers import _build, _compressor
 
 
 @pytest.mark.parametrize('path', ['proactive', 'micro'])
-@pytest.mark.parametrize('budget,chars', [(500, 9000), (4 * 1024 * 1024, 600_000)])
+# Highly repetitive results compress well. Exceed the decoded journal limit (2x budget).
+@pytest.mark.parametrize('budget,chars', [(500, 9000), (1024 * 1024, 600_000)])
 def test_proactive_prune_keeps_original_and_persistence_healthy(tmp_path, monkeypatch, caplog, budget, chars, path):
     calls = []
     def owner(method, **params):

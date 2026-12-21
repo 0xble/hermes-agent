@@ -3,21 +3,36 @@
 Fork patch identity: `managed-worker-restart-survival`.
 Contract tests: `tests/persistence_sqlite/core/test_detached_worker_readopt.py`, `tests/gateway/test_managed_worker_detach_survival.py`, `tests/gateway/test_managed_worker_interrupt_abi.py`.
 
-Load when changing managed-worker detach or re-adoption, `spare_live_workers`, the cross-epoch `admission-worker:` fence in `worker.adopt`, the worker's `DetachedRPC` persist resend, or socket peer-identity checks.
+Use this record for detached reservations, Stop, worker reattachment and replay of an unacknowledged write.
 
 ## Required behavior
 
-- A managed-worker turn whose `worker.persist` straddles a gateway owner restart is adopted by the next owner. The resend carries the same execution, sequence and digest under the new epoch. That gives 1 transcript mutation and 1 receipt, and the original admission settles. This holds whether the old owner had committed the write or not, and no work is replayed.
-- Re-adoption reattaches a verified live producer. The cross-epoch `admission-worker:` fence in `adopt_worker_execution` stays. The next owner "spares" the live execution into its epoch (`spare_live_workers`) before `recover_session_inputs` marks older-epoch admissions `unknown`. A dead, revoked, user-stopped or unverifiable worker stays fenced and settles `unknown` as before. A Stop lives only in the owner's memory, so before the first Stop reaches a detachable worker the owner marks its durable record `stopped` (`fence_stop`). The next owner's boot ends that worker's group instead of sparing it, even if the old owner crashed before the worker finished. The boot re-reads the fence inside its spare transaction, so a fence the still-serving predecessor writes during boot still wins. A fence that cannot be written ends the worker instead. A person's Stop that reaches a worker after hand-off, through `interrupt_managed` or the adopted-agent fallback, can no longer travel as a frame. It ends the group before the Stop is acknowledged, so an exiting predecessor cannot drop it, then fences the record. The successor's handshake re-reads the fence, so a fence written after the spare transaction still refuses the reattach. A system stop leaves the handed-off worker to the successor.
-- Peer identity is the kernel's, not the record's. The owner accepts a worker's private socket only when the peer pid matches the recorded pid and the peer uid is its own, and the kernel's birth for that pid still equals the recorded birth (the hello's birth is only the peer's claim, so a process that reused the pid is refused). Upstream #163990 still trusts the hello's birth. On Linux this is `SO_PEERCRED`. On macOS it is `LOCAL_PEERPID` and `getpeereid` (`hermes_cli.gateway_runtime_discovery.socket_peer_pid` / `socket_peer_uid`). A platform with neither cannot re-adopt. The worker's side is weaker: it accepts the first same-uid connector on its 0600 socket, without proof that the connector holds the new epoch. Same-user processes, including the turn's own tool children during the orphan window, are inside that trust boundary. This matches upstream and is a known limitation, not a guarantee.
-- The feature is opt-in behind `gateway.managed_workers` and `gateway.detached_workers`, both read from the session's frozen config, and only where the kernel names a unix socket's peer. Under launchd the worker already runs in its own session (`start_new_session`), outside the gateway job's process group. Under systemd it runs in a transient user scope.
-- A surviving worker can still be moving from the old owner's pipe to its listening socket. The new owner retries the handshake within `HANDSHAKE_SECONDS`. The boot fence ends any live worker it cannot safely resume.
-- Owner loss and malformed controls use `interrupt_source="system"`. A lost attempt retains its `owner_stop` accounting.
+A session opts in through its frozen `gateway.managed_workers` and `gateway.detached_workers` settings.
+The successor takes a reservation for the exact admission, execution and generation.
+A held execution stays out of ordinary lost-turn recovery until the owner can verify it.
+A verified worker resumes in its session's drain. It resends a pending `worker.persist`
+under the new epoch with the same execution, sequence and digest. Whether the old owner
+committed that write or missed it, the store records 1 transcript mutation and 1 receipt.
+
+Before sending Stop, the owner records it on the current generation's reservation.
+The successor restores that Stop even when an unverified hold becomes resumable later.
+If the owner cannot record the Stop, it ends the worker group after confirming the
+process birth. The previous owner refuses new controls after handoff with
+`runtime_draining`. A legacy reservation already marked `stopped` cannot transfer.
+
+The owner checks the peer's process ID, user ID and process birth before reattachment.
+Linux supplies `SO_PEERCRED`. macOS supplies `LOCAL_PEERPID` and `getpeereid`.
+The worker checks the connecting user's ID. It trusts processes running as that user
+and cannot independently prove that the connector owns the current epoch.
+The owner retries a socket that is still starting within `HANDSHAKE_SECONDS`.
+A refusal after the handshake is terminal for that attempt.
 
 ## Upstream alignment and retirement
 
-Ported from NousResearch/hermes-agent #157093 (base `aaec1339aa32`). Follow-ups #159159 and #163990 add Linux-specific hardening. The macOS peer-identity path is fork-local.
+Use the upstream reservation, hold, resume and receipt paths. The fork retains
+macOS peer verification, a fresh process birth check, bounded reconnects and
+generation-specific Stop handling. Retire each addition when the upstream
+implementation passes the corresponding contract on the supported hosts.
 
-Retire when the accepted upstream release carries detached re-adoption with macOS peer identity, and the contract tests pass without the fork change.
-
-Live proof is outstanding until an independently approved gateway restart re-adopts a real detached worker. `gateway.log` shows `Re-adopted managed worker` and the admission settles `completed`.
+For a separately authorized live restart, verify `Re-adopted managed worker` for the
+same execution, a single committed receipt and a completed admission.

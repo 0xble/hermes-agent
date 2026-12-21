@@ -193,7 +193,7 @@ async def test_queued_interrupt_placeholder_does_not_send_before_followup():
     runner._prepare_profile_scoped_inbound_message_text = AsyncMock(return_value="follow-up")
     runner._refresh_agent_cache_message_count = AsyncMock()
     ctx.session_id = "sid"
-    ctx.run_generation = 1
+    ctx.run_generation = runner._begin_session_run_generation(ctx.session_key)
     ctx._interrupt_depth = 0
     ctx.history = []
     ctx.context_prompt = None
@@ -217,7 +217,7 @@ async def test_queued_model_echo_of_interrupt_diagnostic_never_sends_before_foll
         session_key=key, session_id="sid", source=source, stream_consumer_holder=[None],
         mute_notification_reply=False, persist_user_display_kind=None, reply_expected=None,
         _status_thread_metadata=None, event_message_id=None, inbound_message_id="101",
-        run_generation=1, _interrupt_depth=0, history=[], context_prompt=None,
+        run_generation=runner._begin_session_run_generation(key), _interrupt_depth=0, history=[], context_prompt=None,
         result_holder=[None], _post_delivery_adapter=None,
         _cleanup_adapter=None, _cleanup_msg_ids=[], _cleanup_progress=False,
     )

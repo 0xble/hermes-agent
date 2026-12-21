@@ -10,6 +10,16 @@ import re
 import unicodedata
 from typing import Any, Optional
 
+from agent.i18n import t
+from agent.turn_explainers import TurnExplainersMixin
+
+# Only these machinery kinds may vanish on a bare silence marker.
+from session_rules.display_kinds import (
+    INTERNAL_NOTIFICATION_DISPLAY_KIND,
+    MACHINERY_DISPLAY_KINDS,
+    PRODUCER_NOTICE_DISPLAY_KINDS,
+)
+
 # Edge headers that mark an inbound message as sent by another agent session, not typed by the
 # user. Such a message may end in a bare silence marker. Relay's own parser uses the same value
 # class (``[^\s\]]+``), so both sides agree on what a header is.
@@ -235,11 +245,6 @@ _BRACKETED_SILENCE_MARKERS = tuple(
     sorted(m for m in LIVE_GATEWAY_SILENT_MARKERS if m.startswith("["))
 )
 
-# Persisted kinds of self-injected MessageEvent(internal=True) turns.
-INTERNAL_NOTIFICATION_DISPLAY_KIND = "internal_notification"
-# A producer's internal event naming a card (with display_text) retains this row kind.
-PRODUCER_NOTICE_DISPLAY_KINDS = frozenset({"process_complete", "async_delegation_complete"})
-MACHINERY_DISPLAY_KINDS = frozenset({INTERNAL_NOTIFICATION_DISPLAY_KIND, *PRODUCER_NOTICE_DISPLAY_KINDS})
 # Loop exit the agent stamps when a machinery turn ends with the model adding nothing
 # (agent/turn_empty_response.py NOTIFICATION_NO_REPLY_EXIT mirrors this; agent/ cannot import gateway/).
 NOTIFICATION_NO_REPLY_EXIT = "notification_no_reply"
@@ -251,6 +256,18 @@ PRODUCER_CARD_KINDS = frozenset({INTERNAL_NOTIFICATION_DISPLAY_KIND, *PRODUCER_N
 # Longer than any marker could plausibly be, even with stray punctuation.
 _MARKER_LENGTH_CAP = 64
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(?:.*)?$")
+
+
+def storage_failure_reply(result: dict, reason: str, error: str) -> str:
+    """Chat copy for a turn whose session storage failed. Once a tool may have run (the agent's structured
+    ``tools_may_have_run``, never parsed from ``error``) the copy asks the user to check before repeating
+    anything instead of the plain resend advice."""
+    if result.get("tools_may_have_run") is True:
+        return TurnExplainersMixin._format_turn_completion_explanation(
+            "session_persistence_failed", reason.partition(":")[2] or None, tools_may_have_run=True)
+    if reason.endswith(":disk") or "disk" in error:
+        return t("gateway.errors.session_storage_unavailable_disk")
+    return t("gateway.errors.session_storage_unavailable")
 
 
 def _strip_format_characters(text: str) -> str:
@@ -741,8 +758,10 @@ def display_metadata_for_event(event: Any) -> dict:
     """``{"display_text": ...}`` for an internal event whose producer named an async-result card, plus the
     ``title_preview`` (titler-only) a canonical admission committed for this exact event."""
     from gateway.session_display import admission_display
-    preview = admission_display(event).get("title_preview")
-    return {**_producer_card(event), **({"title_preview": preview} if preview else {})}
+    display = admission_display(event)
+    preview = display.get("title_preview")
+    return {**_producer_card(event), **({"title_preview": preview} if preview else {}),
+            **({"reply_to": display["reply_to"]} if display.get("reply_to") else {})}
 
 
 def persisted_user_metadata_for_event(event: Any) -> dict:

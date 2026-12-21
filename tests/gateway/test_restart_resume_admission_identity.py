@@ -27,13 +27,16 @@ async def test_resume_scheduler_admits_each_interruption_marker_once(tmp_path, c
     source = _source("resume-admission")
     source.message_id = "reply-anchor"
     entries = [
-        SimpleNamespace(session_key=f"resume-key-{i}", origin=source, resume_turn_id=f"resume-{i}")
+        SimpleNamespace(session_key=f"resume-key-{i}", origin=source, resume_turn_id=f"resume-{i}",
+                        session_id=f"session-{i}", last_resume_marked_at=i+1, resume_pending=True, suspended=False)
         for i in range(2)
     ]
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(
         restart_resume_policy="continue", durable_outbox_enabled=True,
     )
+    import threading
+    runner.session_store = SimpleNamespace(_lock=threading.RLock(), _entries={e.session_key: e for e in entries})
     runner._resume_pending_candidates = lambda _platform=None: entries
     runner._auto_resume_ready = lambda _entry: (adapter, source)
     # The fixture's own state map. ``_session_states`` is a runner method (the background-turn

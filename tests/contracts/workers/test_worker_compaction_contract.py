@@ -210,6 +210,7 @@ def test_publication_moves_the_conversation_and_the_worker_in_one_receipt(backen
     assert moved == json.loads(GoalState.from_json(GOAL).to_json())
     assert moved["goal"] == "ship it" and moved["status"] == "active"
     assert GoalState.from_json(parent_goal).status == "cleared"
+    assert (moved["round"], moved["resumed_at"], moved["edited_round_key"]) == (0, 0.0, "")
     # The worker now addresses the child; its old assignment is refused.
     assert wx.compression_lock_holder(**ident(epoch, generation=generation, sequence=2, session_id=CHILD)) is None
     with refused("permission_denied"):

@@ -27,6 +27,100 @@ class ResumeCandidates(list):
     breaker_tripped = False
 
 
+def _resume_candidate_allowed(runner, entry, platform, fronts, allow_resume) -> bool:
+    """Skip work already owned elsewhere and record a breaker refusal exactly once."""
+    if entry.session_key in getattr(runner, "_restart_followup_keys", ()):
+        # The restored prompt owns this recovery. Do not admit an empty synthetic turn
+        # against it or log the predecessor's decision before its real follow-up finishes.
+        return False
+    if entry.session_key in getattr(runner, "_startup_resume_inflight", ()):
+        # Its resume already runs; the pre-claim was handed to the adapter guard, so the
+        # running-session check below cannot see it.
+        return False
+    if platform is not None:  # an unfiltered sweep never reads the origin
+        logical_platform = getattr(entry.origin, "platform", None)
+        if logical_platform != platform and not (callable(fronts) and fronts(logical_platform)):
+            return False
+    if not allow_resume:
+        outcome = "noted" if runner._interruption_note_delivered(entry.session_key) else "skipped:restart-loop-breaker"
+        if outcome != "noted" and entry.session_key in getattr(runner, "_s2_note_ambiguous_keys", ()):
+            outcome += ":ambiguous-note"
+        runner._record_restart_resume_outcome(entry.session_key, outcome)
+        return False
+    return True
+
+
+def _track_resume(runner, task, keys, restore_tasks, restore_keys) -> None:
+    """Both the initial replay and a deferred authorization pass belong to startup recovery."""
+    if restore_tasks is not None:
+        restore_tasks.append(task)
+    if restore_keys is not None:
+        restore_keys.update(keys)
+    if getattr(runner, "_startup_restore_in_progress", False):
+        tasks = getattr(runner, "_startup_restore_tasks", None)
+        if tasks is None:
+            tasks = runner._startup_restore_tasks = []
+        if tasks is not restore_tasks:
+            tasks.append(task)
+
+
+def _queue_resume(runner, entry, adapter, source, token, claims, resume_tasks):
+    """Publish the preclaim and its matching replay task as one synchronous step."""
+    from gateway.run import _AGENT_PENDING_SENTINEL
+    from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
+
+    inflight = getattr(runner, "_startup_resume_inflight", None)
+    if inflight is None:
+        inflight = runner._startup_resume_inflight = set()
+    inflight.add(entry.session_key)
+    state = runner._session_state(entry.session_key)
+    state.turn.agent = _AGENT_PENDING_SENTINEL
+    state.turn.agent_published_event = asyncio.Event()
+    state.turn.turn_ended_event = asyncio.Event()
+    claim_ts = state.turn.started_ts = time.time()
+    claims[entry.session_key] = token
+    note_running_chat_owner(runner, entry.session_key, source)
+    runner._persist_active_agents()
+    resume_marker = getattr(entry, "resume_turn_id", None) or getattr(entry, "resume_marker_token", None)
+    event = runner._build_startup_resume_event(
+        source, resume_marker, human=bool(getattr(entry, "resume_human", True)))
+    event.metadata = dict(event.metadata or {}, resume_interruption=token,
+                          resume_session_id=entry.session_id, resume_claim_ts=claim_ts)
+    logger.debug(
+        "startup resume event constructed: session=%s marker=%r admission=%r internal=%r",
+        entry.session_key, resume_marker, getattr(event, "_outbox_admission_id", None),
+        getattr(event, "internal", None),
+    )
+    handle = runner._enqueue_replay(
+        priority=REPLAY_PRIORITY_RESUME,
+        kind="restart_auto_resume",
+        session_key=entry.session_key,
+        dispatch=lambda adapter=adapter, event=event, key=entry.session_key: (
+            runner._admit_startup_resume_event(adapter, event, key)
+        ),
+        profile_home=runner._resolve_profile_home_for_source(source),
+        on_drop=lambda key=entry.session_key, stamp=claim_ts: runner._drop_queued_resume(key, stamp),
+        gated=True,
+    )
+
+    async def _follow_resume(handle=handle):
+        turn = await runner._get_replay_scheduler().wait_for(handle)
+        if turn is not None:
+            await asyncio.shield(turn)
+
+    task = runner._retain_background_task(asyncio.create_task(_follow_resume()))
+    resume_tasks[entry.session_key] = task
+    task.add_done_callback(runner._late_failure_callback(
+        "background startup auto-resume task failed", level=logging.DEBUG,
+    ))
+    task.add_done_callback(
+        lambda done, key=entry.session_key, tasks=resume_tasks: (
+            tasks.pop(key, None) if tasks.get(key) is done else None
+        )
+    )
+    return task
+
+
 class RestartRecoveryMixin:
     if TYPE_CHECKING:
         def _primary_adapters(self) -> dict[Platform, BasePlatformAdapter]: ...
@@ -161,11 +255,12 @@ class RestartRecoveryMixin:
     def _interruption_note_delivered(self, session_key: str) -> bool:
         return session_key in getattr(self, "_s2_note_delivered_keys", ())
 
-    def _release_startup_preclaim(self, session_key: str) -> None:
+    def _release_startup_preclaim(self, session_key: str, claim_ts=None) -> None:
         """Drop the boot pre-claim sentinel; a real agent or a successor's claim is left alone."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         state = self._peek_session_state(session_key)
-        if state is not None and state.turn.agent is _AGENT_PENDING_SENTINEL:
+        if (state is not None and state.turn.agent is _AGENT_PENDING_SENTINEL
+                and (claim_ts is None or state.turn.started_ts == claim_ts)):
             self._release_running_agent_state(session_key)
 
     @staticmethod
@@ -218,8 +313,13 @@ class RestartRecoveryMixin:
             slots = self._startup_resume_slots = asyncio.Semaphore(_STARTUP_RESUME_CONCURRENCY)
         outcome = "skipped:dispatch-failed"
         task = None
+        claim_ts = (event.metadata or {}).get("resume_claim_ts")
         try:
             async with slots:
+                from gateway.run_restored_delivery import startup_resume_superseded
+                if startup_resume_superseded(self, event, session_key):
+                    outcome = "skipped:superseded"
+                    return
                 prime_revived_egress(adapter, event)
                 await adapter.handle_message(event)
                 session_tasks = getattr(adapter, "_session_tasks", {})
@@ -227,7 +327,7 @@ class RestartRecoveryMixin:
                 # Hand the pre-claim to the adapter guard before its task reaches the runner: a
                 # held sentinel bounces the resume into the pending slot, and every drain of it
                 # would bounce again until this coroutine released it.
-                self._release_startup_preclaim(session_key)
+                self._release_startup_preclaim(session_key, claim_ts)
                 if task is not None:
                     await asyncio.wait({task}, timeout=_STARTUP_RESUME_OPENING_S)
             if opening_complete is not None:
@@ -251,9 +351,9 @@ class RestartRecoveryMixin:
         finally:
             if opening_complete is not None:
                 opening_complete.set()
-            self._release_startup_preclaim(session_key)
+            self._release_startup_preclaim(session_key, claim_ts)
             getattr(self, "_startup_resume_inflight", set()).discard(session_key)
-            if outcome in ("resumed", "skipped:turn-failed"):
+            if outcome in ("resumed", "skipped:turn-failed", "skipped:superseded"):
                 # The turn ran and replied (or reported its failure) itself; no interruption note.
                 self._release_restart_followup_key(session_key)
                 self._record_restart_resume_outcome(session_key, outcome)
@@ -620,14 +720,9 @@ class RestartRecoveryMixin:
             return None, "stale"
         if self._is_session_running(entry.session_key):
             return None, "already-running"
-        from gateway.session_authorities import admission_owner, all_authorities
-        from gateway.session_persistence import authority_persistence
-        for authority in all_authorities(self):
-            owner = admission_owner(authority, entry.session_id)
-            if owner and any(row.status == "unknown"
-                             for sid in dict.fromkeys((entry.session_id, owner))
-                             for row in authority_persistence(authority).admissions.list(session_id=sid)):
-                return None, "admission-unknown"
+        from gateway.session_authorities import all_authorities, holds_admission
+        if any(holds_admission(a, entry.session_id) for a in all_authorities(self)):
+            return None, "admission-pending"
         source = self._restored_source(entry)
         adapter = self._delivery_adapter_for(source)
         authorization = self._resume_owner_authorized(entry.session_key, source)
@@ -648,8 +743,10 @@ class RestartRecoveryMixin:
         """Bound turn openings while retaining the actual turn as the session ordering owner."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         state = self._peek_session_state(session_key)
-        if state is None or state.turn.agent is not _AGENT_PENDING_SENTINEL:
-            await self._drop_queued_resume(session_key)
+        claim_ts = (event.metadata or {}).get("resume_claim_ts")
+        if state is None or state.turn.agent is not _AGENT_PENDING_SENTINEL or (
+                claim_ts is not None and state.turn.started_ts != claim_ts):
+            await self._drop_queued_resume(session_key, claim_ts)
             return None
         opening_complete = asyncio.Event()
         task = self._retain_background_task(asyncio.create_task(
@@ -661,9 +758,8 @@ class RestartRecoveryMixin:
         return task
 
     def _schedule_resume_pending_sessions(self, platform=None, *, restore_tasks=None, restore_keys=None,
-                                          candidates=_NOT_SUPPLIED, allow_resume=True, start_scheduler=None) -> int:
+                                          candidates=_NOT_SUPPLIED, allow_resume=True, start_scheduler=None, started=None) -> int:
         """Claim eligible interrupted sessions before spawning; record every terminal decision."""
-        from gateway.run import _AGENT_PENDING_SENTINEL
         candidates = self._resume_pending_candidates(platform) if candidates is _NOT_SUPPLIED else candidates
         if candidates is None:
             return 0
@@ -677,25 +773,27 @@ class RestartRecoveryMixin:
         fronts = getattr(relay, "fronts_platform", None)
         allow_resume = (allow_resume and not getattr(candidates, "breaker_tripped", False)
                         and not getattr(self, "_restart_resume_breaker_tripped", False))
+        from gateway.run_restored_delivery import resume_interruption_token
+        claims = self.__dict__.setdefault("_resume_interruption_claims", {})
+        cold = []
+        cold_homes = []
         for entry in candidates:
-            if entry.session_key in getattr(self, "_restart_followup_keys", ()):
-                # The restored prompt owns this recovery. Do not admit an empty synthetic turn
-                # against it or log the predecessor's decision before its real follow-up finishes.
+            if not _resume_candidate_allowed(self, entry, platform, fronts, allow_resume):
                 continue
-            if entry.session_key in getattr(self, "_startup_resume_inflight", ()):
-                # Its resume already runs; the pre-claim was handed to the adapter guard, so the
-                # running-session check below cannot see it.
+            token = resume_interruption_token(entry)
+            if claims.get(entry.session_key) == token:
                 continue
-            if platform is not None:  # an unfiltered sweep never reads the origin
-                logical_platform = getattr(entry.origin, "platform", None)
-                if logical_platform != platform and not (callable(fronts) and fronts(logical_platform)):
+            if started is not None:
+                live = self.session_store.lookup_by_session_key(entry.session_key)
+                if live is None or live.session_id != entry.session_id or resume_interruption_token(live) != token:
                     continue
-            if not allow_resume:
-                outcome = "noted" if self._interruption_note_delivered(entry.session_key) else "skipped:restart-loop-breaker"
-                if outcome != "noted" and entry.session_key in getattr(self, "_s2_note_ambiguous_keys", ()):
-                    outcome += ":ambiguous-note"
-                self._record_restart_resume_outcome(entry.session_key, outcome)
-                continue
+                entry = live
+            elif getattr(entry, "origin", None) is not None:
+                homes = self._unready_authorization_homes([self._restored_source(entry)])
+                if homes:
+                    cold_homes.extend(homes)
+                    cold.append(entry)
+                    continue
             ready = self._auto_resume_ready(entry)
             if ready is None:
                 _ready, reason = self._resume_admission(entry)
@@ -706,63 +804,15 @@ class RestartRecoveryMixin:
             # A native bot can own a platform the reconnecting Relay also fronts.
             if platform == Platform.RELAY and adapter is not relay:
                 continue
-            inflight = getattr(self, "_startup_resume_inflight", None)
-            if inflight is None:
-                inflight = self._startup_resume_inflight = set()
-            inflight.add(entry.session_key)
-            state = self._session_state(entry.session_key)
-            state.turn.agent = _AGENT_PENDING_SENTINEL
-            state.turn.agent_published_event = asyncio.Event()
-            state.turn.turn_ended_event = asyncio.Event()
-            state.turn.started_ts = time.time()
-            from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
-            note_running_chat_owner(self, entry.session_key, source)
-            self._persist_active_agents()
-            resume_marker = getattr(entry, "resume_turn_id", None) or getattr(entry, "resume_marker_token", None)
-            event = self._build_startup_resume_event(
-                source, resume_marker, human=bool(getattr(entry, "resume_human", True)))
-            logger.debug(
-                "startup resume event constructed: session=%s marker=%r admission=%r internal=%r",
-                entry.session_key, resume_marker, getattr(event, "_outbox_admission_id", None),
-                getattr(event, "internal", None),
-            )
-            handle = self._enqueue_replay(
-                priority=REPLAY_PRIORITY_RESUME,
-                kind="restart_auto_resume",
-                session_key=entry.session_key,
-                dispatch=lambda adapter=adapter, event=event, key=entry.session_key: (
-                    self._admit_startup_resume_event(adapter, event, key)
-                ),
-                profile_home=self._resolve_profile_home_for_source(source),
-                on_drop=lambda key=entry.session_key: self._drop_queued_resume(key),
-                gated=True,
-            )
-
-            async def _follow_resume(handle=handle):
-                turn = await self._get_replay_scheduler().wait_for(handle)
-                if turn is not None:
-                    await asyncio.shield(turn)
-
-            task = self._retain_background_task(asyncio.create_task(_follow_resume()))
-            resume_tasks[entry.session_key] = task
-            task.add_done_callback(self._late_failure_callback(
-                "background startup auto-resume task failed", level=logging.DEBUG,
-            ))
-            task.add_done_callback(
-                lambda done, key=entry.session_key, tasks=resume_tasks: (
-                    tasks.pop(key, None) if tasks.get(key) is done else None
-                )
-            )
-            if restore_tasks is not None:
-                restore_tasks.append(task)
-            if restore_keys is not None:
-                restore_keys.add(entry.session_key)
-            if getattr(self, "_startup_restore_in_progress", False):
-                tasks = getattr(self, "_startup_restore_tasks", None)
-                if tasks is None:
-                    tasks = self._startup_restore_tasks = []
-                tasks.append(task)
+            task = _queue_resume(self, entry, adapter, source, token, claims, resume_tasks)
+            if started is not None:
+                started.append(task)
+            _track_resume(self, task, [entry.session_key], restore_tasks, restore_keys)
             scheduled += 1
+        if cold:
+            deferred = self._retain_background_task(asyncio.create_task(
+                self._resume_candidates_when_prepared(cold_homes, cold, platform=platform)))
+            _track_resume(self, deferred, [entry.session_key for entry in cold], restore_tasks, restore_keys)
         if scheduled:
             if start_scheduler:
                 self._get_replay_scheduler().start()

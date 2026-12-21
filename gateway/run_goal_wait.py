@@ -8,6 +8,7 @@ from time import monotonic
 from typing import Any
 
 from gateway.session_persistence import authority_persistence
+from session_rules.automation import goal_round_key
 from persistence.core.errors import AuthorityRefusal
 from gateway.config import Platform
 from gateway.platforms.event import is_goal_continuation_event
@@ -21,14 +22,6 @@ def _settled(task):
     _SETTLING.discard(task)
     if not task.cancelled():
         task.exception()  # the observer may already have been cancelled
-
-
-def goal_round_key(state: Any) -> str:
-    """The goal round a continuation serves (the goal's identity and its round), as a digest so no
-    goal text lands in an admission id."""
-    import hashlib
-    ident = [getattr(state, "created_at", None), getattr(state, "round", 0), getattr(state, "last_wake_control_at", 0.0)]
-    return hashlib.sha256(json.dumps(ident, default=str).encode()).hexdigest()[:16]
 
 
 async def goal_continuation_is_current(runner, event, session_entry) -> bool:
@@ -60,10 +53,15 @@ async def goal_continuation_is_current(runner, event, session_entry) -> bool:
             return "legacy reminder for a replaced goal"
         if row_round is not None and goal_round_key(mgr.state) != row_round:
             return "goal replaced or a new round began"
-        if mgr.is_waiting():
-            return "goal parked on a wait barrier"
+        with mgr.unless_replaced():
+            if mgr.is_waiting():
+                return "goal parked on a wait barrier"
+        if mgr.superseded:
+            return "goal changed while checking its wait"
         if count_active_delegations(sid):
             return "a delegation of this session is still running"
+        if row_round and mgr.state.edited_round_key:
+            event.text = mgr.next_continuation_prompt(queued=event.text)
         return ""
     try:
         reason = await runner._run_in_executor_with_context(current)

@@ -15,6 +15,7 @@ import threading
 from typing import Any, Dict, List, Optional
 
 from hermes_cli._subprocess_compat import windows_hide_flags
+from tools.computer_use import cua_backend_daemon as _daemon
 from tools.computer_use import cua_backend_driver as _driver
 from tools.computer_use.cua_backend_parse import _extract_tool_result, _mcp_field, _tool_envelope
 
@@ -232,8 +233,9 @@ class _CuaDriverSession:
         # Phase marker surfaced by the ready-timeout error (issue #57025): when startup wedges, the caller
         # reports HOW FAR it got instead of an opaque "never reached ready".
         self._startup_phase = "binary-check"
+        start_failure = ""
         try:
-            params = self._connection_parameters()
+            params, driver_cmd, start_failure = await self._connection_parameters()
             _t_manifest = _time.monotonic()
             async with stdio_client(params) as (read, write):
                 self._startup_phase = "mcp-initialize"
@@ -250,7 +252,12 @@ class _CuaDriverSession:
                     await self._shutdown_event.wait()
         except BaseException as e:
             # Ordinary errors and anyio CancelledError alike: start() surfaces this.
-            self._setup_error = e
+            if isinstance(e, Exception) and start_failure and not self._ready_event.is_set() and (
+                    reason := await asyncio.to_thread(_daemon.connect_failure_reason, driver_cmd, start_failure)):
+                self._setup_error = RuntimeError(f"computer use could not start its cua-driver daemon: {reason}. Run "
+                                                 "`hermes computer-use doctor` for details.")
+            else:
+                self._setup_error = e
             self._ready_event.set()
             raise
         finally:
@@ -264,7 +271,7 @@ class _CuaDriverSession:
     # idempotent no-op (stop() already set it False). A plain bool write is atomic in CPython, so this is
     # safe from the bridge-loop thread without taking self._lock (which stop() may hold while awaiting this
     # coro's future). See #55048 Bug 1.
-    def _connection_parameters(self):
+    async def _connection_parameters(self):
         from mcp import StdioServerParameters
         from tools.computer_use import cua_backend as _cb
         from terminal_backends.local import _sanitize_subprocess_env
@@ -274,15 +281,22 @@ class _CuaDriverSession:
         if not driver_cmd and sandbox_inv is None:
             raise RuntimeError(_driver.cua_driver_install_hint())
         self._startup_phase = "manifest-discovery"
-        daemon = self._embedded_daemon
+        daemon, start_failure = self._embedded_daemon, ""
         if daemon is not None:
             (command, args), child_env = daemon.proxy_invocation(), daemon.child_env()
         elif sandbox_inv is not None:
             (command, args), child_env = sandbox_inv
         else:
             assert driver_cmd is not None
+            # macOS: start the shared daemon from the pinned bundle so `mcp` finds it and does not fall back
+            # to the driver's hardcoded /Applications/CuaDriver.app (#159687, #142314, #167160). The driver
+            # still relaunches /Applications if no daemon answers when `mcp` connects (one that exits after
+            # this start included); see the except below. No-op elsewhere.
+            self._startup_phase = "standard-daemon"
+            start_failure = await asyncio.to_thread(_daemon.start_standard_daemon, driver_cmd)
             (command, args), child_env = _driver._resolve_mcp_invocation(driver_cmd), _cb.cua_driver_child_env()
-        return StdioServerParameters(command=command, args=args, env=_sanitize_subprocess_env(child_env))
+        params = StdioServerParameters(command=command, args=args, env=_sanitize_subprocess_env(child_env))
+        return params, driver_cmd, start_failure
 
     def _startup_timeout(self) -> float:
         return 30.0

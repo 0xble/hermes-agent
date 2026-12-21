@@ -287,7 +287,7 @@ def test_foreign_ssh_handoff_survives_unrelated_checkpoint_writer(spawn):
     assert entry["ssh_binding"] == binding_record(session.ssh_binding)
 
 
-def test_completion_handoff_and_retained_result_preserve_node_and_route(spawn, registry, node, monkeypatch):
+def test_completion_handoff_and_retained_result_preserve_node_and_route(spawn, registry, node):
     peer = RecordedSSH(node)
     session = spawn(peer)
     session.notify_on_complete = True
@@ -303,9 +303,9 @@ def test_completion_handoff_and_retained_result_preserve_node_and_route(spawn, r
     assert session.ssh_binding is identity
     assert "Execution node: alpha (SSH: alpha-ssh)" in format_process_notification(event)
     from gateway import session_context
-    monkeypatch.setattr(session_context, "get_session_env", lambda key, default="": "parent-conversation"
-                        if key == "HERMES_SESSION_ID" else default)
-    retained = pr.load_completed_results()[session.id]
+    with session_context.preserved_session_context():
+        session_context.set_session_vars(session_id="parent-conversation")
+        retained = pr.load_completed_results()[session.id]
     assert retained.ssh_binding == identity and retained.pid_scope == "ssh"
     assert retained.owner_task_id == "parent-owner" and retained.session_key == "parent-chat"
     assert retained.output_buffer == "done\n"

@@ -7,7 +7,7 @@ import io
 import json
 import logging
 import threading
-import time as _real_time
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +15,7 @@ import pytest
 
 import run_agent
 from run_agent import AIAgent
+from agent import tool_executor
 from agent.error_classifier import FailoverReason
 from agent.memory_manager import MemoryManager
 from tests.agent import test_run_agent as _base
@@ -54,25 +55,19 @@ class TestExecuteToolCalls:
         messages = []
         with (
             patch("tools.calls.handle_function_call", return_value="ok") as mock_hfc,
-            # Patch the executor module's clock object instead of the shared
-            # built-in ``time`` module.  A process-wide ``time.sleep`` patch
-            # also intercepts unrelated retry/backoff loops running in other
-            # modules and makes this assertion depend on test-thread timing.
-            patch(
-                "agent.tool_executor.time",
-                SimpleNamespace(
-                    monotonic=_real_time.monotonic,
-                    time=_real_time.time,
-                    sleep=MagicMock(),
-                ),
-            ) as mock_time,
+            # Scope the fake to the executor's own ``time`` binding: patching
+            # "agent.tool_executor.time.sleep" replaces stdlib time.sleep for the
+            # whole process, so other threads (env-probe's subprocess.wait
+            # backoff) were counted as executor delays.
+            patch.object(
+                tool_executor, "time", MagicMock(wraps=time)) as executor_time,
         ):
             # The quiet spinner owns a background sleep loop. Disable it so this
             # assertion observes inter-call scheduling rather than presentation.
             agent.quiet_mode = False
             agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
         assert mock_hfc.call_count == 2
-        mock_time.sleep.assert_not_called()
+        executor_time.sleep.assert_not_called()
         tool_results = [m for m in messages if m["role"] == "tool"]
         assert [m["tool_call_id"] for m in tool_results] == ["c1", "c2"]
 

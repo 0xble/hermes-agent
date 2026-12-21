@@ -34,7 +34,7 @@ from gateway.run_goal_wait import admit_goal_continuation, pause_failed_goal, se
 from gateway.session_persistence import authority_persistence
 from gateway.shutdown_goal_wakes import track_goal_settlement
 from gateway.run_loop_wake import GatewayLoopWakeMixin
-from session_rules.automation import DEFAULT_MAX_TURNS
+from session_rules.automation import DEFAULT_MAX_TURNS, goal_round_key
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
     from gateway.run import GatewayRunner
@@ -53,6 +53,19 @@ _GOAL_STOP_PAUSE_REASON = "user-interrupted (/stop)"
 
 # A long loop cadence should not give a runnable but idle goal hours of priority.
 _IDLE_GOAL_LOOP_GRACE_SECONDS = 15 * 60
+
+
+def _goal_reply(event: Any, is_internal: bool) -> str | tuple[tuple[int, str], ...]:
+    """The human portion of this turn, never a gateway wake, hidden prompt or prior transcript row."""
+    from gateway.response_filters import display_kind_for_event
+    if (event is None or is_internal or getattr(event, "inherit_channel_pin", False)
+            or display_kind_for_event(event) or (getattr(event, "metadata", None) or {}).get("turn_author")):
+        return ""
+    reply = getattr(event, "_goal_reply", None)
+    if reply is not None:
+        return reply
+    reply = getattr(event, "text", None)
+    return reply if isinstance(reply, str) else ""
 
 
 def _admission_row_exists(conn, *, key) -> bool:
@@ -300,7 +313,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             from gateway.run_heartbeat_acceptance import admit_heartbeat
             if await admit_heartbeat(self, adapter, source, session_id, quick_key):
                 return
-            if not self._revived_sender_authorized(source, "heartbeat", session_id):
+            if not await self._authorize_source_prepared(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    source, lambda: self._revived_sender_authorized(source, "heartbeat", session_id)):
                 return  # an internal turn skips the inbound allowlist: re-check the saved sender
             internal = True
         if (
@@ -568,6 +582,10 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
                 logger.debug("goal stop: notice failed: %s", exc)
             return True
 
+    async def _goal_continuation_is_current(self, event, session_entry) -> bool:
+        from gateway.run_goal_wait import goal_continuation_is_current
+        return await goal_continuation_is_current(self, event, session_entry)
+
     def _post_turn_goal_identity(self, event, *, queued=False) -> dict[str, Any]:
         """Plain-data identity of the turn whose response the post-turn goal judge evaluates."""
         if event is None:
@@ -591,6 +609,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
         ) if key in metadata} if queued and instance is not None else None
         return {**({"terminal_wake": wake} if wake else {}),
                 "user_turn": self._is_user_turn_event(event),
+                "user_message": _goal_reply(event, not self._is_user_turn_event(event)),
                 "received_at": getattr(event, "_received_at", None),
                 "goal_instance": instance if type(instance) in (int, float) else None,
                 "loop_tick": loop_tick}
@@ -654,6 +673,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
         goal_instance: Optional[float] = None,
         invalidation_epoch: Optional[int] = None,
         run_generation: int | None = None, turn_received_at: float | None = None, stop_epoch: int | None = None,
+        user_message: str | tuple[tuple[int, str], ...] = "",
     ) -> None:
         """Judge after delivery and admit the continuation behind work already admitted to the route.
         If no admission or live adapter drain can own it, hand it to the durable goal-wait watcher.
@@ -692,6 +712,15 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
         if source is not None and not await automatic_route_available(self, source, idle_backoff=True):
             return
 
+        # A claimed event is constructed at dequeue. Only its original admission order
+        # tells us which parts were sent after the question, including across restarts.
+        if isinstance(user_message, tuple):
+            mark = mgr.state.blocker_seq if mgr.awaiting_user() else 0
+            user_message = "\n\n".join(text for seq, text in user_message
+                                       if mark is not None and seq > mark and isinstance(text, str))
+        elif mgr.awaiting_user() and not mgr.state.accepts_reply_at(turn_received_at):
+            user_message = ""
+
         # judge_goal() is a synchronous aux-LLM HTTP call (10-40 s; would block Discord heartbeats).
         # _run_in_executor_with_context carries the profile secret scope / aux runtime contextvars
         # without which aux credential resolution fails under multiplexing.
@@ -703,11 +732,14 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             if not is_current():
                 return {}
             with mgr.unless_replaced():
-                return mgr.evaluate_after_turn(
-                    final_response or "", user_initiated=user_initiated,
+                result = mgr.evaluate_after_turn(
+                    final_response or "", user_initiated=user_initiated or bool(user_message), user_message=user_message,
                     external_event=external_event, notice_event=notice_event,
                     turn_started_at=turn_started_at,
                 )
+                if mgr.superseded is True:
+                    return mgr.continue_after_edit(result) or result
+                return result
         from gateway.session_authorities import active_authority
         from gateway.session_runtime_workers import track_mutation
         authority = active_authority(self)
@@ -1022,9 +1054,10 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
         final_text = self._final_text_for_post_turn_hooks(agent_result, opening_event)
         from hermes_cli.goal_turn_outcome import is_successful_goal_turn
         setup_ended = getattr(event, "_setup_ended", False) is True
-        successful = not setup_ended and not self._turn_failed() and is_successful_goal_turn(
-            agent_result, final_text, succeeded=getattr(opening_event, "_agent_turn_succeeded", None),
-        )
+        successful = (not setup_ended and not self._turn_failed() and not self._turn_interrupted()
+                      and is_successful_goal_turn(
+                          agent_result, final_text, succeeded=getattr(opening_event, "_agent_turn_succeeded", None),
+                      ))
         if not successful:
             final_text = ""
         preempted = _human_preempted(agent_result)
@@ -1070,12 +1103,12 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             except Exception as exc:
                 logger.debug("post-turn session resolution failed: %s", exc)
                 return
-            # A failed continuation never reaches the evaluator; re-arm only this stamped goal turn.
-            await self._maybe_rearm_failed_goal_continuation(
-                event=event, successful=successful, retry_scheduled=retry_scheduled,
-                exhausted_synthetic=exhausted_synthetic, agent_result=agent_result, source=source,
-                session_entry=session_entry, invalidation_epoch=invalidation_epoch,
-            )
+        # A failed continuation never reaches the evaluator; re-arm only this stamped goal turn.
+        await self._maybe_rearm_failed_goal_continuation(
+            event=event, successful=successful, retry_scheduled=retry_scheduled,
+            exhausted_synthetic=exhausted_synthetic, agent_result=agent_result, source=source,
+            session_entry=session_entry, invalidation_epoch=invalidation_epoch,
+        )
         if exhausted_synthetic:
             from gateway.platforms.event import turn_origin_for_event
             origin = turn_origin_for_event(event)
@@ -1163,6 +1196,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             # A queued chain is judged once, on its terminal turn's response (identity above).
             goal_kwargs = {
                 "user_initiated": bool(identity.get("user_turn")), "external_event": external_event,
+                "user_message": identity.get("user_message", ""),
                 "notice_event": notice_event, "turn_received_at": identity.get("received_at", getattr(event, "_received_at", None)),
             }
             # A stamped continuation turn is judged only against the goal instance it served.
@@ -1204,10 +1238,20 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
     def _turn_failed() -> bool:
         """Whether the owner recorded this turn's result as failed (``session_ingress`` captures it
         around ``_handle_message``; turns outside an owner capture nothing)."""
+        return GatewayGoalsMixin._turn_result_flag("failed")
+
+    @staticmethod
+    def _turn_interrupted() -> bool:
+        """Whether this turn was stopped (a person's Stop, ``/stop``, a restart) rather than answered:
+        every stop path finishes with ``{interrupted: True, completed: False}``."""
+        return GatewayGoalsMixin._turn_result_flag("interrupted")
+
+    @staticmethod
+    def _turn_result_flag(flag: str) -> bool:
         from gateway.session_results import execution_result
         captured = execution_result.get() or {}
-        result = captured.get('terminal_result', captured.get('result'))
-        return isinstance(result, dict) and bool(result.get('failed'))
+        result = captured.get("terminal_result", captured.get("result"))
+        return isinstance(result, dict) and bool(result.get(flag))
 
     @staticmethod
     def _final_text_for_post_turn_hooks(agent_result, event=None) -> str:
@@ -1719,7 +1763,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             ):
                 if queue_owner is not None:
                     return  # never run a classic turn beside the authority
-                if not self._revived_sender_authorized(source, "loop", sid):
+                if not await self._authorize_source_prepared(source, lambda: self._revived_sender_authorized(source, "loop", sid)):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                     # An internal turn bypasses the inbound allowlist. Nothing ran: roll the tick back.
                     self._release_background_turn(reservation)
                     await self._run_in_executor_with_context(functools.partial(mgr.abandon_tick, tick=tick, rollback_started=True))

@@ -1063,7 +1063,7 @@ def refresh_goal_continuation(event: Any, session_id: str) -> Optional[str]:
                 dispatched=manager.state.last_automatic_continuation_at, round_number=manager.state.round)
         fingerprint = _definition_fingerprint("goal", raw)
         if fingerprint != metadata["goal_continuation_fingerprint"]:
-            prompt = manager.next_continuation_prompt()
+            prompt = manager.next_continuation_prompt(queued=event.text)
             if prompt is None:
                 return None
             event.text = prompt

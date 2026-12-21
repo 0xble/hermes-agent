@@ -1,4 +1,4 @@
-"""A compaction handoff larger than one worker receipt still lands atomically, and a refusal is sticky like any mandatory write."""
+"""Large handoffs use native receipts. Older staged receipts must still replay atomically."""
 import json
 import os
 
@@ -12,7 +12,7 @@ from persistence.sqlite.conversation._store.messages import get_messages_as_conv
 
 from agent.runtime_session_journal import OutboxCapacityError
 
-OVER_ENTRY_LIMIT = 4 * 1024 * 1024
+LEGACY_ENTRY_LIMIT = 4 * 1024 * 1024
 
 
 def _rows(count, size, role='assistant'):
@@ -25,11 +25,11 @@ def _stage_keys(db, *, chunks_only=False):
     return [key for key in keys if not (chunks_only and key.endswith('/binding'))]
 
 
-def test_in_place_archive_over_the_entry_limit_commits_atomically(worker):
+def test_in_place_archive_over_the_legacy_limit_commits_atomically(worker):
     db, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
     compacted = _rows(6, 900_000)
-    assert len(json.dumps(compacted).encode()) > OVER_ENTRY_LIMIT
+    assert len(json.dumps(compacted).encode()) > LEGACY_ENTRY_LIMIT
     assert store.archive_and_compact('owned', compacted, tail_count=0, model_config_patch=None) == 6
     assert store.failure is None and store.journal['pending'] == []
     assert [m['content'] for m in get_messages_as_conversation(db, 'owned')] == [m['content'] for m in compacted]
@@ -38,7 +38,7 @@ def test_in_place_archive_over_the_entry_limit_commits_atomically(worker):
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'after'}])
 
 
-def test_rotation_over_the_entry_limit_publishes_the_whole_child(worker):
+def test_rotation_over_the_legacy_limit_publishes_the_whole_child(worker):
     db, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
     assert store.try_acquire_compression_lock('owned', 'holder')
@@ -51,14 +51,14 @@ def test_rotation_over_the_entry_limit_publishes_the_whole_child(worker):
 
 
 @pytest.mark.parametrize('shape', ['monitor-242k', 'session-1m'])
-def test_a_prepared_split_of_a_real_session_shape_publishes_the_whole_child(worker, shape):
+def test_a_real_session_shape_publishes_the_whole_child(worker, shape):
     # Serialized sizes of the two live failures, rebuilt read-only from state.db: the ~242k-token monitor
     # session (229 rows, 4,504,567 bytes, largest row 133,139) and the ~1M-token session (217 rows, 5,242,236).
     db, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
     assert store.try_acquire_compression_lock('owned', 'holder')
     rows = (_rows(228, 19_100) + _rows(1, 133_000)) if shape == 'monitor-242k' else _rows(217, 24_100)
-    assert len(json.dumps(rows).encode()) > OVER_ENTRY_LIMIT
+    assert len(json.dumps(rows).encode()) > LEGACY_ENTRY_LIMIT
     store.publish_compression_child(parent_session_id='owned', child_session_id='child', source='cli',
         messages=rows, system_prompt='prefix', compression_lock_holder='holder')
     assert store.scope['session_id'] == 'child' and store.failure is None and store.journal['pending'] == []
@@ -68,11 +68,13 @@ def test_a_prepared_split_of_a_real_session_shape_publishes_the_whole_child(work
     assert store.failure is None
 
 
-def test_a_single_row_the_owner_cannot_take_is_refused_and_latches_the_failure(worker):
+def test_a_single_row_the_owner_cannot_take_is_refused_and_latches_the_failure(worker, monkeypatch):
+    from agent import runtime_session_store as rss
+    monkeypatch.setattr(rss, 'RECEIPT_PAYLOAD_MAX_BYTES', LEGACY_ENTRY_LIMIT)
     db, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
     with pytest.raises(OutboxCapacityError):
-        store.archive_and_compact('owned', _rows(1, OVER_ENTRY_LIMIT + 200_000), tail_count=0, model_config_patch=None)
+        store.archive_and_compact('owned', _rows(1, LEGACY_ENTRY_LIMIT + 200_000), tail_count=0, model_config_patch=None)
     # Mandatory like the receipt it belongs to: a caller that swallows the error still sees it at flush.
     assert store.failure == 'outbox_full' and store.journal['pending'] == []
     assert [m['content'] for m in get_messages_as_conversation(db, 'owned')] == ['old']
@@ -114,8 +116,10 @@ def test_a_reference_over_the_staged_budget_is_refused_before_any_chunk_is_decod
 
 
 @pytest.mark.parametrize('prior', ['failure', 'pending'])
-def test_a_capacity_refusal_never_overwrites_an_earlier_failure_or_pending_receipt(worker, prior):
+def test_a_capacity_refusal_never_overwrites_an_earlier_failure_or_pending_receipt(worker, prior, monkeypatch):
+    from agent import runtime_session_store as rss
     from agent.runtime_session_store import WorkerPersistenceError
+    monkeypatch.setattr(rss, 'RECEIPT_PAYLOAD_MAX_BYTES', 10000)
     _, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
     if prior == 'failure':
@@ -236,34 +240,6 @@ def test_finishing_an_execution_never_drops_another_executions_chunks(worker):
     assert len(_stage_keys(db, chunks_only=True)) == 1  # the chunk of 'worker/other' survive 'worker' finishing
 
 
-@pytest.mark.parametrize('limit', ['MAX_STAGED_BYTES', 'MAX_STAGED_CHUNKS'])
-def test_a_plan_the_owner_would_refuse_is_refused_before_the_first_chunk(worker, monkeypatch, limit):
-    from persistence.workers import vocabulary as wc
-    db, store = worker
-    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
-    # 6 chunks of ~0.9 MB each: only the patched limit is exceeded, so each branch is proven alone.
-    monkeypatch.setattr(wc, limit, 4 * 1024 * 1024 if limit == 'MAX_STAGED_BYTES' else 2)
-    _assert_refused_without_a_send(db, store, monkeypatch, _rows(6, 900_000))
-
-
-def test_a_handoff_over_the_owners_row_limit_is_refused_before_the_first_chunk(worker, monkeypatch):
-    db, store = worker
-    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
-    rows = _rows(1001, 2_500)
-    assert len(json.dumps(rows).encode()) > 2 * 1024 * 1024
-    _assert_refused_without_a_send(db, store, monkeypatch, rows)
-
-
-def _assert_refused_without_a_send(db, store, monkeypatch, rows):
-    calls = []
-    rpc = store.rpc
-    monkeypatch.setattr(store, 'rpc', lambda method, **params: (calls.append(params), rpc(method, **params))[1])
-    with pytest.raises(OutboxCapacityError):
-        store.archive_and_compact('owned', rows, tail_count=0, model_config_patch=None)
-    # Nothing was sent, so no pending receipt is left that the owner could never accept.
-    assert store.failure == 'outbox_full' and store.journal['pending'] == [] and not calls and _stage_keys(db) == []
-
-
 def test_staged_chunks_survive_a_child_that_finishes_itself_and_die_with_the_owner(worker):
     # A child that finishes itself never reaches the live-child sweep, so its staged rows must
     # still be dropped; the owner's staged rows must not, until the owner itself ends.
@@ -293,48 +269,30 @@ def test_chunks_staged_for_an_abandoned_compaction_are_dropped_when_the_executio
     assert _stage_keys(db) == []
 
 
-def test_every_multi_row_chunk_fits_the_budget_including_list_overhead():
-    from agent.runtime_session_compression import STAGE_CHUNK_BYTES, _encoded_size, _stage_chunks
-    base = _encoded_size({'role': 'assistant', 'content': ''})
-    # Two rows whose own encoded sizes sum to just under the budget: only the enclosing brackets and
-    # separator push the joined list over it, so a packer that ignored them would keep both together.
-    first = {'role': 'assistant', 'content': 'a' * (500_000 - base)}
-    second = {'role': 'assistant', 'content': 'b' * (STAGE_CHUNK_BYTES - 1 - 500_000 - base)}
-    assert _encoded_size(first) + _encoded_size(second) == STAGE_CHUNK_BYTES - 1
-    assert _encoded_size([first, second]) > STAGE_CHUNK_BYTES
-    chunks = _stage_chunks([first, second])
-    assert chunks == [[first], [second]] and all(_encoded_size(chunk) <= STAGE_CHUNK_BYTES for chunk in chunks)
+@pytest.mark.parametrize('size', [12, 2500])
+def test_more_than_a_thousand_rows_land_in_one_receipt(worker, monkeypatch, size):
+    db, store = worker
+    rows = _rows(1001, size)
+    calls = []
+    rpc = store.rpc
+    monkeypatch.setattr(store, 'rpc', lambda method, **params: (calls.append(params['operation']), rpc(method, **params))[1])
+    assert store.archive_and_compact('owned', rows, tail_count=0, model_config_patch=None) == len(rows)
+    assert calls == ['compression.archive']
+    assert [m['content'] for m in get_messages_as_conversation(db, 'owned')] == [m['content'] for m in rows]
+    assert _stage_keys(db) == [] and store.failure is None and not store.journal['pending']
 
 
-def test_a_best_effort_archive_over_the_row_limit_is_refused_without_latching(worker, monkeypatch):
+def test_a_best_effort_archive_over_the_byte_limit_is_refused_without_latching(worker, monkeypatch):
+    from agent import runtime_session_store as rss
     _, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
     rows = [{'role': 'assistant', 'content': 'x'} for _ in range(1001)]
     calls = []
     rpc = store.rpc
     monkeypatch.setattr(store, 'rpc', lambda method, **params: (calls.append(params), rpc(method, **params))[1])
+    monkeypatch.setattr(rss, 'RECEIPT_PAYLOAD_MAX_BYTES', 10000)
     with pytest.raises(OutboxCapacityError):
         store.archive_and_compact_best_effort('owned', rows, tail_count=0, model_config_patch=None)
-    # Optional work: nothing sent, no pending receipt, and the next mandatory write still lands.
     assert store.failure is None and store.journal['pending'] == [] and not calls
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'next'}])
     assert store.failure is None and store.journal['pending'] == []
-
-
-def test_a_short_row_list_over_the_owners_row_limit_is_refused_even_when_it_fits_inline(worker, monkeypatch):
-    db, store = worker
-    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
-    rows = [{'role': 'assistant', 'content': 'x'} for _ in range(1001)]
-    assert len(json.dumps(rows).encode()) < 2 * 1024 * 1024
-    _assert_refused_without_a_send(db, store, monkeypatch, rows)
-
-
-def test_a_payload_with_nothing_to_stage_is_left_to_the_entry_cap(worker, monkeypatch):
-    _, store = worker
-    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
-    # Empty row lists, the size is all in a scalar: no reference may be emitted, as no chunk would bind it.
-    sent = []
-    monkeypatch.setattr(store, '_apply', lambda operation, payload, **kw: sent.append((operation, payload)) or {'value': None})
-    payload = dict(messages=[], model_config_patch={'k': 'x' * (3 * 1024 * 1024)}, watermark=None, lock_holder=None, tail_count=0)
-    assert store._stage_oversized('compression.archive', payload) is payload
-    assert sent == []

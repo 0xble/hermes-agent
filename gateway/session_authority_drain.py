@@ -6,12 +6,59 @@ from dataclasses import asdict
 from functools import partial
 from gateway.session_contract import CANONICAL_GATEWAY_PROTOCOL
 from gateway.session_events import READ_THEN_LOCK_READS
+from gateway.reply_delivery import reconcile_local_replies
+from gateway.session_persistence import authority_persistence
 import asyncio
 import sqlite3
 import threading
 
 
 class SessionAuthorityDrainMixin:
+    async def _resolved_unknown(self, ref, requested, group, prepared, captured, record, *, on_commit=None):
+        from gateway.session_authority import admission_row
+
+        if on_commit is not None:
+            on_commit(record)  # first, inside the shielded commit follow-up: nothing before it can be cancelled
+        admission_id = record.admission_id
+        row = admission_row(record)
+        if len(group) > 1:
+            from gateway.session_queue_batch import compile_claim
+            row = compile_claim(row, [admission_row(r) for r in group])
+        await asyncio.to_thread(reconcile_local_replies, authority_persistence(self), self.physical_target(ref))
+        self.pending_results.pop(admission_id, None)
+        # A resolution racing recovery leaves publication, delivery and collection to the drain. A
+        # conversation idle retirement let go between the commit and this follow-up has no drain:
+        # bring it back first, so the captured answer reaches its viewers.
+        live = self.sessions.get(ref.session_id)
+        if live is None:
+            from gateway.session_retirement import restore_retired
+            restore_retired(self, ref.session_id)
+            live = self.sessions.get(ref.session_id)
+        drain_owns = live is not None and live.event_stream.execution.get('admission_id') == admission_id
+        if live is not None:  # the questions the lost turn asked are decided with it
+            live.controls.settle_restored(ref.session_id, record.generation)
+        if not drain_owns:
+            from gateway.session_ingress import deliver_resolved
+            from gateway.session_settlement_recovery import _publish_completion, release_media_after_delivery
+            try:
+                # ``shown``: a full disk already ended the turn for its viewers with this answer.
+                if prepared is not None and row['owner_epoch'] == self.epoch and not captured.get('shown'):
+                    live = self.sessions[ref.session_id]
+                    with live.event_stream.lock:
+                        _publish_completion(self, live, ref, row, row,
+                                            captured['result'].get('final_response') or '', captured)
+                await deliver_resolved(self, admission_id, owed=prepared is not None and row['owner_epoch'] == self.epoch)
+            finally:
+                release_media_after_delivery(self, row)
+        else:
+            from gateway.session_settlement_recovery import hand_collection_to_drain
+            hand_collection_to_drain(self, admission_id)
+        self._publish_pending(ref)
+        self._schedule(ref)
+        if requested != admission_id:
+            row = admission_row(await authority_persistence(self).aio.admissions.get(admission_id=requested))
+        return self._receipt(row)
+
     async def _refuse_head(self, ref, live, admission_id, reason):
         """Cancel only the refused input. Its successors revalidate independently."""
         from gateway.session_runtime_workers import track_mutation
@@ -295,7 +342,7 @@ class SessionAuthorityDrainMixin:
                 live.pending_retry_pending = False
                 live.pending_retry_local_info = False
 
-    async def _execute_claimed(self, ref, live, row):
+    async def _execute_claimed(self, ref, live, row, *, resume=None):
         """Run the claimed admission: ``(response, outcome)``. The executing stamp clears the moment
         execution returns. A lost managed worker may leave recovery to the next claim attempt
         (``settled_unknown``); otherwise pause the FIFO and re-raise ManagedExecutionUnknown."""
@@ -304,6 +351,9 @@ class SessionAuthorityDrainMixin:
         from gateway.session_managed_worker import ManagedExecutionUnknown
         try:
             try:
+                if resume is not None:
+                    from gateway.session_managed_worker import resume_managed
+                    return await resume_managed(self, ref, row, resume), 'completed'
                 from gateway.session_open import settled
                 await settled(ref)
                 review = getattr(live.review, '_background_review_run', None)
@@ -388,51 +438,3 @@ class SessionAuthorityDrainMixin:
                 return
             if not await self._run_claimed(ref, live, row):
                 return
-
-    async def _run_claimed(self, ref, live, row):
-        """Execute and settle one claimed admission; False when the drain must stop after it."""
-        from gateway.session_managed_worker import ManagedExecutionUnknown
-        admission_id = row['admission_id']
-        from gateway.run_plugin_injection import admission_turn_scope
-        try:
-            with admission_turn_scope(self, ref, live, row):
-                response, outcome = await self._execute_claimed(ref, live, row)
-            if outcome in ('settled_unknown', 'deferred'):
-                self.deferred_resets.pop(live.route, None)  # no settlement follows, as below
-                return True
-            from gateway.session_settlement_recovery import requeue_shutdown_unstarted
-            if await requeue_shutdown_unstarted(self, ref, live, row):
-                return True  # the next claim refuses (runtime_draining) and pauses this FIFO
-            if admission_id in getattr(self, 'detached_resumes', {}):
-                # This claim is about to settle without its spared worker (a route that never
-                # reached execute_managed): end the worker instead of orphaning it.
-                from gateway.session_detached_workers import drop_unresumed
-                await drop_unresumed(self, row)
-        except BaseException as exc:
-            # No settlement follows (a lost managed worker, a cancelled drain): the turn is never
-            # replayed, so its deferred reset is dropped (the next turn re-detects the overflow),
-            # never left to fire after a later settled turn with a stale entry.
-            self.deferred_resets.pop(live.route, None)
-            from gateway.session_ingress import fire_post_delivery
-            await fire_post_delivery(self, admission_id)  # cancelled mid-turn: as an adapter task's finally
-            if isinstance(exc, ManagedExecutionUnknown):
-                return False
-            raise
-        finally:
-            self.take_admission_raw(admission_id)  # also a claim that failed before execution
-        from gateway.session_runtime_workers import track_mutation
-        from gateway.session_settlement_recovery import settle_and_deliver
-        delivery = track_mutation(self, settle_and_deliver(self, live, ref, row, response, outcome))
-        try:
-            advance = await asyncio.shield(delivery)
-        except asyncio.CancelledError:
-            # Keep this FIFO's drain live until the committed reply has been handed off.
-            # Cleanup itself is separately tracked and must not delay the next turn.
-            try:
-                await asyncio.shield(delivery)
-            except Exception:
-                import logging
-                logging.getLogger(__name__).exception(
-                    'Delivery of admission %s failed after its drain was cancelled', row['admission_id'])
-            raise
-        return advance

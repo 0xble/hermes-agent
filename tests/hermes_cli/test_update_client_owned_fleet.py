@@ -113,16 +113,21 @@ def test_windows_socket_pause_excludes_client_before_marker_or_resume_debt(fleet
     f = fleet_fakes
     monkeypatch.setattr(gateway, "find_windows_gateway_services", lambda **kw: [])
     monkeypatch.setattr(windows, "_owned_gateway_pids", lambda pids, **kw: list(pids))
-    marker, pause = Mock(return_value=True), Mock(return_value={"pausing": True})
-    monkeypatch.setattr(windows, "_write_update_planned_stop_marker", marker)
-    monkeypatch.setattr(control_socket, "pause_gateway_for_update", pause)
+    prepare = Mock(side_effect=lambda homes, force: (homes, force))
+    pause = Mock(return_value=({"pausing": True, "pid": f.normal}, True))
+    monkeypatch.setattr(windows, "_prepare_windows_pause", prepare)
+    monkeypatch.setattr(control_socket, "query_gateway_control_checked", pause)
     profiles, _services, service_pids, running = windows._discover_windows_gateways()
-    debts, mapped, _acks = windows._request_socket_pauses(running, profiles, service_pids)
+    targets = windows._windows_pause_targets(running, profiles)
+    markers = windows._planned_stop_markers(targets, profiles, service_pids)
+    debts, legacy, acks = windows._request_socket_pauses(targets, profiles, service_pids)
 
     assert debts == {"normal": f.normal}
-    assert mapped == [f.normal]
-    marker.assert_called_once_with(f.homes[f.normal], f.normal)
-    pause.assert_called_once_with(f.homes[f.normal])
+    assert list(markers) == [f.normal]
+    prepare.assert_called_once_with({f.normal: f.homes[f.normal]}, False)
+    pause.assert_called_once()
+    assert pause.call_args.args == (f.homes[f.normal], "pause-for-update")
+    assert not legacy and acks == [{"pausing": True, "pid": f.normal}]
 
 
 @pytest.mark.platforms("windows")

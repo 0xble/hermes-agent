@@ -6,9 +6,9 @@ import hashlib
 import json
 import sqlite3
 from typing import Any, Mapping, MutableMapping, Optional, Sequence, TypeVar
-from session_rules.turns import ABSORBED_MESSAGE_UIDS, MESSAGE_UID, TOOL_CALL_UIDS, uid_list, coalesce_tool_call_id
+from session_rules.turns import ABSORBED_MESSAGE_UIDS, MESSAGE_UID, TOOL_CALL_UIDS, uid_list, coalesce_tool_call_id, newest_handoff_messages, stamp_message_uid
 from persistence.sqlite._state.common import _json_or, _placeholders
-from persistence.sqlite.conversation._store.rules import TOOL_CALL_UID, stamp_message_uid
+from persistence.sqlite.conversation._store.rules import TOOL_CALL_UID
 
 _MessageRow = TypeVar("_MessageRow", dict[str, Any], sqlite3.Row)
 
@@ -16,7 +16,7 @@ _MessageRow = TypeVar("_MessageRow", dict[str, Any], sqlite3.Row)
 def _compaction_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for message in messages:
         stamp_message_uid(message)
-    return _newest_message_uid_rows(messages)
+    return newest_handoff_messages(messages)
 
 
 def _newest_message_uid_rows(rows: Sequence[_MessageRow]) -> list[_MessageRow]:

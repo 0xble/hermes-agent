@@ -39,7 +39,7 @@ _REASONING_FIELDS = ("reasoning", "reasoning_content", *_SIDECARS)
 _METADATA_FIELDS = ("display_kind", "display_metadata", "api_content", "codex_reasoning_items", "platform_message_id")
 _IDENTITY_FIELDS = ("message_uid", "absorbed_message_uids", "tool_call_uids", "tool_call_uid")
 _LIVE_MISSING_METADATA = ("display_kind", "display_metadata")
-_UNOWNED_FIELDS = frozenset({"role", "timestamp", "repair_target", "db_row_snapshot", "data_use", "restored_from_store", *_METADATA_FIELDS, *_IDENTITY_FIELDS})
+_UNOWNED_FIELDS = frozenset({"role", "timestamp", "repair_target", "db_row_snapshot", "data_use", "restored_from_store", "tool_write_retry", *_METADATA_FIELDS, *_IDENTITY_FIELDS})
 _OWNED_FIELDS = tuple(f.name for f in fields(NewMessage) if f.name not in _UNOWNED_FIELDS)
 _PR_URL = re.compile("/pull/", re.IGNORECASE | re.ASCII)
 # Multimodal content is stored NUL-sentinel-prefixed, and SQL ``length()`` counts characters before the first NUL.
@@ -53,6 +53,7 @@ class _StoredRow:
     visibility: RowVisibility = RowVisibility.ACTIVE
     # The display slot an in-place prune kept for a rewritten row (its group's first row id), else None.
     display_slot: Optional[int] = None
+    tool_attempts: dict[str, set[str]] = field(default_factory=dict)
 
     @property
     def reactions(self) -> list[dict[str, Any]]:
@@ -391,10 +392,21 @@ def _placed(pairs: Sequence[tuple[str, _StoredRow]]) -> list[tuple[int, str, _St
     slots: dict[tuple[str, tuple[Any, ...]], int] = {}
     first_by_uid: dict[str, dict[str, tuple[Any, ...]]] = {}
     placed = []
+    # A non-tool UID with a single active occurrence owns its archived
+    # versions' slot as well. Historical duplicate active rows stay visible.
+    live: dict[tuple[str, str], int] = {}
+    for sid, row in pairs:
+        uid = row.message.message_uid
+        if uid and row.visibility is RowVisibility.ACTIVE and not _model_only(row):
+            live[sid, uid] = live.get((sid, uid), 0) + 1
     for sid, row in pairs:
         if row.visibility is RowVisibility.REWOUND or _model_only(row):
             continue
-        key = _fold_summary_carrier(row, _display_key(row), first_by_uid.setdefault(sid, {}))
+        by_uid = first_by_uid.setdefault(sid, {})
+        key = _fold_summary_carrier(row, _display_key(row), by_uid)
+        uid = row.message.message_uid
+        if uid and row.message.role != "tool" and live.get((sid, uid)) == 1:
+            key = by_uid.get(uid, key)
         placed.append((slots.setdefault((sid, key), row.display_slot if row.display_slot is not None else row.id), sid, row))
     return placed
 

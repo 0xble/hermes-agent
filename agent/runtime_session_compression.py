@@ -35,34 +35,21 @@ def _prune_pair(original, replacement):
     return [before, after]
 
 
-# One receipt is capped at 4 MiB. A compaction hands the whole compacted transcript over, so a long
-# session outgrows it (a ~1M-token session was ~4.8 MB). Above STAGE_OVER_BYTES the row lists travel as
-# separate staged chunks and the atomic archive/publish receipt carries only a reference. A chunk is
-# packed to STAGE_CHUNK_BYTES of encoded rows; rows are never split, so one row larger than that
-# travels alone and is bounded only by the 4 MiB entry cap.
-STAGE_OVER_BYTES = 2 * 1024 * 1024
-STAGE_CHUNK_BYTES = 1024 * 1024
-STAGE_CHUNK_ROWS = 500
+# What the owner's held-row compare (held_row_mismatches) reads from a row that carries its stored
+# digest: the row is addressed by _row_id or message_uid and compared by the digest alone.
+_CAS_DIGEST_FIELDS = ('role', '_row_id', 'message_uid', '_db_persisted', '_db_row_snapshot')
 
 
-def _encoded_size(value):
-    import json
-    return len(json.dumps(value, allow_nan=False).encode())
-
-
-def _stage_chunks(rows):
-    """Greedy chunks under the budget. A row over it travels alone, and the journal admits or refuses it."""
-    chunks, current, size = [], [], 2
-    for row in rows:
-        row_size = _encoded_size(row) + 2  # the list's separator
-        if current and (size + row_size > STAGE_CHUNK_BYTES or len(current) >= STAGE_CHUNK_ROWS):
-            chunks.append(current)
-            current, size = [], 2
-        current.append(row)
-        size += row_size
-    if current:
-        chunks.append(current)
-    return chunks
+def _held_cas_row(message):
+    """One held row for ``held_for_cas``. A row with a stored-row digest travels as its identity and
+    digest only, since the owner compares nothing else for it; sending its body too doubled a
+    prune's receipt and could push it past the journal cap (#150588). A persisted row without a
+    digest keeps its handoff body, which is what the owner compares then. Unpersisted rows are
+    dropped by the caller: the owner skips them."""
+    from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS
+    if isinstance(message.get('_db_row_snapshot'), str):
+        return {k: message[k] for k in _CAS_DIGEST_FIELDS if k in message}
+    return {k: v for k, v in message.items() if k in HANDOFF_MESSAGE_FIELDS or k == '_db_persisted'}
 
 
 class RuntimeSessionCompressionMixin:
@@ -77,73 +64,6 @@ class RuntimeSessionCompressionMixin:
 
     def _apply(self, operation, payload, *, best_effort=False, patience_s=None):  # implemented by RuntimeSessionStore
         raise NotImplementedError
-
-    def _latch_capacity_refusal(self):
-        """Latch a mandatory capacity refusal only when no earlier write is pending."""
-        from agent.runtime_session_journal import OutboxCapacityError
-        from agent.runtime_session_store import WorkerPersistenceError
-        with self.lock:
-            if self.failure:
-                raise WorkerPersistenceError(self.failure)
-            if self.journal['pending']:
-                raise WorkerPersistenceError('pending_receipt')
-            self.failure = 'outbox_full'
-        raise OutboxCapacityError('outbox_full')
-
-    def _refuse_over_row_limit(self, payload, *, latch=True):
-        """Refuse a handoff list over the owner's row limit before anything is journaled or sent.
-
-        The owner validates the lists against that limit whether they travel inline or staged, so one
-        over it can never be accepted and its receipt would stay pending. A mandatory write latches
-        ``outbox_full``; an optional one (``latch=False``) only raises, so the turn's later mandatory
-        writes still land.
-        """
-        from agent.runtime_session_journal import OutboxCapacityError
-        from persistence.workers.vocabulary import HANDOFF_PROJECTED_FIELDS, MAX_HANDOFF_ROWS
-        if any(len(payload[field]) > MAX_HANDOFF_ROWS for field in HANDOFF_PROJECTED_FIELDS
-               if isinstance(payload.get(field), list)):
-            if latch:
-                self._latch_capacity_refusal()
-            raise OutboxCapacityError('outbox_full')
-
-    def _stage_oversized(self, operation, payload):
-        """Return *payload* unchanged when one receipt can carry it, else with its row lists staged.
-
-        Each chunk is its own small receipt, so none can exceed the entry limit. They are inert until the
-        archive/publish receipt that names them commits, and that handler consumes them in its own
-        transaction: the compaction stays one atomic write. A chunk is as mandatory as the receipt it
-        belongs to, so a refused one (a single row over the limit) raises and latches ``outbox_full``
-        like any other mandatory capacity rejection, before anything is published, so the failure
-        stays visible to flush and finish even if the caller swallows the exception.
-        """
-        from persistence.workers.vocabulary import MAX_STAGED_BYTES, MAX_STAGED_CHUNKS, STAGEABLE_FIELDS
-        self._refuse_over_row_limit(payload)
-        if _encoded_size(payload) <= STAGE_OVER_BYTES:
-            return payload
-        plan = {field: _stage_chunks(payload[field]) for field in STAGEABLE_FIELDS
-                if isinstance(payload.get(field), list) and payload[field]}
-        if not plan:
-            # Nothing to stage (the size is all in a scalar such as model_config_patch): a reference with
-            # no chunk would have no binding to consume, so the normal entry admission decides instead.
-            return payload
-        import secrets
-        # The owner matches staged chunks against the consuming receipt's exact targets.
-        from agent.runtime_session_journal import check_receipt
-        owners = sorted(set(check_receipt(self.scope, operation, payload)))
-        # The owner refuses a reference over its aggregate budget only after every chunk is held, which
-        # would leave an unreplayable pending receipt. Refuse the whole plan here, before the first send.
-        if (sum(len(chunks) for chunks in plan.values()) > MAX_STAGED_CHUNKS
-                or sum(_encoded_size(chunk) for chunks in plan.values() for chunk in chunks) > MAX_STAGED_BYTES):
-            self._latch_capacity_refusal()
-        token, staged, out = secrets.token_hex(16), {}, dict(payload)
-        for field, chunks in plan.items():
-            for index, chunk in enumerate(chunks):
-                self._apply('compression.stage', dict(token=token, field=field, index=index, rows=chunk,
-                                                     owners=owners, operation=operation))
-            staged[field] = len(chunks)
-            out[field] = []
-        out['staged'] = {'token': token, 'fields': staged}
-        return out
 
     def _append_compression_messages(self, session_id, messages, compression_lock_holder,
                                      turn_lease_holder, turn_lease_ttl_seconds):
@@ -214,11 +134,8 @@ class RuntimeSessionCompressionMixin:
         # The lease-less staleness fence (#124102): the owner re-verifies the caller's held rows
         # inside its commit transaction. The projection keeps the closed handoff fields plus the
         # persistence marker the CAS compare reads; anything else stays worker-local.
-        from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS
         cas = None if held_for_cas is None else [
-            {k: v for k, v in m.items()
-             if k in HANDOFF_MESSAGE_FIELDS or k == '_db_persisted'}
-            for m in held_for_cas if isinstance(m, dict)]
+            _held_cas_row(m) for m in held_for_cas if isinstance(m, dict) and m.get('_db_persisted')]
         payload = dict(
             messages=_handoff_rows(compacted_messages),
             model_config_patch=model_config_patch, watermark=watermark, lock_holder=lock_holder,
@@ -226,20 +143,18 @@ class RuntimeSessionCompressionMixin:
             unresolved_held=unresolved,
             held_messages=None if held_messages is None else _handoff_rows(held_messages),
             held_for_cas=cas)
-        # An optional prune stays refused when it is too big (its caller keeps the original transcript);
-        # only a compaction that must land is staged.
-        if best_effort:
-            self._refuse_over_row_limit(payload, latch=False)
-        result = self._apply('compression.archive', payload if best_effort else self._stage_oversized('compression.archive', payload),
-                             best_effort=best_effort)
+        # A lease-less prune can keep the original transcript on refusal. A
+        # mandatory handoff must remain visible to flush even if its caller catches it.
+        optional = best_effort or (held_for_cas is not None and lock_holder is None)
+        result = self._apply('compression.archive', payload, best_effort=optional)
         if 'stale_held_history' in result:
             from agent.context_compressor import StaleHeldHistory
             raise StaleHeldHistory(result['stale_held_history'])
         from agent.runtime_session_store import apply_row_annotations
         apply_row_annotations(compacted_messages, result['annotations'])
         # Adopt the committed generation as the owner stored it: one dict per message_uid.
-        from persistence.sqlite.conversation._store.identity import _newest_message_uid_rows
-        compacted_messages[:] = _newest_message_uid_rows(compacted_messages)
+        from session_rules.turns import newest_handoff_messages
+        compacted_messages[:] = newest_handoff_messages(compacted_messages)
         # The worker's local context version (the prompt-cache clock's compaction witness): every
         # in-place rewrite archives through here, a prune or micro-compaction included.
         self.context_rewrites = getattr(self, 'context_rewrites', 0) + 1
@@ -281,16 +196,16 @@ class RuntimeSessionCompressionMixin:
             compression_lock_holder=None, require_compression_lease=True, require_lease_refresh=False,
             lease_ttl_seconds=300.0, watermark=None, watermark_ceiling=None):
         self._session(parent_session_id)
-        result = self._apply('compression.publish', self._stage_oversized('compression.publish', dict(
+        result = self._apply('compression.publish', dict(
             child_session_id=child_session_id, source=source,
             messages=_handoff_rows(messages), model=model, model_config=model_config, system_prompt=system_prompt,
             cwd=cwd, profile_name=profile_name, compression_lock_holder=compression_lock_holder,
             require_compression_lease=require_compression_lease, require_lease_refresh=require_lease_refresh,
-            lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling)))
+            lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling))
         from agent.runtime_session_store import apply_row_annotations
         apply_row_annotations(messages, result['annotations'])
-        from persistence.sqlite.conversation._store.identity import _newest_message_uid_rows
-        messages[:] = _newest_message_uid_rows(messages)
+        from session_rules.turns import newest_handoff_messages
+        messages[:] = newest_handoff_messages(messages)
 
     def _compression_receipt_journal(self, candidate, result):
         assignment = result.get('worker_assignment')

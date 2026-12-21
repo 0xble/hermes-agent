@@ -33,6 +33,7 @@ class _Adapter:
             self.peak = max(self.peak, self.running)
             try:
                 await self.release.wait()
+                event._agent_turn_succeeded = True
             finally:
                 self.running -= 1
 
@@ -52,7 +53,7 @@ async def test_resumed_turn_openings_are_admitted_a_few_at_a_time(monkeypatch):
     adapter, runner = _Adapter(release), _runner()
     total = run_startup._STARTUP_RESUME_CONCURRENCY + 3
     tasks = [asyncio.create_task(runner._run_startup_resume_event(
-        adapter, SimpleNamespace(session_key=f"s{i}"), f"s{i}")) for i in range(total)]
+        adapter, SimpleNamespace(session_key=f"s{i}", metadata={}), f"s{i}")) for i in range(total)]
     for _ in range(20):
         await asyncio.sleep(0)
     assert len(adapter.started) == run_startup._STARTUP_RESUME_CONCURRENCY
@@ -69,7 +70,7 @@ async def test_long_resumed_turn_releases_its_slot_after_the_opening_window(monk
     adapter, runner = _Adapter(release), _runner()
     total = run_startup._STARTUP_RESUME_CONCURRENCY + 3
     tasks = [asyncio.create_task(runner._run_startup_resume_event(
-        adapter, SimpleNamespace(session_key=f"s{i}"), f"s{i}")) for i in range(total)]
+        adapter, SimpleNamespace(session_key=f"s{i}", metadata={}), f"s{i}")) for i in range(total)]
     await asyncio.sleep(0.5)
     # Every session opened although no turn has finished; each caller still waits for its turn.
     assert len(adapter.started) == total
@@ -92,12 +93,12 @@ async def test_shared_replay_cap_releases_long_turn_openings(monkeypatch):
     states = {key: SimpleNamespace(turn=SimpleNamespace(agent=_AGENT_PENDING_SENTINEL))
               for key in ("s0", "s1")}
     runner._peek_session_state = states.get
-    runner._release_startup_preclaim = lambda key: setattr(states[key].turn, "agent", None)
+    runner._release_startup_preclaim = lambda key, claim_ts:  setattr(states[key].turn, "agent", None)
     scheduler = runner._get_replay_scheduler()
     handles = [scheduler.enqueue(
         priority=REPLAY_PRIORITY_RESUME, kind="restart_auto_resume", session_key=key,
         dispatch=lambda key=key: runner._admit_startup_resume_event(
-            adapter, SimpleNamespace(session_key=key), key,
+            adapter, SimpleNamespace(session_key=key, metadata={}), key,
         ),
     ) for key in states]
     scheduler.start()

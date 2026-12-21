@@ -13,16 +13,18 @@ from hermes_cli.goals.kanban_loop import (
     KANBAN_GOAL_FINALIZE_TEMPLATE,
     run_kanban_goal_loop,
 )
-from hermes_cli.goals.manager import (
+from hermes_cli.goals.prompts import (
     CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE,
+    GOAL_CONTINUATION_PREFIX,
+    _AUTONOMOUS_REPLY_RULES as _AUTONOMOUS_REPLY_RULES,
+)
+from hermes_cli.goals.manager import (
     DEFAULT_GATE_MAX_RETRIES,
     DEFAULT_GATE_TIMEOUT_SECONDS,
-    GOAL_CONTINUATION_PREFIX,
     GoalPersistenceError,
     GoalRowCorrupt,
     JUDGE_BACKGROUND_BLOCK_TEMPLATE,
     JUDGE_EVIDENCE_BLOCK_TEMPLATE,
-    _AUTONOMOUS_REPLY_RULES as _AUTONOMOUS_REPLY_RULES,
     _BLOCKED_ON_USER_RE as _BLOCKED_ON_USER_RE,
     _BLOCKED_PAUSE_PREFIX as _BLOCKED_PAUSE_PREFIX,
     _BLOCKED_PAUSE_RE as _BLOCKED_PAUSE_RE,
