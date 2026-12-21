@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from gateway.config import PlatformConfig
-from gateway.platforms import webhook_ingress
+from gateway.platforms import webhook, webhook_coalesce, webhook_ingress
 from gateway.platforms.webhook import WebhookAdapter, _INSECURE_NO_AUTH
 
 
@@ -41,6 +41,28 @@ def _capture_admissions(adapter, monkeypatch):
 def _coalesce_route(**coalesce):
     return {"secret": _INSECURE_NO_AUTH, "prompt": "PR {pull_request.number}: {action}",
             "coalesce": coalesce or {"key": "pull_request.number"}}
+
+
+def _hold_timers(adapter, monkeypatch):
+    """Keep receipt I/O inside the simulated burst. Only the coalescer's sleep is virtual."""
+    release = asyncio.Event()
+    elapsed = []
+
+    async def sleep(delay):
+        await release.wait()
+        elapsed.append(delay)
+
+    monkeypatch.setattr(webhook_coalesce, "asyncio", SimpleNamespace(
+        sleep=sleep, create_task=asyncio.create_task, CancelledError=asyncio.CancelledError,
+    ))
+
+    async def expire(*delays):
+        release.set()
+        await asyncio.gather(*adapter._coalescer._timers.values())
+        await asyncio.gather(*adapter._background_tasks)
+        assert elapsed == pytest.approx(delays)
+
+    return expire
 
 
 def _mock_request(body: bytes, route_name: str = "pr", delivery_id: str = ""):
@@ -92,6 +114,7 @@ async def test_rapid_same_entity_events_dispatch_once_with_latest(monkeypatch):
     is dropped by idempotency before coalescing and is not counted."""
     adapter = _make_adapter(routes={"pr": _coalesce_route(key="pull_request.number", window_seconds=0.05)})
     admitted = _capture_admissions(adapter, monkeypatch)
+    expire = _hold_timers(adapter, monkeypatch)
 
     statuses = []
     for i, action in enumerate(["opened", "synchronize", "synchronize"]):
@@ -104,8 +127,9 @@ async def test_rapid_same_entity_events_dispatch_once_with_latest(monkeypatch):
     assert json.loads(other.text)["status"] == "coalesced"
     assert admitted == []
 
-    await asyncio.sleep(0.15)
+    await expire(0.05, 0.05)
 
+    assert len(admitted) == 2
     events = {e.message_id: e for e in admitted}
     assert set(events) == {"d2", "other"}
     assert "PR 7: synchronize" in events["d2"].text and "3 webhook events" in events["d2"].text
@@ -118,18 +142,23 @@ async def test_max_wait_caps_starvation_and_unresolved_key_dispatches_immediatel
     adapter = _make_adapter(routes={"pr": _coalesce_route(key="pull_request.number", window_seconds=10,
                                                           max_wait_seconds=0.1)})
     admitted = _capture_admissions(adapter, monkeypatch)
+    expire = _hold_timers(adapter, monkeypatch)
+    now = 1000.0
+    monkeypatch.setattr(webhook, "time", SimpleNamespace(time=lambda: now))
 
     # An event without the key field must not be folded into a shared "{pull_request.number}" group.
     resp = await adapter._handle_webhook(_mock_request(_payload(None, "created"), delivery_id="nokey"))
     assert json.loads(resp.text)["status"] == "accepted"
     assert len(admitted) == 1
 
-    # A stream faster than the 10s window still dispatches once max_wait (0.1s) elapses.
+    # The third arrival at 40 ms leaves 60 ms until the first event's 100 ms deadline.
     for i in range(3):
         await adapter._handle_webhook(_mock_request(_payload(5), delivery_id=f"s{i}"))
-        await asyncio.sleep(0.02)
-    await asyncio.sleep(0.15)
+        now += 0.02
+    assert len(admitted) == 1
+    await expire(0.06)
     assert len(admitted) == 2
+    assert admitted[-1].message_id == "s2"
     assert "3 webhook events" in admitted[-1].text
 
 
