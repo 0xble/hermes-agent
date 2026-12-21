@@ -126,7 +126,11 @@ def _chmod_pinned_inode(path: Path, mode: int) -> None:
     """
     if hasattr(os, "O_PATH"):
         # O_PATH|O_NOFOLLOW pins a swapped-in symlink itself instead of failing.
-        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            # SQLite's last holder can unlink a sidecar after the lstat.
+            return
         try:
             st_mode = os.fstat(fd).st_mode
             if stat.S_ISLNK(st_mode):

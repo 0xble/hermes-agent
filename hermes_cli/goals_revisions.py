@@ -370,6 +370,7 @@ class GoalRevisionsMixin:
         state.clear_wait()
         if reset_budget:
             state.turns_used = 0
+            state.round += 1
 
     @snapshot_control
     def stop_waiting(self, *, resume: bool = False) -> bool:

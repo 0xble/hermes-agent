@@ -140,7 +140,6 @@ class TestForegroundTimeoutCap:
         assert call_kwargs[1]["timeout"] == FOREGROUND_MAX_TIMEOUT
         assert "error" not in result or result["error"] is None
 
-
 class TestPromotionKeepsTheDetachmentGuard:
     def test_over_cap_timeout_with_shell_backgrounding_is_still_refused(self):
         """Independent-review witness: a promoted `cmd &` started a tracked shell that exited at once

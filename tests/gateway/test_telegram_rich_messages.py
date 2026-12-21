@@ -294,6 +294,24 @@ def test_blockquote_markdown_normalization_does_not_touch_code_examples():
     assert normalize_blockquote_markdown(inline) == inline
 
 
+def test_rich_payload_removes_malformed_standalone_pipe_but_keeps_code_pipe():
+    adapter = _make_adapter({"rich_messages": "always"})
+    content = (
+        "I checked the actual production schedules.\n"
+        " | \n"
+        "Today's bookings: hourly\n\n"
+        "```text\n"
+        "| literal pipe |\n"
+        "```"
+    )
+
+    markdown = adapter._rich_message_payload(content)["markdown"]
+
+    assert "\n | \n" not in markdown
+    assert "Today's bookings: hourly" in markdown
+    assert "| literal pipe |" in markdown
+
+
 def test_expandable_blockquote_preserves_code_regions_while_rendering_prose():
     from plugins.platforms.telegram.rich_markdown import normalize_blockquote_markdown
 

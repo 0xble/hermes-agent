@@ -381,8 +381,8 @@ class SessionAuthorityDrainMixin:
                 await settle_viewer_close(self, ref.session_id)  # a close that arrived mid-turn
                 if live.rescan:
                     continue
-                from gateway.session_retirement import retire_at_idle
-                await retire_at_idle(self, ref, live)
+                from gateway.session_prompt_suggestion import retire_or_offer_at_idle
+                await retire_or_offer_at_idle(self, ref, live)
                 if live.rescan:
                     continue  # a wake during retirement belongs to this still-running drain
                 return

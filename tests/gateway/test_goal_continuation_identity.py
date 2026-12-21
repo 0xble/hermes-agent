@@ -66,6 +66,12 @@ async def _control_event(runner, record):
 
 
 async def _post_turn_event(runner):
+    from types import MethodType
+    from gateway.run_busy import GatewayBusySessionMixin
+
+    runner._prefetch_queued_voice_transcript = lambda event, adapter: None
+    for method in ("_overflow_queue", "_enqueue_fifo"):
+        setattr(runner, method, MethodType(getattr(GatewayBusySessionMixin, method), runner))
     runner.adapter._session_tasks = {runner.target.session_key: asyncio.current_task()}
     # Exercise the actual judge/manager and shared constructor, not a hand-built event.
     from hermes_cli.goals import GoalManager
@@ -77,7 +83,6 @@ async def _post_turn_event(runner):
         manager.state.last_automatic_continuation_at = 0.0
         manager._save()
     runner._session_key_for_source = lambda source: runner.target.session_key
-    runner._enqueue_fifo = lambda key, event, adapter: adapter._pending_messages.update({key: event})
     runner._goal_max_turns_from_config = lambda: 50
     runner._goal_min_continuation_gap_from_config = lambda: 0
     runner._defer_goal_status_notice_after_delivery = AsyncMock()
@@ -89,7 +94,9 @@ async def _post_turn_event(runner):
         await runner._post_turn_goal_continuation(
             session_entry=runner.target, source=runner.target.origin, final_response="partial progress",
         )
-    return runner.adapter._pending_messages[runner.target.session_key]
+    pending = runner.adapter._pending_messages[runner.target.session_key]
+    overflow = runner._overflow_queue(runner.target.session_key)
+    return overflow[-1] if overflow else pending
 
 
 def _pause_before(action):
@@ -699,7 +706,7 @@ async def test_approved_control_continuation_refreshes_after_subgoal_add(
 
 
 @pytest.mark.asyncio
-async def test_current_continuation_survives_progress_and_resume_but_not_unstamped_ingress(state):
+async def test_current_continuation_survives_progress_but_not_budget_reset_or_unstamped_ingress(state):
     from gateway.wake import WakeSuperseded, admit_internal_event
     from hermes_cli.goals import GoalManager
     from hermes_cli.session_controls import goal_continuation_is_current
@@ -722,6 +729,12 @@ async def test_current_continuation_survives_progress_and_resume_but_not_unstamp
         current._gateway_accepted = True
 
     runner.adapter.handle_message = AsyncMock(side_effect=accept)
+    with pytest.raises(WakeSuperseded):
+        await admit_internal_event(runner.adapter, event)
+    runner.adapter.handle_message.assert_not_awaited()
+    runner.adapter._pending_messages.clear()
+    event = await _post_turn_event(runner)
+    assert event.metadata["goal_continuation_round"] == manager.state.round
     await admit_internal_event(runner.adapter, event)
     runner.adapter.handle_message.assert_awaited_once_with(event)
     event.metadata.pop("goal_continuation_instance")  # Legacy fingerprint-only events fail closed too.

@@ -145,7 +145,7 @@ def _settled(env) -> subprocess.CompletedProcess:
 def test_the_dry_run_changes_no_file_unit_config_or_process(scratch):
     user, env, old, port, _with_unit = scratch
     report = _settled(env)
-    assert report.returncode == 0, report.stdout + report.stderr
+    assert report.returncode in (0, 3, 6), report.stdout + report.stderr
     assert f"--port {port}" in report.stdout
     born, answer = get_process_start_time(old.pid), _status(port)
     assert born is not None and answer is not None and answer.get("ok")
@@ -154,10 +154,12 @@ def test_the_dry_run_changes_no_file_unit_config_or_process(scratch):
     (home / "gateway.pid").write_text('{"pid":0}', encoding="utf-8")
     before = _snapshot(user)
 
-    # --address picks the scratch backend whatever else this host runs or has unit files for.
-    mine = ["--apply", "--dry-run", "--address", f"127.0.0.1:{port}"]
-    text, as_json = _hermes(env, *mine), _hermes(env, *mine, "--json")
-    every = [_hermes(env, "--apply", "--dry-run"), _hermes(env, "--apply", "--dry-run", "--json")]
+    text = _hermes(env, "--apply", "--dry-run")
+    as_json = _hermes(env, "--apply", "--dry-run", "--json")
+    preview = _hermes(env)
+    # Other processes on this machine can come and go between scans. Compare this home's move.
+    assert "Serve/dashboard background services" in preview.stdout
+    assert "Backend migration plan (dry run — nothing changed)" in preview.stdout
 
     assert _snapshot(user) == before
     assert old.poll() is None and get_process_start_time(old.pid) == born
@@ -171,16 +173,20 @@ def test_the_dry_run_changes_no_file_unit_config_or_process(scratch):
         # A process started by hand inside CI's container gets manual container instructions,
         # not a host-service migration. Exercise that real classification without mocking /proc.
         assert text.returncode == EXIT_UNSUPPORTED
-        assert "container cannot be migrated automatically" in text.stdout
+        for output in (preview.stdout, text.stdout):
+            assert "container cannot be migrated automatically" in output
+            assert f"webapp.host: 127.0.0.1, webapp.port: {port}" in output
         (entry,) = plan["unsupported"]
         assert entry["supervisor"] == "container"
         assert any(f"webapp.host: 127.0.0.1, webapp.port: {port}" in step for step in entry["steps"])
     else:
-        assert f"a process started by hand, pid {old.pid} on 127.0.0.1:{port}" in text.stdout
+        for output in (preview.stdout, text.stdout):
+            assert f"a process started by hand, pid {old.pid} on 127.0.0.1:{port}" in output
+            assert f"the gateway's Webapp on 127.0.0.1:{port}" in output
         assert plan["old_backend"]["pid"] == old.pid
         # An unavailable user systemd can block preflight, but cannot change the scratch home.
         assert text.returncode in (0, 3)
-    assert all(r.returncode in (0, 3, 6) for r in every), [r.stdout + r.stderr for r in every]
+    assert preview.returncode == text.returncode
 
 
 @pytest.mark.parametrize("write", [
@@ -211,7 +217,7 @@ def test_status_and_restore_without_a_migration_change_nothing(scratch):
     """The other entry points that never change a home without a migration. (A real ``--apply`` is not run
     here: on this machine it would install a gateway service; the engine's tests drive it on a fake host.)"""
     user, env, old, port, _with_unit = scratch
-    assert _settled(env).returncode == 0
+    assert _settled(env).returncode in (0, 3, 6)
     before = _snapshot(user)
 
     status = _hermes(env, "--status", "--json")

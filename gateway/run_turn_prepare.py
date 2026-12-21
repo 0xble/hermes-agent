@@ -699,6 +699,9 @@ class GatewayTurnPrepareMixin:
         from gateway.run_loop_acceptance import loop_tick_is_current
         if not await loop_tick_is_current(self, event, session_entry.session_id):
             return  # its /loop was stopped or replaced while the tick waited in the queue
+        from gateway.run_goal_wait import goal_continuation_is_current
+        if not await goal_continuation_is_current(self, event, session_entry):
+            return
         from gateway.meeting_lane import apply_reasoning_default
         await apply_reasoning_default(self, event, session_key)
         return source, session_entry, session_key

@@ -30,10 +30,13 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
-# Keep checkout-home guards independent of tests that monkeypatch the process-wide os module.
+# Keep checkout-home guards independent of tests that monkeypatch the process-wide os and time
+# modules: those patches are still live when ``_hermetic_environment`` tears down.
 _REAL_LSTAT = os.lstat
+_REAL_MONOTONIC = time.monotonic
 
 import pytest
 
@@ -594,7 +597,25 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch, request):
 
     assert_no_checkout_homes()
     yield
+    _join_profile_scoped_threads()
     assert_no_checkout_homes()
+
+
+# Off-loop profile-scoped deliveries (``on_session_open``, ``pre_command``) run on daemon threads a
+# test does not await. One still running when monkeypatch unwinds resolves a symbolic profile id
+# against the restored cwd, the checkout, and seeds ``fixture/`` there for every later test.
+_PROFILE_SCOPED_THREADS = ("hermes-pre-command",)
+_PROFILE_SCOPED_THREAD_JOIN_S = 30.0
+
+
+def _join_profile_scoped_threads():
+    deadline = _REAL_MONOTONIC() + _PROFILE_SCOPED_THREAD_JOIN_S
+    for thread in threading.enumerate():
+        if thread.name in _PROFILE_SCOPED_THREADS and thread is not threading.current_thread():
+            thread.join(max(0.0, deadline - _REAL_MONOTONIC()))
+    stuck = [t.name for t in threading.enumerate() if t.name in _PROFILE_SCOPED_THREADS and t.is_alive()]
+    if stuck:
+        raise AssertionError(f"profile-scoped delivery threads outlived the test: {stuck}")
 
 
 @pytest.fixture(autouse=True)

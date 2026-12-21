@@ -6,16 +6,17 @@ Canonical source: `/Users/brianle/Repos/hermes-agent`, published as
 [`0xble/hermes-agent`](https://github.com/0xble/hermes-agent), branch `main`.
 Upstream is [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent),
 default branch `main`, remote `upstream-live`. Accepted release baseline:
-`v1.0.6`, `bfc3c81caa2837c53baa6930c3c9a458b1c0acc0`.
-The release was published on 2026-12-16 at 11:03 PM UTC and passed the 24-hour wait before selection.
+`v1.0.7`, `364f6582025d4c9c85690e1030924699f175b02d`.
+[The release](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.7)
+was published on 2026-12-18 at 7:05:25 AM UTC and passed the 24-hour wait before selection.
+The previous stable baseline `v1.0.6` (`bfc3c81caa2837c53baa6930c3c9a458b1c0acc0`) remains an ancestor.
 The previous matured-main checkpoint
 `5c1abd257d0cc1b531ffee6e50bef0621aa49dc4` contains stable release `v0.23.1`
 (`3b421578588243f920886e6fe79a6faa87ea026e`), which Brian selected explicitly for
 the sync/v0.23.1-prep candidate, and follows Brian's matured-main selection policy.
 Fork policy checks classify only changes beyond this immutable upstream baseline.
-The candidate still requires its exact-head full gate before draft publication.
-This source-preparation contract authorizes no landing, promotion, installation,
-Hermes update or restart. The previous matured-main checkpoint
+Follow the [repository CI contract](maintenance/repository-ci-contract.md)
+for source checks and protected landing. The previous matured-main checkpoint
 `69f73ec5f11f5a945cc864f29c4e2ad2307eaec3` remains an ancestor.
 The prior baselines `v0.22.2` (`d923a5eb487a17c0a68801bba9ef0f56c81040a8`) and
 `v0.22.0` (`e06df9c2eae6901f4c88f464e0ae6e753c0428b8`) remain ancestors. The earlier `v0.21.6` baseline
@@ -123,7 +124,7 @@ as `0xble/hermes-agent-archived`; its history is not the replacement's baseline.
 | Internal notification silence | Internal process/delegation turns use an exact silence contract; parked-goal notices are durable and state-change deduplicated | Internal notification footer, process/delegation wake delivery, parked-goal status notices, or their regressions | [Internal notification silence](maintenance/internal-notification-silence.md) |
 | Gateway human-turn silence re-prompt | Human-addressed gateway turns get one fresh gateway continuation after a rejected bare `NO_REPLY`/`[SILENT]`; retry guidance stays API-only, machinery silence and the second-marker fallback remain unchanged | Gateway recursive followups, synthetic provenance, end-of-turn stream filtering, or human-turn silence regressions | [Gateway human-turn silence re-prompt](maintenance/gateway-silence-reprompt.md) |
 | Goal status flood retry | Distinguish outcomes from routine notices and retry short waits outside the turn pipeline | Goal status notice delivery, flood-control classification, or shared cron/notice retry budgets | [Goal status flood retry](maintenance/goal-notice-flood-retry.md) |
-| External-wait goal backoff | Back off external/no-progress waits, re-arm live barriers, and keep unchanged silent re-parks and age-only rechecks quiet | Goal judge WAIT semantics, persistent no-progress state, barrier liveness, or idle wake behavior | [External-wait goal backoff](maintenance/goal-external-wait-backoff.md) |
+| External-wait goal backoff | Hold for owed results, back off when there is no progress and keep repeated waits quiet | Goal judge WAIT semantics, persistent no-progress state, barrier liveness, or idle wake behavior | [External-wait goal backoff](maintenance/goal-external-wait-backoff.md) |
 | Silent same-route fallback | Identical resolved model, endpoint and wire mode retries silently without removing the successful alias rescue; real route changes still notify | Fallback activation notices, runtime identity comparison, or alias deployment skipping | [Silent same-route fallback](maintenance/silent-same-route-fallback.md) |
 | Auto-recovery ladder notice buffering | Keep post-exhaustion provider countdown notices non-durable during recovery, flush them only on terminal failure, and preserve live wait/interrupt behavior | Auto-recovery ladder notices, retry-status buffering, or recovery-surface regressions | [Auto-recovery ladder notice buffering](maintenance/auto-recovery-ladder-notice.md) |
 | Parked goal idle wake | A parked goal resumes when its wait ends, even when no completion turn arrives (restart-killed process, no notify, elapsed timer), and stale restart-resume markers cannot wedge it forever | Goal wait barriers, the gateway loop wakeup watcher, TUI notification poller, or restart process cleanup changes | [Parked goal idle wake](maintenance/goal-parked-idle-wake.md) |
@@ -195,7 +196,7 @@ as `0xble/hermes-agent-archived`; its history is not the replacement's baseline.
 | Async completion source convergence | Distinguish route-free terminal drops from recoverable routing and ledger failures. | Completion routing, watcher retry groups, or boot-notice routing changes. Read ledger ownership first. | [Unit](maintenance/async-completion-source-convergence.md) |
 | Gateway loop state.db guard | The event-loop thread never waits on state.db or session-store locks, and a restart cannot start its resume/cron herd at once | Gateway async code touching state.db or the session store, or boot-time concurrency | [Gateway loop state.db guard](maintenance/gateway-loop-statedb-guard.md) |
 | State.db prune lock batching | Automatic and operator session prunes delete only in the deletion window (operator override `--now`), one pass per store, in short paced transactions without full receipt scans, with actionable long-lock diagnostics | Session auto-prune, retention maintenance, SQLite write-lock diagnostics, or pruning regressions | [State.db prune lock batching](maintenance/state-db-prune-lock-batching.md) |
-| Session admission adoption index | Worker adoption probes only `started`/`unknown` admissions through a partial index, keeping terminal admission history out of the write transaction's candidate scan | `adopt_worker_execution`, `_linked_worker_admission`, session-admission schema indexes, or adoption-plan regressions | [Session admission adoption index](maintenance/session-admission-adoption-index.md) |
+| Session admission adoption index | Worker adoption probes only `started`/`unknown` admissions through a partial index, keeping terminal admission history out of the write transaction's candidate scan | `adopt_worker_execution`, `_linked_worker_execution`, session-admission schema indexes, or adoption-plan regressions | [Session admission adoption index](maintenance/session-admission-adoption-index.md) |
 | Local receipt config dedupe | Store each local receipt's frozen config once by content hash; readers decode it, and the decoder ships a release step before any writer uses the shared form | Local creation receipts, `policy.config_json`, receipt readers or writers, or release rollback across the shared form | [Local receipt config dedupe](maintenance/local-receipt-config-dedupe.md) |
 | State write-lock hold indexes | Receipt handoff and held-media writer scans use plan-pinned indexes, while session-row prompt cleanup targets only the newly inserted hash | Local receipt handoff, held-media collection, prompt cleanup, hourly spillover cleanup, or state.db write-lock plan regressions | [State write-lock hold indexes](maintenance/state-write-lock-hold-indexes.md) |
 | FTS writer-side automatic merge | Keep SQLite FTS5 segment merges off response-critical message-trigger writes while bounded maintenance merges preserve eventual index maintenance | FTS schema setup, FTS5 merge policy, or state.db writer-lock regressions | [FTS writer-side automatic merge](maintenance/fts-writer-automerge.md) |
@@ -791,20 +792,19 @@ release selection after adoption without discarding the exception ancestry.
   acceptance; verify native update receipts and running identities as well.
 - Prove selected-tag ancestry, review the remaining fork diff, and read back the
   published `origin/main` SHA. Record a failed stage instead of reporting current.
-- For separately authorized activation, use the runtime support file's host-specific
+- For activation, use the runtime support file's host-specific
   acceptance and recovery requirements. Preserve unresolved acceptance gaps until
   demonstrated behavior closes them.
 
-Release adoption preserves published fork history with a merge commit. The maintained
-branch must allow merges while retaining its required App-bound local CI, strict checks,
-admin enforcement, and prohibition on force pushes. Conflict resolution and review happen
-on a candidate branch before normal protected landing. Unattended sync disables rerere
-so unreviewed remembered resolutions cannot silently resolve a new release conflict. Resolve
-release conflicts with recorded patches in the candidate PR, keeping upstream behavior plus each
-patch's intent and its regression test, fix failing gates under the normal reviewed path, and
-land the reviewed candidate without asking. Activation is the one exception: Brian's standing
-rule applies, so notify once when a landed release is ready and update or restart Hermes only on
-his explicit go.
+Preserve both histories in a merge commit. Disable rerere during sync so cached
+resolutions cannot discard fork or upstream changes. Record conflict decisions
+and test the affected behavior. Inspect the final diff and obtain independent
+review for material risks while CI runs. Follow the [protected queue](maintenance/repository-ci-contract.md).
+The queue verifies the full batch on the commit that advances the fork.
+Never push upstream or use a force push or an administrative bypass.
+
+For the personal gateway, follow [the release window and rollback rules](maintenance/runtime-ownership.md#switch-by-hand).
+Company deployments have separate owners and approvals.
 
 ## Active patch record: routine restart resume note
 

@@ -52,6 +52,10 @@ here; move a section into a behavior-specific unit when that unit starts owning 
   behind it (`claimable_head`). The claim may overtake only the rows the drain named, checked in
   the claim transaction. Later automation rows keep their place behind the refused one. Without
   this, a refusal that never clears held every human message in the topic behind it with no reply.
+- A grouped refusal returns every receipt in its execution to the queue in the same transaction.
+  Each keeps the attempt and deadline. A receipt with a retry clock runs separately even once
+  due, so it cannot borrow a new result's retry budget. A Stop during that write covers all
+  members. `tests/gateway/test_provider_exhausted_automation.py` exercises both races.
 - A Stop accepted for the refused claim (latched in `pending_stops` or delivered) wins over the
   retry: the claim settles `interrupted` and its retry clock is deleted, checked inside the requeue
   write so a Stop that lands while the write waits for the writer lock counts too. Requeueing it

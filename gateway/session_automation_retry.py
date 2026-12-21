@@ -72,7 +72,9 @@ async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
     if isinstance(result, dict) and unstarted_shutdown(result) and not chained:
         return  # shutdown recovery can requeue this same admission with its spent budget
     runtime_refusal = not chained and isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
-    unseen = not chained and _unseen_delegation_result(row, result)
+    # A process result may lead a batch that also carries a final delegation.
+    unseen = not chained and unseen_completion(result) and any(
+        _final_delegation(member) for member in (row, *row.get('batch_rows', ())))
     exhausted = not chained and exhausted_re_offer(event, result) is True
     if (runtime_refusal or unseen or exhausted) and not _close_for_deferral(authority, ref, row, intervened=(
             exhausted and (bool(result.get('user_intervened')) or _agent_intervened(authority, ref, row)))):
@@ -124,7 +126,8 @@ def _close_for_deferral(authority, ref, row, *, intervened=False):
     with live.event_stream.lock:
         if intervened or _steer_reached_claim(authority, ref, row):
             return False
-        live.deferring_generation, live.deferring_request = row['generation'], _request_key(row)
+        live.deferring_generation = row['generation']
+        live.deferring_requests = tuple(_request_key(r) for r in (row, *row.get('batch_rows', ())))
         if authority.executing.get(ref.session_id) == row['generation']:
             authority.executing.pop(ref.session_id)
         return True
@@ -506,8 +509,8 @@ def stopped_retry_notice(result: object, row) -> str | None:
     return automation_retry_stopped_notice(automation_name(row))
 
 
-def _unseen_delegation_result(row, result):
-    """Retry the admitted input, not the producer event, which deduplicates to this row."""
+def _final_delegation(row):
+    """Identify a final delegation by its durable request, independent of batch order."""
 
     # Only private automation envelopes reach this check. The request identity survives
     # serialization even when the producer's optional routing metadata does not.
@@ -516,8 +519,7 @@ def _unseen_delegation_result(row, result):
     except (KeyError, TypeError, ValueError):
         return False
     return (isinstance(identity, list) and len(identity) == 3
-            and identity[0] == 'async_delegation' and bool(identity[1]) and identity[2] == ''
-            and unseen_completion(result))
+            and identity[0] == 'async_delegation' and bool(identity[1]) and identity[2] == '')
 
 
 def unseen_completion(result: object) -> bool:

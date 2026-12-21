@@ -369,27 +369,24 @@ async def test_process_exit_lift_pierces_gap_floor(hermes_home, monkeypatch):
     mgr = goals.GoalManager(entry.session_id, min_continuation_gap_seconds=900)
     mgr.set("ship the release")
 
-    with patch.object(
-        goals, "judge_goal",
-        side_effect=[
-            ("continue", "more work", False, None, False),
-            ("wait", "job", False, {"pid": 4242}, False),
-        ],
-    ), patch.object(goals, "_evidence_only_read_only_status", return_value=False), \
-            patch.object(goals, "_goal_progress_fingerprint", side_effect=["evidence-1", "evidence-2"]):
+    with patch.object(goals, "judge_goal", return_value=("continue", "more work", False, None, False)):
         await _after_turn(runner, src, "please ship it", internal=False)
-        adapter._pending_messages.clear()
+    assert _queued_continuations(adapter) == 1
+    adapter._pending_messages.clear()
 
-        clock[0] += 20
-        await _after_turn(
-            runner, src, "job started", internal=True,
-            origin="process_registry_synthetic",
-        )
-        process_alive[0] = False
-        await runner._goal_wakeup_fire_one(entry.session_id)
+    # Only an explicit /goal wait can arm a process barrier. The judge can request a timer.
+    clock[0] += 20
+    parked = goals.GoalManager(entry.session_id, min_continuation_gap_seconds=900)
+    parked.wait_on(4242, reason="job started")
+    assert parked.automatic_continuation_floor_remaining() > 0
+    await runner._goal_wakeup_fire_one(entry.session_id)
+    assert adapter.handled == []
+    process_alive[0] = False
+    await runner._goal_wakeup_fire_one(entry.session_id)
 
     assert len(adapter.handled) == 1
     assert adapter.handled[0].text.startswith("[Continuing toward your standing goal]")
+    assert goals.load_goal(entry.session_id).waiting_on_pid is None
 
 
 @pytest.mark.asyncio

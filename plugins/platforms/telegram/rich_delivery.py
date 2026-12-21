@@ -15,9 +15,11 @@ def rich_message_payload(content: str, *, skip_entity_detection: bool = False) -
         escape_literal_hash_prefixes,
         normalize_blockquote_markdown,
         normalize_footnotes,
+        remove_orphan_pipe_lines,
     )
 
     content, quotes = protect_rich_copy_quotes(content)
+    content = remove_orphan_pipe_lines(content)
     content = normalize_rich_latex(content)
     markdown = normalize_blockquote_markdown(
         normalize_footnotes(

@@ -982,7 +982,7 @@ class GatewayInboundMixin(
     async def _hm_stop_owner_turn(self, _quick_key: str, *, reset: bool = False, arrival: Optional[int] = None) -> None:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
         cancelled the adapter task that ran it and dropped its pending slot. Cancels the still-queued
-        ``messaging:*`` rows of this route's logical owner first (fresh automation wakes, LOCAL/API input
+        ``messaging:*`` rows and their goal reminders first (other automation, LOCAL/API input
         and ``unknown`` rows are untouched; settled silently, no pause notice), then interrupts the
         claimed generation: a turn still constructing its agent latches the Stop for adopt_agent."""
         from gateway.session_authorities import active_authority
@@ -1034,8 +1034,10 @@ class GatewayInboundMixin(
                 ordered = authority._ordered_writes = asyncio.Lock()
             async with ordered:
                 rows = await asyncio.to_thread(store.admissions.list, session_id=sid)
+        from gateway.session_automation import goal_wake_round
         for row in [] if paused else rows:
-            if row.status == 'queued' and row.principal_id.startswith('messaging:'):
+            if row.status == 'queued' and (row.principal_id.startswith('messaging:') or (
+                    row.principal_id == 'automation:' + _quick_key and goal_wake_round(row.request_id)[0])):
                 if arrival is not None and authority.queued_after_relay_command(row.admission_id, arrival):
                     continue
                 # Claimed meanwhile (stale_generation): it runs as main's post-claim race does.
@@ -2251,6 +2253,7 @@ class GatewayInboundMixin(
         bind_agent_start(event)
         self._persist_active_agents()
         _preserve_lease_wait_on_shutdown = False
+        stop_epoch = self._route_stop_epoch(_quick_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         try:
             from gateway.session_moa_turn import arm_admitted_moa
             arm_admitted_moa(self, _quick_key, event)  # restored by the finally below
@@ -2281,7 +2284,10 @@ class GatewayInboundMixin(
                 if not getattr(event, "_gateway_compression_deferred", False):
                     await self._defer_post_turn_hooks(
                         agent_result=_agent_result, source=source, is_internal=is_internal, event=event,
-                        session_key=_quick_key, generation=_run_generation, invalidation_epoch=_invalidation_epoch,
+                        session_key=_quick_key,
+                        generation=_run_generation,
+                        invalidation_epoch=_invalidation_epoch,
+                        stop_epoch=stop_epoch,
                     )
             except Exception as _goal_exc:
                 logger.debug("post-turn hook failed: %s", _goal_exc)

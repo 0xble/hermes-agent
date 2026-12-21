@@ -11,7 +11,7 @@ health claims.
 | Surface | Owner and invariant | Required proof after an authorized change |
 |---|---|---|
 | Personal source | `~/Repos/hermes-agent`, owned fork `main` | Published and local source identity agree. |
-| Personal runtime | Immutable release `~/.hermes/releases/<sha>` selected by the `~/.hermes/current` symlink (`previous` is the rollback release), launchd-supervised gateway, profile `~/.hermes`. `~/.hermes/hermes-agent` is only the updater's fetch checkout and never runs the gateway ([S2](seamless-restart-s2.md)). | Resolve `current` to its release SHA and read the gateway's pinned interpreter and import path independently of source HEAD and of the fetch checkout. |
+| Personal runtime | Immutable release `~/.hermes/releases/<sha>` selected by the `~/.hermes/current` symlink (`previous` is the rollback release), launchd-supervised gateway, profile `~/.hermes`. `~/.hermes/source` is the fetch checkout. The compatibility link `~/.hermes/hermes-agent` resolves to `current` ([S2](seamless-restart-s2.md)). | Resolve `current` to its release SHA and read the gateway's pinned interpreter and import path independently of source HEAD and of the fetch checkout. |
 | LPG runtime | `~/Repos/lpg/apps/agent` signed release route, host `/opt/agent/current` and `/opt/hermes/current` | Verify both agent release and runtime artifact identities, company overlay, and supervisor. |
 | Meridian runtime | `~/Repos/meridian-next/apps/agent` signed release route | Verify agent/runtime release chain on-host. The old standalone `meridian-agent` repository is not the release owner. |
 
@@ -97,10 +97,10 @@ Company updates continue through their signed release owners, not these personal
 
 ## Switch by hand
 
-1. Why gated: promotion restarts the live gateway that carries every conversation, cron delivery and outbound message, and a bad release can cut off the operator. A merge to `main` does not promote it by itself, but the next update does. The launchd job `com.brianle.hermes-nightly-restart` runs at 1:30 AM PT and, when any update is queued, runs `hermes update --branch main --yes`. That promotes all of `main` at that moment, including every merge since the last release, and restarts the fleet. Agents queue updates for that window through `request_update`, and most nights have one queued, so treat a merge as live by the next morning.
-2. Staged deploy: with `updates.immutable_releases` enabled, `hermes update --no-gateway-restart` stages the fetched SHA under `~/.hermes/releases/<sha>` and leaves `current` and the running gateway alone. It refuses to run while `release-txn.json` is pending. `hermes update --plan` is the read-only preview. After approval, switch with `hermes update --yes --reason "<why>"`, which promotes the staged release and restarts the fleet. Then verify as in the [S2 runbook](seamless-restart-s2.md).
-3. Approver: Brian. Under his 2026-11-27 window rule, an approved routine update or restart is queued for the 1:30 to 5:00 AM PT window rather than run in the day. A daytime restart or update needs his explicit current instruction, recorded verbatim, unless it repairs a live outage or ships a security fix. The nightly update promotes all of `main`, not only the approved change, so keep a change that is not ready off `main`.
-4. Revert: `hermes update --rollback` atomically points `current` back at the `previous` release and restarts the fleet, so it needs Brian's explicit go too. It cannot combine with `--no-gateway-restart`. It restores code only. Profile databases and external state are not rolled back.
+1. Read back the qualified fork commit, release stamp, current process and rollback release. The personal nightly job may pick up all of `main` when an update is queued. Check the complete delta and any pending release transaction.
+2. Use `hermes update --plan` to preview the selection. With immutable releases enabled, `hermes update --no-gateway-restart` stages the candidate and leaves the current pointer and live process alone. Check the stage before promotion.
+3. Under Brian's 2026-12-19 standing approval, the personal maintenance owner can test and merge stable releases, deploy when work can drain safely between 1:30 AM and 5 AM Pacific, verify and roll back if needed. Every daytime restart requires explicit approval. Use the existing nightly update path and avoid a second restart. Verify the result as in the [S2 runbook](seamless-restart-s2.md).
+4. If verification fails, `hermes update --rollback` restores `previous` and restarts the gateway. The same restart window applies. Verify the running release and delivery again. Rollback restores code only. Profile databases and external state remain separate.
 
 ## Recovery and acceptance
 

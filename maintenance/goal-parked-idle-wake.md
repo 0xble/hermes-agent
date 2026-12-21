@@ -2,8 +2,9 @@
 
 ## Required behavior
 
-A `/goal` parked by the judge on a process, pid, or timer resumes on its own once the wait
-ends. It must not depend on a later turn. The post-turn judge was the only re-check, and it
+An explicit `/goal wait` can park on a process ID or a process registry session. The judge
+can request a timed wait. A goal resumes on its own once its wait ends. It must not
+depend on a later turn. The post-turn judge was the only re-check, and it
 needs a turn, normally the process's completion notice. Three cases never produced that turn:
 a gateway restart killed the process (`kill_all`) and its in-memory completion notice died with
 the old process; the process ran without `notify_on_complete`; or a timed wait elapsed in an

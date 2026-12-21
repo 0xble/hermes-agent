@@ -72,6 +72,118 @@ async def test_refused_continuation_is_admitted_later_by_the_watcher(parked, mon
 
 
 @pytest.mark.asyncio
+async def test_started_continuation_does_not_absorb_its_queued_successor(parked):
+    runner, _, authority, source, sid, key, manager, rows, _ = parked
+    manager.stop_waiting()
+    entry = runner.session_store.lookup_by_session_key(key)
+    with _judge_continue():
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=source, final_response="first", user_initiated=True)
+        claimed = authority_persistence(authority).admissions.claim(epoch=authority.epoch, session_id=sid)
+        assert claimed
+        for text in ("second", "third"):
+            await runner._post_turn_goal_continuation(
+                session_entry=entry, source=source, final_response=text, user_initiated=True)
+    started, successor = rows()
+    assert [started["status"], successor["status"]] == ["started", "queued"]
+    assert started["request_id"] != successor["request_id"]
+    assert all(json.loads(r["request_id"])[0] == "goal-continuation" for r in (started, successor))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
+async def test_same_round_coalesced_continuation_executes_once_and_can_recover(parked, monkeypatch, resume):
+    from gateway.session_contract import SessionRef
+    from hermes_cli.session_controls import refresh_goal_continuation
+
+    runner, _, authority, source, sid, key, manager, rows, _ = parked
+    manager.stop_waiting()
+    entry = runner.session_store.lookup_by_session_key(key)
+    with _judge_continue():
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=source, final_response="first", user_initiated=True)
+        # Delivery has finished but the second turn's judge still owns its verdict.
+        with patch.object(runner, "_pending_post_turn_bookkeeping", {key: 1}, create=True):
+            claim, _ = await authority._claim_next(SessionRef(authority.profile_id, sid), authority.sessions[sid])
+            assert claim == "automation_wait"
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=source, final_response="second", user_initiated=True)
+    admitted, = rows()
+    assert admitted["status"] == "queued"
+    current = goals.GoalManager(sid)
+    assert current.state.turns_used == 2
+    if resume:
+        current.pause()
+        current.resume()
+    executed = []
+
+    async def prepare(event, *args, **kwargs):
+        if refresh_goal_continuation(event, sid) is not None:
+            executed.append(event)
+        return "continued"
+
+    monkeypatch.setattr(runner, "_handle_message_with_agent", prepare)
+    monkeypatch.setattr(runner, "_defer_post_turn_hooks", lambda **kw: asyncio.sleep(0))
+    await authority._drain(SessionRef(authority.profile_id, sid))
+    assert [row["status"] for row in rows()] == ["terminal"]
+    assert len(executed) == int(not resume)
+    if not resume:
+        assert await runner._rearm_failed_goal_continuation(
+            event=executed[0], agent_result={"failed": True}, source=source, session_entry=entry,
+        ) == "rearmed"
+        assert goals.load_goal(sid).waiting_since > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_human,stamped", [(False, True), (True, True), (True, False)])
+async def test_pre_upgrade_continuation_cannot_absorb_a_new_judgment(parked, monkeypatch, extra_human, stamped):
+    from gateway import session_route_wake
+    from gateway.platforms.event import MessageEvent
+    from gateway.run_goals import post_turn_bookkeeping_pending
+    from gateway.session_contract import SessionRef
+    from tests.waiting import async_wait_until
+
+    runner, adapter, authority, source, sid, key, manager, rows, _ = parked
+    manager.stop_waiting()
+    entry = runner.session_store.lookup_by_session_key(key)
+    admit = session_route_wake.admit_route_wake_receipt
+
+    async def previous_format(*args, **kwargs):
+        # The old gateway stamped the goal and dispatch time but had no round identity.
+        kwargs["identity"] = json.dumps(["goal-continuation", key, uuid.uuid4().hex], separators=(",", ":"))
+        kwargs["event"].metadata.pop("goal_continuation_round")
+        kwargs["event"]._goal_round = None
+        if not stamped:
+            kwargs.pop("event")
+            kwargs.pop("goal_wait_factory")
+        return await admit(*args, **kwargs)
+
+    ran = []
+
+    async def execute(*args, **kwargs):
+        ran.append("human" if kwargs.get("inbound_message_id") == "human-2" else "goal")
+        return {"final_response": "ok", "api_calls": 0, "messages": []}
+
+    monkeypatch.setattr(runner, "_run_agent", execute)
+    monkeypatch.setattr(runner, "_handle_message_with_agent", type(runner)._handle_message_with_agent.__get__(runner))
+    with _judge_continue():
+        with patch.object(session_route_wake, "admit_route_wake_receipt", previous_format):
+            await runner._post_turn_goal_continuation(
+                session_entry=entry, source=source, final_response="first", user_initiated=True)
+        assert len(rows()) == 1
+        if extra_human:
+            await adapter.handle_message(MessageEvent(
+                text="Please continue", source=source, message_id="human-2", reply_expected=True))
+            await async_wait_until(lambda: len(rows()) == 2, timeout=10, what="human row queued")
+        await asyncio.wait_for(authority._drain(SessionRef(authority.profile_id, sid)), timeout=20)
+        await async_wait_until(lambda: not post_turn_bookkeeping_pending(runner, key),
+                               timeout=15, what="post-delivery judgment finished")
+        await runner._goal_wakeup_fire_one(sid)
+        await runner._goal_wakeup_fire_one(sid)
+    assert ran == (["human", "goal"] if extra_human else ["goal"])
+
+
+@pytest.mark.asyncio
 async def test_admitted_continuation_is_not_also_handed_to_the_watcher(parked):
     runner, _adapter, _authority, source, sid, key, manager, rows, _calls = parked
     manager.stop_waiting()

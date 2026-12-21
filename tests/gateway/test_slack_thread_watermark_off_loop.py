@@ -80,6 +80,8 @@ async def test_slack_assistant_lifecycle_seed_writes_off_the_loop_thread(adapter
             'assistant_thread': {'channel_id': 'D1', 'thread_ts': '171.000', 'user_id': 'U1'}})
         await adapter._handle_app_home_opened({'type': 'app_home_opened', 'tab': 'messages', 'team': 'T1',
                                                'channel': 'D1', 'user': 'U1'})
+        # app_home_opened offloads its seed (spawn_ingress_reply); wait for it before counting writes.
+        await asyncio.wait_for(asyncio.gather(*list(adapter.__dict__.get('_background_tasks', ()))), 30)
     finally:
         await asyncio.to_thread(store.close_all_db_handles)
     assert len(threads) == 2, threads

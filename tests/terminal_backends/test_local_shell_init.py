@@ -99,8 +99,6 @@ class TestResolveShellInitFiles:
         assert resolved == []
 
 
-
-
 class TestPrependShellInit:
     def test_empty_list_returns_command_unchanged(self):
         assert _prepend_shell_init("echo hi", []) == "echo hi"

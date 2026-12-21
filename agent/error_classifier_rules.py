@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 import enum
 import json
+import re
+
+from agent.error_classifier_missing_model import _MODEL_NOT_FOUND_MATCHERS
 
 
 class FailoverReason(enum.Enum):
@@ -22,7 +25,7 @@ class FailoverReason(enum.Enum):
     timeout = "timeout"                  # Connection/read timeout — rebuild client + retry
     ssl_cert_verification = "ssl_cert_verification"  # Deterministic TLS chain failure — fail fast with guidance
     context_overflow = "context_overflow"  # Context too large — compress, not failover
-    payload_too_large = "payload_too_large"  # 413 — compress payload
+    payload_too_large = "payload_too_large"  # request body over a byte cap (413) — shrink images, then compress
     image_too_large = "image_too_large"   # Native image part exceeds provider's per-image limit — shrink and retry
     image_corrupt = "image_corrupt"       # Provider can't decode image bytes — strip and retry (shrinking won't help)
     model_not_found = "model_not_found"  # 404 or invalid model — fallback to different model
@@ -120,17 +123,6 @@ _BILLING_ERROR_CODES = frozenset({
 })
 
 
-_MODEL_NOT_FOUND_PATTERNS = (
-    "is not a valid model", "invalid model", "model not found", "model_not_found", "does not exist",
-    "no such model", "unknown model", "unsupported model", "no endpoints found that support tool use",
-    "openrouter catalog",
-    # Nous 404 when the provider retires a :free route — the slug is dead for every
-    # credential, so fall back instead of burning retries (#123180). Unlike the free-tier
-    # billing wording, the account's balance/tier is not what rejected the call.
-    "is no longer free",
-)
-
-
 # OpenRouter 404 when the account data policy excludes the only endpoint. Not
 # model_not_found: the model exists, fallback can't help, body has the fix URL.
 _PROVIDER_POLICY_BLOCKED_PATTERNS = (
@@ -168,10 +160,10 @@ _V_POLICY_BLOCKED = _v(_R.provider_policy_blocked, **_ABORT_FALLBACK)
 _V_OVERLOADED, _V_SERVER_ERROR, _V_TIMEOUT, _V_UNKNOWN = map(_v, (_R.overloaded, _R.server_error, _R.timeout, _R.unknown))
 
 
-def _first_match(error_msg: str, rules: Sequence[tuple[Sequence[str], Any]]) -> Optional[Verdict]:
-    """Verdict of the first rule whose pattern list hits ``error_msg``."""
+def _first_match(error_msg: str, rules: Sequence[tuple[Sequence[Any], Any]]) -> Optional[Verdict]:
+    """Verdict of the first rule whose pattern list hits ``error_msg`` (a substring, or a compiled regex)."""
     for patterns, verdict in rules:
-        if any(p in error_msg for p in patterns):
+        if any((p.search(error_msg) if isinstance(p, re.Pattern) else p in error_msg) for p in patterns):
             return verdict(error_msg) if callable(verdict) else verdict
     return None
 
@@ -180,7 +172,7 @@ def _first_match(error_msg: str, rules: Sequence[tuple[Sequence[str], Any]]) -> 
 # Free Tier (billing, not missing model); policy block before model_not_found.
 _404_RULES = (
     (_403_404_WALL_PATTERNS, _V_BILLING), (_PROVIDER_POLICY_BLOCKED_PATTERNS, _V_POLICY_BLOCKED),
-    (_MODEL_NOT_FOUND_PATTERNS, _V_MODEL_NOT_FOUND),
+    (_MODEL_NOT_FOUND_MATCHERS, _V_MODEL_NOT_FOUND),
 )
 
 

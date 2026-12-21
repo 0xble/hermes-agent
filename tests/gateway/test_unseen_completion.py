@@ -54,7 +54,8 @@ def test_only_proven_unseen_results_retry(result, expected):
 
 
 @pytest.mark.asyncio
-async def test_preempted_delegation_replays_the_same_native_admission(tmp_path, monkeypatch):
+@pytest.mark.parametrize('process_first', [False, True])
+async def test_preempted_delegation_replays_the_same_native_admission(tmp_path, monkeypatch, process_first):
     from gateway import session_automation_retry as retry
     from gateway.session_results import execution_result
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
@@ -84,22 +85,31 @@ async def test_preempted_delegation_replays_the_same_native_admission(tmp_path, 
         event = dict(type='async_delegation', delegation_id='fixture-delegation',
                      session_key=metadata['gateway_session_key'], parent_session_id=ref.session_id,
                      completion_ids=['fixture-delegation'])
+        if process_first:
+            process = dict(type='completion', event_id='result', session_id='proc', started_at=1.0,
+                           session_key=metadata['gateway_session_key'], parent_session_id=ref.session_id)
+            assert await runner._inject_watch_notification('Build finished', process) is True
         assert await runner._inject_watch_notification('Finished research', event) is True
         first, _ = await authority._claim_next(ref, authority.sessions[ref.session_id])
+        ids = [first['admission_id'], *first.get('batch_ids', ())]
+        assert len(ids) == (2 if process_first else 1)
         assert await authority._execute_claimed(ref, authority.sessions[ref.session_id], first) == (None, 'deferred')
-        queued, = list_session_admissions(authority, session_id=ref.session_id)
-        assert queued['admission_id'] == first['admission_id']
-        assert queued['status'] == 'queued'
-        assert retry.retry_state(authority.persistence, first['admission_id']) == {'attempt': 1, 'due_at': 1010.0}
+        queued = list_session_admissions(authority, session_id=ref.session_id)
+        assert [row['admission_id'] for row in queued] == ids
+        assert all(row['status'] == 'queued' for row in queued)
+        for identity in ids:
+            assert retry.retry_state(authority.persistence, identity) == {'attempt': 1, 'due_at': 1010.0}
         assert seen == []
 
         clock.now = 1010.0
         await authority._drain(ref)
-        assert len(seen) == 1 and 'Finished research' in seen[0]
+        assert len(seen) == len(ids) and 'Finished research' in seen[-1]
+        if process_first:
+            assert 'Build finished' in seen[0]
         assert list_session_admissions(authority, session_id=ref.session_id) == []
-        assert retry.retry_state(authority.persistence, first['admission_id']) == {}
+        assert all(retry.retry_state(authority.persistence, identity) == {} for identity in ids)
         assert await runner._inject_watch_notification('Finished research', event) is True
         await authority._drain(ref)
-        assert len(seen) == 1
+        assert len(seen) == len(ids)
     finally:
         authority.runner.session_store.close_all_db_handles()
