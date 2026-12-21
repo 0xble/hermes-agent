@@ -177,7 +177,7 @@ async def inventory(runner, source, state) -> list[dict]:
         attached = str(job.get("attach_to_session") or "") == sid
         delivery = any(direct in (job.get(field) if isinstance(job.get(field), list) else [job.get(field)])
                        for field in ("deliver", "failure_deliver"))
-        embedded = session_reference.search(json.dumps(authored_definition(job)))
+        embedded = _contains_address(authored_definition(job), session_reference)
         if points_here or attached or delivery or embedded:
             items.append({"id": "cron:" + job["id"], "kind": "cron", "title": job.get("name") or job["id"],
                           "record": job})
@@ -310,6 +310,17 @@ def _session_reference(source, sid):
     return re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(address(source, sid)) + r"(?![A-Za-z0-9_-])")
 
 
+def _contains_address(value, pattern):
+    # JSON escaping changes word boundaries, for example after a newline in a prompt.
+    if isinstance(value, str):
+        return pattern.search(value) is not None
+    if isinstance(value, dict):
+        return any(_contains_address(k, pattern) or _contains_address(v, pattern) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_address(item, pattern) for item in value)
+    return False
+
+
 def _cron_routes(source, old_sid, dest, record):
     """Project the intended edits from the snapshot, so a retry can recognize a completed move."""
     updates = {}
@@ -331,7 +342,7 @@ def _cron_routes(source, old_sid, dest, record):
     prompt = record.get("prompt")
     if isinstance(prompt, str) and pattern.search(prompt):
         updates["prompt"] = pattern.sub(address(source, dest["session_id"]), prompt)
-    if pattern.search(json.dumps(authored_definition({**record, **updates}))):
+    if _contains_address(authored_definition({**record, **updates}), pattern):
         raise RuntimeError(f"Cron {record['id']} has an unsupported embedded destination")
     return updates
 

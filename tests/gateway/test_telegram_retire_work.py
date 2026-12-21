@@ -95,6 +95,23 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_cron_session_addresses_are_matched_in_authored_text(runtime, monkeypatch):
+    from cron import jobs
+
+    prompt = {"id": "prompt", "prompt": "Report to:\nhermes:default/old\tand keep hermes:default/old-followup"}
+    nested = {"id": "nested", "gates": [{"description": "Report to：hermes:default/old"}]}
+    monkeypatch.setattr(jobs, "list_jobs", lambda **_: [prompt, nested])
+    items = await work.inventory(runtime.runner, runtime.source, runtime.state)
+    assert {item["id"] for item in items} == {"cron:prompt", "cron:nested"}
+
+    dest = {"thread_id": "18", "session_id": "next"}
+    updates = work._cron_routes(runtime.source, "old", dest, prompt)
+    assert updates["prompt"] == "Report to:\nhermes:default/next\tand keep hermes:default/old-followup"
+    with pytest.raises(RuntimeError, match="unsupported embedded destination"):
+        work._cron_routes(runtime.source, "old", dest, nested)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("raw,expected,error", [
     (b'[]', [], None),
     (b'[{"id":"t1"}]', [{"id": "t1"}], None),
