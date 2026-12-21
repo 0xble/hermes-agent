@@ -409,12 +409,12 @@ fix and equivalent no-network coverage are present through normal integration.
 Do not substitute a GitHub token, retries, skips, or a successful unknown state
 for the fixture's local-origin contract.
 
-The nightly fetches upstream CalVer release tags before its historical upgrade E2E:
-`actions/checkout` sees only fork tags (latest `v2026.8.3`), otherwise the test's
-`git describe HEAD~1` stages an obsolete updater instead of the previous release.
-The test still uses a local origin with no network and seeds a v45 user config to
-exercise the MCP disabled → enabled migration even when the release binary is v46.
-A missing upstream tag fetch fails the nightly rather than silently narrowing coverage.
+The nightly fetches all upstream `v` tags before historical upgrades. The fork
+does not mirror every release series. Limiting the fetch to CalVer and 0.x
+skipped the 1.x updater and changed the starting files under the autostash test.
+The log uses the suite's `upgrade_base()` selector to report the newest release
+reachable behind the candidate across all parents. A failed fetch or no reachable
+release fails the job. The upgrade itself still uses a local origin.
 
 The macOS immutable-release plugin rejection matrix builds one real checkout and
 candidate venv, then tests each plugin kind through the existing-candidate smoke

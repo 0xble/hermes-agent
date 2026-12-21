@@ -27,6 +27,9 @@ const A = (n: number) => `A${n}-longturn${nonce}`
 const TOOL_ROUNDS = 5
 const CALLS_PER_ROUND = 25
 const MIN_TURN_ROWS = 1 + TOOL_ROUNDS + TOOL_ROUNDS * CALLS_PER_ROUND
+// Keep the scripted turn on one session. Compaction replaces its prompt with a
+// summary before the model can reach the held chunk that page backfill tests.
+const PAGING_CONFIG = `compression:\n  enabled: false\n`
 
 const todos = (tag: string, count: number) =>
   Array.from({ length: count }, (_, i) => ({
@@ -275,5 +278,5 @@ test('a single running turn exceeding one page never duplicates its user prompt 
       warmHold.open()
       coldHold.open()
     }
-  })
+  }, PAGING_CONFIG)
 })

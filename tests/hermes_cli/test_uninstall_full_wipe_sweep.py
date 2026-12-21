@@ -6,6 +6,7 @@ import plistlib
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -87,6 +88,8 @@ def test_full_uninstall_sweeps_macos_caches_and_dashboard_launchd(monkeypatch, t
         (d / "Cache").write_text("x", encoding="utf-8")
 
     monkeypatch.setattr(uninstall, "get_project_root", lambda: project_root)
+    monkeypatch.setattr(uninstall, "get_hermes_home", lambda: hermes_home)
+    monkeypatch.setattr(uninstall, "remove_desktop_app_leftovers", lambda **kw: [])
     monkeypatch.setattr(uninstall, "_is_default_hermes_home", lambda home: False)
     monkeypatch.setattr(uninstall, "_discover_named_profiles", list)
     monkeypatch.setattr(uninstall, "_refuse_if_steward_owned", lambda: None)
@@ -105,26 +108,12 @@ def test_full_uninstall_sweeps_macos_caches_and_dashboard_launchd(monkeypatch, t
     monkeypatch.setattr(uninstall, "remove_dashboard_launchd_jobs",
                         lambda: removed_jobs.append("jobs") or [])
 
-    uninstall.run_uninstall(_args(hermes_home, project_root, full=True, yes=True))
+    uninstall.run_uninstall(SimpleNamespace(dry_run=False, yes=True, full=True, data=False, gui=False))
 
     assert removed_caches == cache_dirs  # Electron + setup caches swept in the full wipe
     assert removed_jobs  # dashboard/serve launchd jobs booted out + deleted
 
     removed_caches.clear(), removed_jobs.clear()
-    uninstall.run_uninstall(_args(hermes_home, project_root, full=False, yes=True))
+    uninstall.run_uninstall(SimpleNamespace(dry_run=False, yes=True, full=False, data=False, gui=False))
     assert removed_caches == []  # keep-data never touches caches outside the home
     assert not removed_jobs
-
-
-def _args(hermes_home, project_root, *, full, yes):
-    from types import SimpleNamespace
-    import hermes_constants
-    monkey = {"HERMES_HOME": str(hermes_home)}
-    real_get = hermes_constants.get_hermes_home
-    hermes_constants.get_hermes_home = (lambda: Path(monkey["HERMES_HOME"]))
-    try:
-        # run_uninstall reads HERMES_HOME via the module-level import in uninstall.py
-        uninstall.get_hermes_home = lambda: Path(monkey["HERMES_HOME"])
-        return SimpleNamespace(dry_run=False, yes=yes, full=full, data=False, gui=False)
-    finally:
-        hermes_constants.get_hermes_home = real_get
