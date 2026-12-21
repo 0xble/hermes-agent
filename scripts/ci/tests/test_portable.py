@@ -620,7 +620,7 @@ try {
             ci.docs({'PATH': os.defpath})
             self.assertEqual(len(builds), 1)
             self.assertFalse(builds[0].exists())
-            self.assertEqual(original.read_text(encoding='utf-8'), '{}')
+            self.assertEqual(original.read_bytes(), b'{}')
 
     def test_docs_parity_detects_added_deleted_and_changed_files(self):
         with tempfile.TemporaryDirectory() as directory:
