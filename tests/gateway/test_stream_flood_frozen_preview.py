@@ -63,12 +63,13 @@ class _FloodedChat:
         return True
 
 
-async def _flood_frozen_turn(adapter: _FloodedChat, final: str):
+async def _flood_frozen_turn(adapter: _FloodedChat, final: str, *, short_wait: bool = False):
     consumer = GatewayStreamConsumer(adapter, "chat-1", StreamConsumerConfig(
         edit_interval=0.01, buffer_threshold=5, cursor=" ▉"))
-    # The adapter fails a RetryAfter past its inline cap closed; the consumer's own bounded retry
-    # (5 s) must not out-wait it, as with Telegram's real 18-35 s edit penalties.
-    consumer._max_fallback_flood_retry_seconds = adapter.flood_secs / 2
+    # A slow stream may leave less than the consumer's 5 s retry budget on the
+    # chat cooldown. Exercise both sides without waiting for a full Telegram penalty.
+    if not short_wait:
+        consumer._max_fallback_flood_retry_seconds = adapter.flood_secs / 2
     task = asyncio.create_task(consumer.run())
     consumer.on_delta(final[:20])
     await async_wait_until(lambda: adapter.messages, timeout=5, what="first preview sent")
@@ -80,11 +81,12 @@ async def _flood_frozen_turn(adapter: _FloodedChat, final: str):
 
 
 @pytest.mark.asyncio
-async def test_flood_frozen_preview_is_finished_in_place_not_sent_twice(monkeypatch):
+@pytest.mark.parametrize("short_wait", [False, True])
+async def test_flood_frozen_preview_is_finished_in_place_not_sent_twice(monkeypatch, short_wait):
     monkeypatch.setattr("gateway.run_turn_final_reconcile._FLOOD_WAIT_SLACK_SECS", 0.05)
-    adapter = _FloodedChat(flood_secs=0.6)  # long enough to outlast the consumer's own retries
+    adapter = _FloodedChat(flood_secs=0.6)
     final = "The answer begins here and then " + "continues with more words " * 8 + "until the end."
-    consumer = await _flood_frozen_turn(adapter, final)
+    consumer = await _flood_frozen_turn(adapter, final, short_wait=short_wait)
     assert not consumer.final_response_sent and not consumer.final_content_delivered
 
     response = {"final_response": final}

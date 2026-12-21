@@ -1,5 +1,22 @@
 # Hermes acceptance tests
 
+## Telegram preview recovery
+
+Run the isolated checks with the checkout's test interpreter and Telegram
+dependencies. The platform test uses a disposable gateway and a local Bot API
+stand-in. It needs no live account or credentials.
+
+```sh
+HERMES_PYTHON="$PWD/.venv/bin/python" scripts/run_tests.sh \
+  tests/gateway/test_stream_flood_frozen_preview.py \
+  tests/gateway/test_telegram_final_delivery.py \
+  tests/e2e/core/platforms/test_telegram_stream_flood_finalize.py
+```
+
+After a refused edit and continuation, both a short and a long cooldown
+must leave 1 complete message without a cursor. A replaced turn must stay
+discarded. An empty continuation keeps its existing retry behavior.
+
 ## Goal turns and compacted history
 
 Run in a clean checkout with a test environment. The local gateway journey

@@ -270,6 +270,8 @@ class StreamFallbackMixin:
             try:
                 result = await self._send_with_flood_retry(
                     content=chunk, reply_to=None if sent_any_chunk else anchor,
+                    preview_final=(final_text if stale_message_id and not sent_any_chunk
+                                   and continuation != final_text else None),
                     retry_log="Flood control on fallback send, retrying in %.1fs")
             except Exception as exc:
                 # A RAISED timeout after the request left is the same unknown as a returned one.
@@ -417,7 +419,8 @@ class StreamFallbackMixin:
         self._delivery_uncertain = self._delivery_uncertain or shown
         return shown
 
-    async def _send_with_flood_retry(self, *, content: str, retry_log: str, reply_to=None):
+    async def _send_with_flood_retry(self, *, content: str, retry_log: str, reply_to=None,
+                                     preview_final: Optional[str] = None):
         """adapter.send(final metadata) with ONE bounded flood retry; returns the last
         SendResult.  Exceptions propagate (callers decide whether a raise is "ambiguous")."""
         kwargs = dict(chat_id=self.chat_id, content=content,
@@ -438,6 +441,14 @@ class StreamFallbackMixin:
             raw = getattr(result, "raw_response", None)
             if isinstance(raw, dict) and raw.get("partial_overflow"):
                 break  # split head already on screen: re-sending the whole content duplicates it
+            # If the first tail was refused too, let the gateway finish the
+            # original preview in place. Retrying just the tail after a short
+            # cooldown would strand the cursor on a separate first message.
+            if (preview_final and not self._fallback_preserve_partial_messages
+                    and getattr(self.adapter, "FALLBACK_ON_FINAL_EDIT_FLOOD", False) is True):
+                from gateway.run_turn_final_reconcile import owns_reconcilable_preview
+                if owns_reconcilable_preview(self, self.chat_id, preview_final):
+                    break
             logger.debug(retry_log, retry_delay)
             await asyncio.sleep(retry_delay)
         return result
