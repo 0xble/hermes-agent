@@ -592,6 +592,36 @@ try {
                     with ci.external_temporary_directory('home-', parent=nested):
                         self.fail('unsafe ancestry admitted')
 
+    def test_docs_build_can_resolve_and_write_dependencies_inside_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory).resolve()
+            package = Path('node_modules/next/package.json')
+            original = root / 'apps/docs' / package
+            original.parent.mkdir(parents=True)
+            original.write_text('{}', encoding='utf-8')
+            builds = []
+
+            def invoke(command, *, cwd, env):
+                if command == ['npm', 'run', 'build']:
+                    self.assertTrue(env['NEXT_PUBLIC_ALGOLIA_APP_ID'])
+                    self.assertTrue(env['NEXT_PUBLIC_ALGOLIA_SEARCH_KEY'])
+                    dependency = (cwd / package).resolve(strict=True)
+                    self.assertTrue(dependency.is_relative_to(cwd.resolve()))
+                    dependency.write_text('changed in build', encoding='utf-8')
+                    builds.append(cwd)
+
+            stack.enter_context(patch.object(ci, 'ROOT', root))
+            stack.enter_context(patch.object(ci, 'STATE', root))
+            stack.enter_context(patch.object(ci, 'source_files', return_value=['apps/docs/package.json']))
+            stack.enter_context(patch.object(ci, 'require_tools'))
+            stack.enter_context(patch.object(ci, 'docs_python', return_value=Path(sys.executable)))
+            stack.enter_context(patch.object(ci, 'run', side_effect=invoke))
+            (root / 'apps/docs/package.json').write_text('{}', encoding='utf-8')
+            ci.docs({'PATH': os.defpath})
+            self.assertEqual(len(builds), 1)
+            self.assertFalse(builds[0].exists())
+            self.assertEqual(original.read_text(encoding='utf-8'), '{}')
+
     def test_docs_parity_detects_added_deleted_and_changed_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
