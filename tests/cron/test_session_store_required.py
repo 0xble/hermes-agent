@@ -54,7 +54,7 @@ def owner_db(monkeypatch, tmp_path):
 
     owner = SimpleNamespace(persistence=MagicMock(name="owner-store"))
 
-    def run(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
+    def run(job, *, extra_prompt=None, cancel_event=None, execution_id=None, pregate=None, booked=None):
         token = session_cron._execution.set((owner, "owner-session", job["id"], execution_id))
         try:
             return scheduler.run_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
@@ -164,3 +164,17 @@ def test_store_failure_preserves_one_shot_and_wake_gate(
         monitor_source.assert_called_once()
         assert agent_class.call_args.kwargs["session_db"] is handle
         assert jobs.get_job(job["id"])["repeat"]["completed"] == 1
+
+def test_firer_store_failure_keeps_pre_admission_gates_unconsumed(monkeypatch):
+    from cron import scheduler_pregate
+    from cron.scheduler_session_store import CronSessionStoreUnavailable
+
+    job = {"id": "unavailable-firer", "prompt": "report", "script": "gate.py"}
+    store = MagicMock(side_effect=CronSessionStoreUnavailable("session store unavailable; run not started"))
+    gates = MagicMock()
+    monkeypatch.setattr(scheduler, "_open_cron_session_db", store)
+    monkeypatch.setattr(scheduler_pregate, "run_pre_agent_gates", gates)
+    early, prepared = scheduler_pregate._firer_gates(job, None, None)
+    assert prepared is None and early[0] is False
+    assert job["_session_store_unavailable"] and "run not started" in early[3]
+    gates.assert_not_called()

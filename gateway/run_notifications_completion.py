@@ -104,6 +104,21 @@ def rescreen_legacy_event(event):
     return event
 
 
+def _claim_completion_batch(runner, entries, claimed_identities):
+    # Claim every identity, primary included, before the slow delivery: a copy arriving meanwhile
+    # is deduplicated, and an already-delivered one (True) never stands in for a fresh sibling.
+    for entry in list(entries):
+        identity = runner._completion_delivery_identity(entry[1])
+        if identity is None:
+            continue
+        identity_state = runner._completion_identity_state(identity, claim=True)
+        if identity_state != "claimed":
+            runner._settle_batch_waiters([entry], True if identity_state == "delivered" else None)
+            entries.remove(entry)
+        else:
+            claimed_identities.append(identity)
+
+
 class GatewayNotificationsMixin:
     def _prepare_completion_message(self, text: str, evt: dict, source, metadata: dict) -> str:
         """Hand a failed completion to its owning agent to screen; the gateway never answers for it.
@@ -184,13 +199,12 @@ class GatewayNotificationsMixin:
             return (evt_type, producer_id, "")
         # A liveness tick is one watch event like a match: without an identity the session authority
         # refuses it and the drain requeues it forever.
-        if evt_type in {"watch_match", "watch_disabled", "heartbeat"} and evt.get("event_id"):
+        from agent.completion_notices.rendering import WAKE_NOTICE_KINDS
+        if evt_type in {"watch_match", "watch_disabled", "heartbeat", *WAKE_NOTICE_KINDS} and evt.get("event_id"):
             return (evt_type, str(evt["session_id"]), str(evt["event_id"]))
         if evt_type == "completion":
-            producer_id = str(evt.get("session_id") or "")
-            started_at = evt.get("started_at")
-            if producer_id and started_at is not None:
-                return (evt_type, producer_id, started_at)
+            from session_rules.automation import process_completion_identity
+            return process_completion_identity(str(evt.get("session_id") or ""), evt.get("started_at"))
         return None
 
 
@@ -370,6 +384,13 @@ class GatewayNotificationsMixin:
         # stay on-loop so the target profile's contextvars cover the awaited body.
         from gateway.run_notifications import asyncio
         source = await asyncio.to_thread(self._build_process_event_source, evt)
+        from gateway.session_detached import detached_session_id
+        key = str(evt.get("session_key") or "").strip()
+        if not getattr(source, "profile", None) and (sid := detached_session_id(key)):
+            from gateway.session import SessionSource
+            from gateway.config import Platform
+            if profile := await asyncio.to_thread(self.session_store._named_profile_for_key, key):
+                source = SessionSource(platform=Platform.LOCAL, chat_id=sid, profile=profile)
         async with self._completion_event_context(evt, source):
             yield
 
@@ -574,25 +595,37 @@ class GatewayNotificationsMixin:
             if consumed:
                 self._settle_batch_waiters(consumed, None)
                 entries = [e for e in entries if e not in consumed]
-            # Claim every identity, primary included, before the slow delivery: a copy arriving meanwhile
-            # is deduplicated, and an already-delivered one (True) never stands in for a fresh sibling.
-            for entry in list(entries):
-                identity = self._completion_delivery_identity(entry[1])
-                if identity is None:
-                    continue
-                identity_state = self._completion_identity_state(identity, claim=True)
-                if identity_state != "claimed":
-                    self._settle_batch_waiters([entry], True if identity_state == "delivered" else None)
-                    entries.remove(entry)
-                else:
-                    claimed_identities.append(identity)
+            if not entries:
+                return
+            if getattr(self, "session_authority", None) is not None:
+                from gateway.run_profile_home import completion_event_scope_or_refuse
+                from gateway.session_automation import completion_admission
+                from gateway.session_detached import batch_admission_route
+                first = entries[0][1]
+                scope = await completion_event_scope_or_refuse(self, first, "process completion batch")
+                if scope is None:
+                    delivered = None
+                    return
+                async with scope:
+                    route = await batch_admission_route(self, first, len(entries))
+                    for entry in list(entries):
+                        if await asyncio.to_thread(completion_admission, self, entry[1], route=route) is not None:
+                            self._settle_batch_waiters([entry], True)
+                            entries.remove(entry)
+            _claim_completion_batch(self, entries, claimed_identities)
             if not entries:
                 return
             synth_text = entries[0][0] if len(entries) == 1 else self._format_coalesced_process_completions(entries)
             # None is now a terminal/routeless carrier, not a delivered duplicate: try the next entry.
             delivered = None
             batch_failed = len(entries) > 1 and any(self._completion_screened_as_failure(e[1]) for e in entries)
+            from agent.completion_notices.rendering import process_completion_display_text
+            display_text = process_completion_display_text([evt for _, evt, _ in entries])
             for _text, candidate_evt, _future in entries:
+                candidate_evt = dict(candidate_evt, _display_text=display_text)
+                if getattr(self, "session_authority", None) is not None:
+                    from gateway.session_automation import producer_identity
+                    candidate_evt["_automation_identities"] = [producer_identity(self, evt) for _, evt, _ in entries]
                 candidate_identity = self._completion_delivery_identity(candidate_evt)
                 if candidate_identity in claimed_identities:
                     # Promoted to carrier: it claims its own identity in the delivery seam.

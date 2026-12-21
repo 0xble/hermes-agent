@@ -71,6 +71,7 @@ def test_startup_index_progress_ends_with_the_build(monkeypatch, fail):
                         lambda seconds, *, phase: leases.append((seconds, phase)))
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.execute("CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("CREATE TABLE messages(session_id TEXT, message_uid TEXT)")
         conn.executemany("INSERT INTO state_meta VALUES (?, '{}')",
                          ((f"{POLICY_PREFIX}{i}",) for i in range(3000)))
         expected = pytest.raises(sqlite3.OperationalError, match="no such column") if fail else nullcontext()

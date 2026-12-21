@@ -86,6 +86,8 @@ class TurnRetryState:
     auto_recovery_cycles_used: int = 0
     # ``max_retries`` before an unattended transient hold extended it; restored when the hold ends.
     noninteractive_hold_base_retries: Optional[int] = None
+    # Seconds this API call already spent waiting for the network (agent.offline_wait_minutes caps it).
+    offline_waited_s: float = 0.0
 
     # Restart signals (read by the outer loop after the attempt)
     restart_with_compressed_messages: bool = False

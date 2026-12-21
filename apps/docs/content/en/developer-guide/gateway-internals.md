@@ -93,10 +93,29 @@ row is refused with `stale_generation`. Desktop shows such a row in the queue pa
 discard closes it with a Hermes notice (like a failed turn), so it is never merged into the
 follower's model request.
 
-A messaging user (Telegram, Discord, ...) whose session is paused this way is told once per
-pause episode, through the adapter's ordinary reply path, that the conversation is paused and
-that `/reset` starts a fresh one; later messages onto the same pause are admitted silently and
-stay queued. Their delivery waiters are released with the pause reason instead of parking the
+A messaging user's own chat message (Telegram, Discord, Slack, WeChat, ...: a native envelope,
+not a hosted room dispatch) can resume its queue with `gateway.auto_discard_lost_chat_turns: true`.
+The gateway checks the original sender and destination again before settling. A disabled setting,
+a detached session, a superseding Stop or a failed route check keeps the pause.
+When the current owner has already captured an answer, the gateway commits that result and
+delivers it once. Otherwise, it marks the turn `interrupted`, records a transcript notice and
+warns the chat that work may have run in part. Check the result before resending a request.
+In both cases the gateway continues with the queued messages without replaying the lost input.
+
+The startup drain checks these turns when the adapter connects. The same check runs when a
+worker disappears or the adapter redelivers the original message. The owner calls
+`resolve_unknown(owner_settle=True)` in `gateway/session_unattended_unknown.py`.
+Only the winning caller can schedule the interruption notice. A competing caller receives
+`stale_generation`. The send runs on a tracked task with a 60-second limit.
+A retiring owner gives these tasks 5 seconds before closing its adapters and logs cancellations.
+
+A messaging user whose session is still paused this way (a lost Desktop, TUI or API turn on it) is told, through
+the adapter's ordinary reply path, that the conversation is paused and how to get it moving
+again (`/discard` the lost turn, or `/reset` to start a fresh conversation). Because only the user can lift this pause, a later message is
+told again once 15 minutes have passed since the last notice; messages in between are admitted
+silently and stay queued. A transient pause (a restart drain, a head blocked behind running
+work) lifts on its own and is announced once per episode. The notice clock resets when the FIFO
+moves again. Their delivery waiters are released with the pause reason instead of parking the
 adapter loop. `/reset` rotates the route to a new session (the lost turn and its followers stay
 on the old one); the operator can alternatively resolve the unknown row from Desktop or the CLI.
 
@@ -144,15 +163,9 @@ sender authorization and the retained connector/agent binding, and leaves rows
 queued when a route, transport, or authorization is unavailable. Restoring that
 configuration permits recovery on a later startup.
 
-An interrupted started admission becomes `unknown` and pauses its session's FIFO
-by default. Set `gateway.auto_discard_lost_chat_turns: true` to unblock ordinary
-chat sessions automatically after a restart or worker loss. Hermes revalidates the
-original route and sender, then settles the lost turn without running it again.
-If an answer from the same owner is still available, Hermes commits that answer
-instead. Otherwise it records the interruption in the transcript and attempts one
-short chat notice before continuing with the queued messages in order. The
-setting does not override automation, detached sessions, or an explicit stop.
-Legacy synthetic restart turns are excluded
+An interrupted started admission becomes `unknown` and pauses its session's FIFO;
+its followers do not automatically run, except behind a verified chat message with recovery enabled or an automation
+delivery, which settle `interrupted` and let the followers run (see above). Legacy synthetic restart turns are excluded
 from sessions with canonical admission history, so they cannot race the durable
 queue or bypass an unknown pause. Completed inputs are not reinferred on restart.
 Under `gateway.multiplex_profiles` the bootstrap builds one session authority per

@@ -17,7 +17,8 @@ export interface QueueIfBusyInput {
   foregroundBusy?: boolean
   text: string
   displayText?: string
-  moaToken?: string
+  moaToken?: string;
+  goalResume?: string
   /** The slash invocation's attachments: they ride the parked entry and send on its drain. */
   attachments?: readonly ComposerAttachment[]
 }
@@ -41,6 +42,7 @@ export function queueKickoffIfSessionBusy({
   displayText,
   foregroundBusy = false,
   moaToken,
+  goalResume,
   id,
   sessionId,
   storedSessionId,
@@ -57,7 +59,7 @@ export function queueKickoffIfSessionBusy({
     return 'idle'
   }
 
-  return enqueueQueuedPrompt(queueKey, { attachments: [...attachments], displayText, ...(moaToken ? { moaToken } : {}), id, text })
-    ? 'queued'
-    : 'busy'
+  const entry = enqueueQueuedPrompt(queueKey, { attachments: [...attachments], displayText, ...(moaToken ? { moaToken } : {}), goalResume, id, text })
+
+  return entry ? 'queued' : 'busy'
 }

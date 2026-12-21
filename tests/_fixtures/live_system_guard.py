@@ -826,7 +826,9 @@ def _live_system_guard(request, monkeypatch):
     except Exception:
         pass
 
-    yield
+    # Some POSIX fixtures intentionally orphan helpers. Let them prove the
+    # helpers' identities while the parent still lives, before releasing it.
+    yield lambda: _remember_descendants(test_pid)
 
 
 # ── Audio-playback guard ───────────────────────────────────────────────────

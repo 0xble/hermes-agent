@@ -347,7 +347,7 @@ def run_detached(job, receipt, state, record, save, *, execution_id, extra_promp
                 params['epoch'] = next_owner['owner_epoch']
                 if store is not None and params['execution_id'] == store.scope['execution_id']:
                     scope['epoch'] = params['epoch']
-                    store.adopt(params['epoch'])
+                    store.adopt(next_owner)
 
     outbox = get_hermes_home() / 'cron' / 'worker-receipts' / execution_id
     store = RuntimeSessionStore(reconnect, scope, outbox, adopted=adopted)

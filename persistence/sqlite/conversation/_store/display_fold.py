@@ -34,7 +34,7 @@ _VISIBLE = " AND (active = 1 OR compacted = 1)"
 _STEER_SIDECAR_SQL = f"CASE WHEN display_kind = '{STEER_DISPLAY_KIND}' THEN api_content END"
 _DISPLAY_FOLD_COLUMNS = ("id", "role", "content", "timestamp", "tool_call_id", "tool_calls", "tool_name",
                          "display_kind", "display_metadata", "display_order", "display_identity", "api_content")
-_CARRIER_FOLD_COLUMNS = (*_DISPLAY_FOLD_COLUMNS, "message_uid", "absorbed_message_uids", "_compressed_summary")
+_CARRIER_FOLD_COLUMNS = (*_DISPLAY_FOLD_COLUMNS, "message_uid", "absorbed_message_uids", "_compressed_summary", "active")
 
 
 def _select_columns(columns: tuple[str, ...]) -> str:
@@ -202,6 +202,38 @@ def _apply_display_updates(conn, updates):
         add_write_rows("display_reconciled", cursor.rowcount)
 
 
+class _DisplaySlots:
+    """Share the same UID and legacy slot rules across the snapshot, full and affected folds."""
+
+    def __init__(self, conn, session_id: str):
+        self.conn, self.session_id = conn, session_id
+        self.first: dict[bytes, int] = {}
+        self.owners: dict[int, str] = {}
+        self.uid_slots: dict[tuple[str, bytes], int] = {}
+        self.multiple = {uid for (uid,) in one_step_rows(conn,
+            "SELECT message_uid FROM messages WHERE session_id = ? AND active = 1 AND message_uid IS NOT NULL "
+            "GROUP BY message_uid HAVING COUNT(*) > 1", (session_id,), ("message_uid",))}
+
+    def slot(self, row_id, stored, order, identity, uid, active, restated):
+        # Only a retained target in this session proves a legacy forward
+        # link. A dangling or foreign slot must go through ordinary repair.
+        if not active and (order or 0) > row_id and self.conn.execute(
+                "SELECT 1 FROM messages WHERE id = ? AND session_id = ?" + _VISIBLE,
+                (order, self.session_id)).fetchone():
+            return None
+        kept = order if stored == identity and order is not None and order <= row_id else row_id
+        candidate = self.first.setdefault(identity, kept)
+        if not uid:
+            return row_id
+        # Identical replies on the same clock tick can have distinct UIDs.
+        # Only a restatement may occupy another identified message's slot.
+        if candidate in self.owners and self.owners[candidate] != uid and not restated:
+            candidate = row_id
+        candidate = self.uid_slots.setdefault((uid, identity), candidate)
+        self.owners.setdefault(candidate, uid)
+        return row_id if active and uid in self.multiple else candidate
+
+
 class _FoldPlan(dict[int, tuple[Optional[bytes], bytes, Optional[int]]]):
     """Snapshot rows: (stored identity, canonical identity, stored order)."""
 
@@ -212,16 +244,21 @@ class _FoldPlan(dict[int, tuple[Optional[bytes], bytes, Optional[int]]]):
         self.prefix_signature: tuple[int, bytes] | None = None
         self.aliases: dict[bytes, set[bytes]] = {}
         self.repair_keys: set[bytes] = set()
+        self.restated: set[int] = set()
 
-    def finish(self):
-        first: dict[bytes, int] = {}
-        for row_id, (stored, canonical, order) in self.items():
-            kept = order if stored == canonical and order is not None and order <= row_id else row_id
-            minimum = first.setdefault(canonical, kept)
-            if stored is not None:
-                self.aliases.setdefault(canonical, set()).add(stored)
-            if stored != canonical or order != minimum:
-                self.repair_keys.add(canonical)
+    def add(self, row, canonical, slots):
+        from persistence.sqlite.conversation._store.messages import _restated_uids
+
+        row_id, stored, order = row["id"], row["display_identity"], row["display_order"]
+        self[row_id] = (stored, canonical, order)
+        if _restated_uids(row):
+            self.restated.add(row_id)
+        if stored is not None:
+            self.aliases.setdefault(canonical, set()).add(stored)
+        expected = slots.slot(row_id, stored, order, canonical, row["message_uid"], row["active"],
+                              row_id in self.restated)
+        if expected is not None and (stored != canonical or order != expected):
+            self.repair_keys.add(canonical)
 
 
 @dataclass
@@ -272,13 +309,13 @@ def _display_fold_plan(holder: StoreHolder, session_id: str) -> Optional[_FoldPl
             try:
                 last_id = 0
                 uid_identity: dict[str, bytes] = {}
+                slots = _DisplaySlots(conn, session_id)
                 while True:
                     rows = _payload_page(conn, "session_id = ? AND id > ?" + _VISIBLE, (session_id, last_id))
                     if not rows:
                         break
                     for row in rows:
-                        plan[row["id"]] = (row["display_identity"], _canonical_identity(holder, row, uid_identity),
-                                           row["display_order"])
+                        plan.add(row, _canonical_identity(holder, row, uid_identity), slots)
                     last_id = rows[-1]["id"]
                 try:
                     anchor = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
@@ -294,7 +331,6 @@ def _display_fold_plan(holder: StoreHolder, session_id: str) -> Optional[_FoldPl
     except sqlite3.Error as exc:
         logger.debug("display fold plan for %s unavailable, folding under the lock: %s", session_id, exc)
         return None
-    plan.finish()
     return plan
 
 
@@ -366,7 +402,8 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str,
             _fold_display_orders(holder, conn, visible, plan)
             return
     with write_phase("display_full_fold"):
-        first_id: dict[bytes, int] = {}
+        from persistence.sqlite.conversation._store.messages import _restated_uids
+        slots = _DisplaySlots(conn, session_id)
         uid_identity: dict[str, bytes] = {}
         last_id = 0
         while True:
@@ -378,11 +415,9 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str,
             for row in rows:
                 last_id = row["id"]
                 identity = _canonical_identity(holder, row, uid_identity)
-                # A row already holding this identity keeps its stored slot (an in-place prune changes a
-                # row's content, not its place); otherwise the slot is the identity's first row.
-                kept = row["display_order"] if row["display_identity"] == identity else None
-                order = first_id.setdefault(identity, min(last_id, kept) if kept is not None else last_id)
-                if order != row["display_order"] or identity != row["display_identity"]:
+                order = slots.slot(last_id, row["display_identity"], row["display_order"], identity,
+                                   row["message_uid"], row["active"], _restated_uids(row))
+                if order is not None and (order != row["display_order"] or identity != row["display_identity"]):
                     updates.append((order, identity, last_id))
             if last_id == batch_start:
                 break
@@ -405,16 +440,18 @@ def _resolve_display_identities(holder: StoreHolder, conn, visible, plan):
             "AND (_compressed_summary = 1 OR (role = 'user' AND (instr(display_metadata, ?) > 0 "
             "OR instr(substr(CAST(content AS BLOB), 1, ?), CAST(? AS BLOB)) > 0)))",  # JSON-encoded content starts with a NUL
             (*batch, INFLIGHT_TASK_RESTATEMENT, _REPLAY_FRAME_SCAN, _REPLAY_FRAME_GATE)))
-    fresh: dict[int, bytes] = {}
+    fresh: dict[int, tuple[bytes, bool]] = {}
     add_write_rows("display_stale", len(stale))
     with write_phase("display_stale_decode"):
         for row in _stale_payload_rows(conn, stale):
             identity = _row_identity(holder, row)
+            restated = ()
             if row["message_uid"]:
                 # The carrier rule: a summary carrier or a re-stated request is a copy of the first row
                 # holding the uid it repeats.
                 from persistence.sqlite.conversation._store import messages
-                uids = dict.fromkeys((row["message_uid"], *messages._restated_uids(row)))
+                restated = messages._restated_uids(row)
+                uids = dict.fromkeys((row["message_uid"], *restated))
                 first_by_uid = {}
                 for uid in uids:
                     original = conn.execute(
@@ -425,9 +462,9 @@ def _resolve_display_identities(holder: StoreHolder, conn, visible, plan):
                     if original is not None:
                         first_by_uid[uid] = _row_identity(holder, dict(zip(_CARRIER_FOLD_COLUMNS, original)))
                 identity = messages._fold_summary_carrier(row, identity, first_by_uid)
-            fresh[row["id"]] = identity
+            fresh[row["id"]] = (identity, bool(restated))
     return {row_id: fresh[row_id] if row_id in fresh else
-            (plan[row_id][1] if row_id in plan else stored)
+            (plan[row_id][1], row_id in plan.restated) if row_id in plan else (stored, False)
             for row_id, stored, _order in visible}
 
 
@@ -436,16 +473,21 @@ def _fold_display_orders(holder: StoreHolder, conn, visible, plan, identities=No
     """Fold complete canonical groups, ordered by their surviving row ids."""
     if identities is None:
         identities = _resolve_display_identities(holder, conn, visible, plan)
-    first_id: dict[bytes, int] = {}
+    slots = _DisplaySlots(conn, plan.session_id)
     updates = []
-    for row_id, stored, order in visible:
-        identity = identities[row_id]
-        # Pruning keeps an archived original and its rewritten live row in one historical slot.
-        # Preserve a valid earlier slot, but repair future/foreign slots just like the full fold.
-        kept = order if stored == identity and order is not None and order <= row_id else row_id
-        folded = first_id.setdefault(identity, kept)
-        if folded != order or identity != stored:
-            updates.append((folded, identity, row_id))
+    # The identity indexes cover only slot and hash. Read current ownership
+    # for each affected page without fetching message bodies or old sessions.
+    for start in range(0, len(visible), 500):
+        page = visible[start:start + 500]
+        ids = [row_id for row_id, _, _ in page]
+        ownership = {row_id: (uid, active) for row_id, uid, active in one_step_rows(
+            conn, f"SELECT id, message_uid, active FROM messages WHERE id IN ({_placeholders(ids)})",
+            ids, ("id", "message_uid", "active"))}
+        for row_id, stored, order in page:
+            identity, restated = identities[row_id]
+            folded = slots.slot(row_id, stored, order, identity, *ownership[row_id], restated)
+            if folded is not None and (folded != order or identity != stored):
+                updates.append((folded, identity, row_id))
     if updates:
         with write_phase("display_updates"):
             _apply_display_updates(conn, updates)
@@ -490,7 +532,7 @@ def _seed_display_removals(holder: StoreHolder, conn, session_id: str, selection
             (session_id, *chunk), ("id", "display_identity", "display_order"))
         add_write_rows("display_preimage_rows", len(rows))
         identities = _resolve_display_identities(holder, conn, rows, selection.plan)
-        selection.keys.update(identities.values())
+        selection.keys.update(identity for identity, _ in identities.values())
         selection.keys.update(row[1] for row in rows if row[1] is not None)
 
 
@@ -525,7 +567,7 @@ def _affected_display_index(holder: StoreHolder, conn, session_id: str, selectio
             selected[row[0]] = row
             canonical = resolved[row[0]]
             identities[row[0]] = canonical
-            enqueue(canonical)
+            enqueue(canonical[0])
             if row[1] is not None:
                 enqueue(row[1])
 

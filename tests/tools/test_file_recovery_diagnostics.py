@@ -12,6 +12,7 @@ from tools.registry import registry
 
 @pytest.fixture
 def dispatch(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     env = LocalEnvironment(cwd=str(tmp_path))
     ops = ShellFileOperations(env, cwd=str(tmp_path))
     monkeypatch.setattr(file_tools, "_get_file_ops", lambda task_id: ops)
@@ -105,7 +106,7 @@ def test_ambiguous_patch_reports_every_location_and_never_writes(dispatch, tmp_p
     content = "anchor\n" * 7
     path.write_text(content)
     result = dispatch("patch", path="data.txt", old_string="anchor", new_string="changed")
-    assert result["success"] is False
+    assert result.get("success") is False, result
     assert result["match_count"] == 7
     assert result["match_lines"] == list(range(1, 8))
     assert "widen" in result["error"].lower() and "replace_all" in result["error"]

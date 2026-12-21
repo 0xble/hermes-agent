@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 
 import psutil
@@ -54,10 +56,9 @@ def _reserve(tmp_path, db, *, detach):
 
 def _restart(tmp_path, db):
     """What the next owner's boot does (``initialize_session_authority``) before any FIFO runs."""
-    from gateway.session_detached_workers import spare_live_workers
     epoch = begin_runtime_epoch(db, instance_id='second')
-    spared = spare_live_workers(_owner(db), epoch)
     db.admissions.recover(epoch=epoch)
+    spared = list(db.worker_executions.detached_reservations(epoch=epoch))
     return epoch, spared
 
 
@@ -86,6 +87,11 @@ def test_a_live_detached_worker_keeps_its_turn_across_an_owner_restart(tmp_path)
             mutate_worker_execution(raw_holder(db), epoch=epoch, execution_id=scope['execution_id'],
                                     session_id=scope['session_id'], generation=scope['generation'], sequence=1, operation='execution.finish', payload={})
             assert _read_one(db, 'SELECT status FROM worker_executions')[0] == 'terminal'
+            # The declaration is needed until admission settlement to recover an unanswered finish.
+            assert list(db.worker_executions.detached_reservations(epoch=epoch)) == spared
+            db.admissions.settle(epoch=epoch, admission_id=_row['admission_id'], generation=_row['generation'],
+                                 outcome='completed', result={'final_response': 'done'})
+            assert db.worker_executions.detached_reservations(epoch=epoch) == ()
             assert _read_one(db, "SELECT COUNT(*) FROM state_meta WHERE key LIKE 'gateway.detached_worker.v1.%'")[0] == 0
         finally:
             child.kill()
@@ -116,14 +122,10 @@ def test_a_dead_or_undeclared_worker_is_still_unknown_after_a_restart(tmp_path, 
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize('stopped', [False, True], ids=['running', 'user-stopped'])
 def test_a_stop_the_old_owner_sent_survives_its_crash(tmp_path, stopped):
-    """A Stop lives in the owner's memory. When that owner crashes before the stopped worker ends,
-    the next owner must not re-adopt the turn: the worker group ends and the admission is
-    ``unknown``. A worker nobody stopped is still re-adopted."""
+    """A Stop sent before a crash must be delivered again on the exact resumed generation."""
     import io
-    import threading
     from gateway.session_detached_workers import fence_stop
     from gateway.session_managed_worker import ManagedWorker
-    from tests.waiting import wait_until
     with closing(_open(tmp_path)) as db:
         _row, child, scope = _reserve(tmp_path, db, detach=True)
         sent = threading.Event()
@@ -135,7 +137,7 @@ def test_a_stop_the_old_owner_sent_survives_its_crash(tmp_path, stopped):
         worker = ManagedWorker(SimpleNamespace(pid=child.pid, stdin=_Pipe(), stdout=None, stderr=None,
                                                poll=lambda: None))
         worker.detachable = True
-        worker.on_stop = lambda: fence_stop(_owner(db), scope['execution_id'], scope['pid'], scope['birth'])
+        worker.on_stop = lambda: fence_stop(_owner(db), scope)
         worker.writer.start()
         try:
             if stopped:
@@ -144,14 +146,20 @@ def test_a_stop_the_old_owner_sent_survives_its_crash(tmp_path, stopped):
             worker.closed.set()
             worker.writer.join(timeout=5)
             epoch, spared = _restart(tmp_path, db)
-            if not stopped:
-                assert [r['pid'] for r in spared] == [child.pid]
-                return
-            assert spared == []
-            assert _read_one(db, 'SELECT status FROM session_admissions')[0] == 'unknown'
-            with pytest.raises(AuthorityRefusal, match='stale_epoch'):
-                _adopt(db, epoch, scope)
-            assert wait_until(lambda: child.poll() is not None, timeout=10)
+            from gateway.session_detached_workers import read_resume_slots, _resume
+            import asyncio
+
+            assert [r['pid'] for r in spared] == [child.pid]
+            owner = _owner(db, epoch=epoch, pending_stops={}, _stamp_claim=lambda *_: None)
+            row, record = read_resume_slots(owner)['owned']
+
+            async def run(ref, live, claimed, *, resume):
+                assert resume is record and claimed['generation'] == scope['generation']
+                assert owner.pending_stops == ({'owned': scope['generation']} if stopped else {})
+                return False
+
+            owner._run_claimed = run
+            asyncio.run(_resume(owner, SimpleNamespace(session_id='owned'), None, row, record))
         finally:
             if child.poll() is None:
                 child.kill()
@@ -160,68 +168,44 @@ def test_a_stop_the_old_owner_sent_survives_its_crash(tmp_path, stopped):
 
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize('source', ['user', 'system'])
-def test_a_user_stop_after_hand_off_still_fences_the_worker(tmp_path, source):
-    """A handed-off worker stays adopted on the predecessor until its drain settles, so a person's
-    Stop can still resolve it as the turn's agent. That Stop cannot travel as a frame any more: the
-    record is fenced and the group ended, so the successor never re-adopts the stopped turn. A
-    system stop (the predecessor's own shutdown) leaves the handed-off worker to the successor."""
+def test_a_handed_off_worker_never_acknowledges_an_undeliverable_stop(tmp_path, source):
+    """The old owner must refuse a Stop it can no longer deliver to the successor's worker."""
     from agent.interrupt_compat import request_hard_interrupt
-    from gateway.session_detached_workers import fence_stop
     from gateway.session_managed_worker import ManagedWorker
-    from tests.waiting import wait_until
     with closing(_open(tmp_path)) as db:
         _row, child, scope = _reserve(tmp_path, db, detach=True)
         worker = ManagedWorker(SimpleNamespace(pid=child.pid, stdin=open(os.devnull, 'wb'), stdout=None,
                                                stderr=None, poll=lambda: None))
         worker.worker, worker.detachable = (scope['pid'], scope['birth']), True
-        worker.on_stop = lambda: fence_stop(_owner(db), scope['execution_id'], scope['pid'], scope['birth'])
         worker.hand_off()
         try:
-            if source == 'user':
-                assert request_hard_interrupt(worker) is True
-                assert wait_until(lambda: child.poll() is not None, timeout=10)
-            else:
-                assert request_hard_interrupt(worker, 'Profile stopping', tool_reason='gateway shutdown',
-                                              interrupt_source='system') is True
-            epoch, spared = _restart(tmp_path, db)
-            if source == 'system':
-                assert [r['pid'] for r in spared] == [child.pid]
-                return
-            assert spared == []
-            assert _read_one(db, 'SELECT status FROM session_admissions')[0] == 'unknown'
-            with pytest.raises(AuthorityRefusal, match='stale_epoch'):
-                _adopt(db, epoch, scope)
+            with pytest.raises(AuthorityRefusal, match='runtime_draining'):
+                request_hard_interrupt(worker, interrupt_source=source)
+            _, spared = _restart(tmp_path, db)
+            assert [r['pid'] for r in spared] == [child.pid]
+            assert not worker.stop.is_set() and child.poll() is None
         finally:
-            if child.poll() is None:
-                child.kill()
+            child.kill()
             child.wait(timeout=5)
 
 
 @pytest.mark.platforms("linux", "macos")
-def test_a_stop_fence_written_during_boot_still_fences(tmp_path, monkeypatch):
-    """A stop fence landing between the boot read and worker reservation still prevents reattachment."""
-    import gateway.session_detached_workers as detached
+def test_a_legacy_stop_fence_blocks_transfer(tmp_path):
+    """Never promote a stopped reservation left by a pre-1.0.8 owner."""
+    from persistence.sqlite.workers._runtime_workers import DETACHED_RECORD_PREFIX
     with closing(_open(tmp_path)) as db:
         _row, child, scope = _reserve(tmp_path, db, detach=True)
-        alive = detached._worker_alive
-
-        def alive_then_fenced(record):
-            verdict = alive(record)
-            raw_holder(db)._execute_write(lambda conn: conn.execute(
-                "UPDATE state_meta SET value=json_set(value,'$.stopped',json('true')) WHERE key=?",
-                (detached.RECORD_PREFIX + record['execution_id'],)))
-            return verdict
-
-        monkeypatch.setattr(detached, '_worker_alive', alive_then_fenced)
         try:
+            raw_holder(db)._execute_write(lambda conn: conn.execute(
+                "UPDATE state_meta SET value=json_set(json_remove(value,'$.boot_id'),'$.stopped',json('true')) "
+                "WHERE key=?", (DETACHED_RECORD_PREFIX + scope['execution_id'],)))
             epoch, spared = _restart(tmp_path, db)
-            assert spared == []
+            assert not spared
             assert _read_one(db, 'SELECT status FROM session_admissions')[0] == 'unknown'
             with pytest.raises(AuthorityRefusal, match='stale_epoch'):
                 _adopt(db, epoch, scope)
         finally:
-            if child.poll() is None:
-                child.kill()
+            child.kill()
             child.wait(timeout=5)
 
 
@@ -230,6 +214,8 @@ class _Reattaching:
     next owner's boot ran (``_restart``) and reattached with its epoch before the resend."""
 
     def __init__(self, restart):
+        self.lock = threading.RLock()
+        self.orphaned, self.reattached_at = False, None
         self.restart, self.attachments, self.epoch = restart, 0, None
 
     def await_reattach(self, seen):
@@ -237,6 +223,7 @@ class _Reattaching:
             return False
         self.epoch, _spared = self.restart()
         self.attachments += 1
+        self.reattached_at = time.monotonic()
         return True
 
 
@@ -246,14 +233,15 @@ def test_a_persist_that_straddles_an_owner_restart_lands_once_under_the_new_owne
     """The resend of a ``worker.persist`` cut off by an owner restart is adopted by the new owner:
     the same execution, sequence and digest, one transcript mutation and receipt, and the original
     admission settles. Without a detached record the same resend is refused ``stale_epoch``."""
-    from agent.managed_worker_detach import DetachedRPC
+    from agent.managed_worker_detach.channel import DetachedRPC
     from agent.runtime_session_store import RuntimeSessionStore, WorkerOwnerLinkLost
-    monkeypatch.setattr('agent.managed_worker_detach.REATTACH_SERVE_SECONDS', 0)
+    monkeypatch.setattr('agent.managed_worker_detach.channel.REATTACH_SERVE_SECONDS', 0)
     with closing(_open(tmp_path)) as db:
         row, child, scope = _reserve(tmp_path, db, detach=True)
         sends = []
 
-        def owner(method, **params):
+        def owner(method, *, _attachment, **params):
+            assert _attachment == channel.attachments
             assert method == 'worker.persist'
             sends.append((params['epoch'], params['sequence']))
             if len(sends) == 1:
@@ -284,36 +272,28 @@ def test_a_persist_that_straddles_an_owner_restart_lands_once_under_the_new_owne
 
 
 @pytest.mark.platforms("linux", "macos")
-def test_a_session_interrupt_on_a_handed_off_worker_ends_it_after_the_spare(tmp_path):
-    """``session.interrupt`` tries ``interrupt_managed`` first, and a handed-off worker stays
-    registered there until its drain settles. Once the successor has already spared it, a Stop
-    frame into the closed stream would reach nobody: the worker is ended before the Stop is
-    acknowledged, and its record is fenced."""
+def test_a_session_interrupt_on_a_handed_off_worker_is_refused(tmp_path):
+    """session.interrupt must not tell the caller a frame reached the closed predecessor."""
     from gateway.session_contract import SessionActor, SessionRef
-    from gateway.session_detached_workers import RECORD_PREFIX, fence_stop
     from gateway.session_managed_worker import ManagedWorker, interrupt_managed
-    from tests.waiting import wait_until
     with closing(_open(tmp_path)) as db:
         _row, child, scope = _reserve(tmp_path, db, detach=True)
         worker = ManagedWorker(SimpleNamespace(pid=child.pid, stdin=open(os.devnull, 'wb'), stdout=None,
                                                stderr=None, poll=lambda: None))
         worker.worker, worker.detachable = (scope['pid'], scope['birth']), True
-        worker.on_stop = lambda: fence_stop(_owner(db), scope['execution_id'], scope['pid'], scope['birth'])
         worker.hand_off()
         authority = SimpleNamespace(_managed_workers={'owned': worker}, authorize=lambda *a: None,
                                     check_approval_generation=lambda *a: None)
         try:
-            _epoch, spared = _restart(tmp_path, db)
+            epoch, spared = _restart(tmp_path, db)
             assert [r['pid'] for r in spared] == [child.pid]
             actor = SessionActor('human', 'p', frozenset({'session:control'}), 'cli')
-            assert interrupt_managed(authority, actor, SessionRef('p', 'owned'), scope['generation']) is True
-            assert child.poll() is not None or wait_until(lambda: child.poll() is not None, timeout=10)
-            assert wait_until(lambda: _read_one(db,
-                "SELECT json_extract(value,'$.stopped') FROM state_meta WHERE key=?",
-                (RECORD_PREFIX + scope['execution_id'],))[0] == 1, timeout=10)
+            with pytest.raises(AuthorityRefusal, match='runtime_draining'):
+                interrupt_managed(authority, actor, SessionRef('p', 'owned'), scope['generation'])
+            assert not worker.stop.is_set() and child.poll() is None
+            assert list(db.worker_executions.detached_reservations(epoch=epoch)) == spared
         finally:
-            if child.poll() is None:
-                child.kill()
+            child.kill()
             child.wait(timeout=5)
 
 
@@ -334,8 +314,8 @@ conn.recv(4096)
 @pytest.mark.platforms("linux", "macos")
 def test_handshake_retries_until_a_handed_off_worker_is_listening(tmp_path, monkeypatch):
     """A worker may still be moving from the old pipe. Retry the handshake until it listens."""
+    import errno
     import socket as socket_module
-    import threading
     from gateway.control_socket import _private_runtime_dir
     from gateway.session_detached_workers import _handshake
     short = tempfile.mkdtemp(prefix='hmw-', dir=_private_runtime_dir() or tempfile.gettempdir())
@@ -349,7 +329,7 @@ def test_handshake_retries_until_a_handed_off_worker_is_listening(tmp_path, monk
         def connect(self, address):
             if not missed.is_set():
                 missed.set()
-                raise FileNotFoundError(address)  # the worker has not bound its socket yet
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), address)  # the worker has not bound its socket yet
             return super().connect(address)
 
     try:
@@ -360,8 +340,8 @@ def test_handshake_retries_until_a_handed_off_worker_is_listening(tmp_path, monk
         child.stdin.close()
         assert child.stdout.readline() == b'ready\n'
         monkeypatch.setattr(socket_module, 'socket', _NotYetListening)
-        with closing(_open(tmp_path)) as db:
-            _handshake(_owner(db, epoch=2), record).close()
+        connection, _ = _handshake(record)
+        connection.close()
         assert missed.is_set()
     finally:
         if child.poll() is None:
@@ -389,12 +369,12 @@ def test_reattach_proves_the_peer_is_the_recorded_process_not_just_its_pid(tmp_p
         child.stdin.write(json.dumps({k: record[k] for k in ('birth', 'execution_id', 'generation')}).encode() + b'\n')
         child.stdin.close()
         assert child.stdout.readline() == b'ready\n'
-        with closing(_open(tmp_path)) as db:
-            if reused:
-                with pytest.raises(AuthorityRefusal, match='permission_denied'):
-                    _handshake(_owner(db, epoch=2), record)
-            else:
-                _handshake(_owner(db, epoch=2), record).close()
+        if reused:
+            with pytest.raises(AuthorityRefusal, match='permission_denied'):
+                _handshake(record)
+        else:
+            connection, _ = _handshake(record)
+            connection.close()
     finally:
         if child.poll() is None:
             child.kill()
@@ -403,40 +383,30 @@ def test_reattach_proves_the_peer_is_the_recorded_process_not_just_its_pid(tmp_p
 
 
 @pytest.mark.platforms("linux", "macos")
-def test_reattach_refuses_a_worker_fenced_after_it_was_spared(tmp_path):
-    """The predecessor keeps serving while the successor boots: a Stop fence it writes after the
-    spare transaction is still read at the handshake, so the stopped turn is never reattached."""
-    from gateway.control_socket import _private_runtime_dir
-    from gateway.session_detached_workers import RECORD_PREFIX, _handshake
-    short = tempfile.mkdtemp(prefix='hmw-', dir=_private_runtime_dir() or tempfile.gettempdir())
-    path = os.path.join(short, 'w.sock')
-    child = subprocess.Popen([sys.executable, '-c', _CLAIMANT, path], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    try:
-        record = {'pid': child.pid, 'birth': worker_birth(psutil.Process(child.pid)),
-                  'execution_id': 'admission-worker:x', 'generation': 1, 'socket': path}
-        child.stdin.write(json.dumps({k: record[k] for k in ('birth', 'execution_id', 'generation')}).encode() + b'\n')
-        child.stdin.close()
-        assert child.stdout.readline() == b'ready\n'
-        with closing(_open(tmp_path)) as db:
-            raw_holder(db)._execute_write(lambda conn: conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (
-                RECORD_PREFIX + record['execution_id'], json.dumps({**record, 'stopped': True}))))
-            with pytest.raises(AuthorityRefusal, match='managed_worker_stopped'):
-                _handshake(_owner(db, epoch=2), record)
-    finally:
-        if child.poll() is None:
-            child.kill()
-        child.wait(timeout=5)
-        shutil.rmtree(short, ignore_errors=True)
+def test_accepted_stop_racing_transfer_ends_the_exact_worker(tmp_path):
+    """The Stop was queued before handoff but its writer lost the epoch. It must still take effect."""
+    from gateway.session_detached_workers import fence_stop
+    with closing(_open(tmp_path)) as db:
+        _row, child, scope = _reserve(tmp_path, db, detach=True)
+        try:
+            epoch, spared = _restart(tmp_path, db)
+            assert [r['pid'] for r in spared] == [child.pid]
+            fence_stop(_owner(db, epoch=scope['epoch']), scope)
+            child.wait(timeout=5)
+            assert child.returncode != 0
+            assert db.worker_executions.detached_reservations(epoch=epoch)[0].get('stop_generation') is None
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
 
 
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize('value', ['not json', '[]', '{"pid": 1}', '{"execution_id": "x"}'],
                          ids=['bad-json', 'not-a-dict', 'missing-fields', 'wrong-types'])
 def test_a_malformed_detached_record_is_dropped_never_a_boot_failure(tmp_path, value):
-    """The epoch claim runs spare_live_workers over a row a bug or a hand edit could corrupt:
+    """The epoch claim recovers a row a bug or a hand edit could corrupt:
     it is dropped, the claim proceeds, and it does not brick every later owner."""
-    from gateway.session_detached_workers import spare_live_workers
     from persistence.sqlite.workers._runtime_workers import DETACHED_RECORD_PREFIX
     db = _open(tmp_path)
     try:
@@ -444,7 +414,8 @@ def test_a_malformed_detached_record_is_dropped_never_a_boot_failure(tmp_path, v
         raw_holder(db)._execute_write(lambda conn: conn.execute(
             'INSERT INTO state_meta(key,value) VALUES(?,?)', (DETACHED_RECORD_PREFIX + 'admission-worker:x', value)))
         epoch = begin_runtime_epoch(db, instance_id='second')
-        assert spare_live_workers(_owner(db), epoch) == []
+        db.admissions.recover(epoch=epoch)
+        assert db.worker_executions.detached_reservations(epoch=epoch) == ()
         assert _read_one(db, "SELECT COUNT(*) FROM state_meta WHERE key LIKE 'gateway.detached_worker.v1.%'")[0] == 0
     finally:
         db.close()
@@ -468,28 +439,42 @@ def test_kill_recorded_ends_a_worker_that_does_not_lead_its_group():
 
 
 @pytest.mark.platforms("linux", "macos")
-def test_a_claim_that_settles_without_its_spared_worker_ends_it(tmp_path):
-    """drop_unresumed is the settlement-boundary net: the worker is ended and its execution
-    closed out, while the admission keeps the verdict the settling route gives it."""
+def test_a_failed_reattach_ends_the_worker_and_parks_the_claim(tmp_path, monkeypatch):
+    """An unattachable worker cannot outlive its failed resume. Prove exit before retiring it."""
     import asyncio
-    import time
-    from gateway.session_detached_workers import drop_unresumed
-    db = _open(tmp_path)
-    row, child, _scope = _reserve(tmp_path, db, detach=True)
-    try:
-        _epoch, spared = _restart(tmp_path, db)
-        authority = _owner(db, detached_resumes={row['admission_id']: spared[0]})
-        asyncio.run(drop_unresumed(authority, row))
-        assert authority.detached_resumes == {}
-        deadline = time.monotonic() + 5
-        while child.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert child.poll() is not None, 'the unresumed worker outlived its claim settlement'
-        assert _read_one(db, 'SELECT status FROM worker_executions')[0] == 'terminal'
-        assert _read_one(db, 'SELECT status FROM session_admissions')[0] == 'started'  # not re-verdicted
-        assert _read_one(db, "SELECT COUNT(*) FROM state_meta WHERE key LIKE 'gateway.detached_worker.v1.%'")[0] == 0
-    finally:
-        if child.poll() is None:
-            child.kill()
+    from gateway import session_detached_workers as detached
+    from gateway.session_authority import LiveSession, SessionAuthority
+    from gateway.session_managed_worker import ManagedExecutionUnknown, resume_managed
+    from gateway.session_contract import SessionRef
+
+    with closing(_open(tmp_path)) as db:
+        row, child, _scope = _reserve(tmp_path, db, detach=True)
+        try:
+            epoch, spared = _restart(tmp_path, db)
+            owner = SessionAuthority(SimpleNamespace(), profile_id=str(tmp_path), instance_id='second',
+                                     epoch=epoch, persistence=db)
+            owner.sessions['owned'] = LiveSession(SimpleNamespace(platform=None), 'route')
+            monkeypatch.setattr(owner, '_publish_pending', lambda *_: None)
+            monkeypatch.setattr('gateway.session_policy.policy_for_source', lambda *_: None)
+
+            def refuse(_record):
+                raise AuthorityRefusal('managed_worker_lost')
+
+            kill = detached.kill_recorded
+
+            def wait_for_exit(record):
+                kill(record)
+                child.wait(timeout=5)
+
+            monkeypatch.setattr(detached, '_handshake', refuse)
+            monkeypatch.setattr(detached, 'kill_recorded', wait_for_exit)
+            with pytest.raises(ManagedExecutionUnknown):
+                asyncio.run(resume_managed(owner, SessionRef(str(tmp_path), 'owned'), row, spared[0]))
+            assert child.poll() is not None, 'the worker outlived its failed resume'
+            assert _read_one(db, 'SELECT status FROM worker_executions')[0] == 'terminal'
+            assert _read_one(db, 'SELECT status FROM session_admissions')[0] == 'unknown'
+            assert not db.worker_executions.detached_reservations(epoch=epoch)
+        finally:
+            if child.poll() is None:
+                child.kill()
             child.wait(timeout=5)
-        db.close()

@@ -340,9 +340,24 @@ def _start_gateway_claim_pid_file(force: bool = False) -> bool:
     return True
 
 
+def _current_store_pause(params: dict) -> bool:
+    """A queued Store pause is valid only for this process and until rollback withdraws its marker."""
+    import psutil
+    from hermes_cli.update_lock import update_marker_path
+
+    try:
+        return (params.get("pid") == os.getpid() and params.get("started") == psutil.Process().create_time()
+                and params["store_pause"] == update_marker_path().read_bytes().decode("latin-1"))
+    except (OSError, psutil.Error):
+        return False
+
+
 def _update_pause_verbs(runner, main_loop):
     """The updater's control verbs, ``(pause-for-update, cancel-update-pause)``. Both run on the socket
     executor thread, so each marshals onto *main_loop* and waits briefly for the answer."""
+
+    from gateway.control_socket import UPDATE_PAUSE_HANDLER_WAIT_SECONDS
+    store_pause: tuple[str, object] | None = None
 
     def run_on_loop(callback, done):
         # An expired request must not take effect once the loop becomes responsive again.
@@ -355,7 +370,7 @@ def _update_pause_verbs(runner, main_loop):
                     callback()
 
         main_loop.call_soon_threadsafe(invoke)
-        if done.wait(timeout=1.5):
+        if done.wait(timeout=UPDATE_PAUSE_HANDLER_WAIT_SECONDS):
             return True
         # Resolve a race at the timeout boundary: either we withdraw the queued
         # callback, or it has already run and we must return its real outcome.
@@ -383,13 +398,19 @@ def _update_pause_verbs(runner, main_loop):
         done = threading.Event()
 
         def request() -> None:
+            nonlocal store_pause
             try:
+                if "store_pause" in params and not _current_store_pause(params):
+                    outcome["not_draining"] = True
+                    return
                 was_waiting = bool(getattr(runner, "_restart_requested", False))
                 if only_if_draining and not was_waiting:
                     outcome["not_draining"] = True
                     return
                 from gateway.restart_when_idle import force_restart, request_service_restart
                 accepted = force_restart(runner) if force else request_service_restart(runner)
+                if accepted:
+                    store_pause = (params["store_pause"], runner._restart_task) if "store_pause" in params else None
                 outcome["accepted"] = accepted
                 outcome["adopted"] = bool(accepted and not force and was_waiting
                                           and getattr(runner, "_adopted_restart_plan", None) is not None)
@@ -422,15 +443,23 @@ def _update_pause_verbs(runner, main_loop):
             ack["waiting_on"] = outcome["waiting_on"]
         return ack
 
-    def cancel_update_pause_verb() -> dict:
+    def cancel_update_pause_verb(params: dict) -> dict:
         """Cancel a pending restart-when-idle wait (or restore an adopted restart) before teardown."""
         outcome_box: list[dict[str, bool]] = []
         done = threading.Event()
 
         def cancel() -> None:
+            nonlocal store_pause
             try:
                 from gateway.restart_when_idle import cancel_update_pause
-                outcome_box.append(cancel_update_pause(runner))
+                if "store_pause" in params and store_pause != (params["store_pause"], runner._restart_task):
+                    stopping = getattr(runner, "_stop_task", None) is not None or getattr(runner, "_draining", False)
+                    outcome_box.append({"not_paused": not stopping})
+                    return
+                outcome = cancel_update_pause(runner)
+                if outcome["cancelled"] or outcome["plan_restored"]:
+                    store_pause = None
+                outcome_box.append(outcome)
             finally:
                 done.set()
 
@@ -440,6 +469,7 @@ def _update_pause_verbs(runner, main_loop):
         return {
             "cancelled": bool(outcome.get("cancelled")),
             "plan_restored": bool(outcome.get("plan_restored")),
+            **({"not_paused": True} if outcome.get("not_paused") else {}),
             "pid": os.getpid(),
         }
 

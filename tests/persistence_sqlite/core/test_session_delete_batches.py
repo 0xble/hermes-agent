@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.persistence_sqlite.core._prune_db import SessionDB, _media_root
+from tests.persistence_sqlite.core._search_seams import intercept_reads, raising
 from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite.authority import _admission_store, _mutation
 from persistence.sqlite.workers import _executions
@@ -285,9 +286,8 @@ def test_interrupted_delete_is_invisible_and_next_prune_resumes(tmp_path, monkey
     with monkeypatch.context() as fallback:
         fallback.setattr(db, "_fts_stale", True)
         assert db.search_messages("pendingdeletionneedle") == []
-        def broken_read(*args, **kwargs):
-            raise sqlite3.DatabaseError("injected read failure")
-        fallback.setattr(db, "_read_all", broken_read)
+        intercept_reads(fallback, db, lambda sql: "FROM messages m" in sql and " LIKE ?" in sql,
+                        raising(sqlite3.DatabaseError, "injected read failure"))
         with pytest.raises(sqlite3.DatabaseError, match="injected read failure"):
             db.search_messages("pendingdeletionneedle")
     assert all(row["id"] != "doomed" for row in db.list_sessions_rich(include_hidden=True, include_archived=True))

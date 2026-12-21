@@ -625,6 +625,9 @@ def test_busy_image_prompts_keep_b_and_c_attachments_in_submission_order(monkeyp
         server._sessions.pop("sid", None)
 
     # Drained prompts are the user's own (queued while busy), so they dispatch as user turns.
+    replies = dispatched[0][3].pop("goal_reply")
+    assert [text for _, text in replies] == ["B", "C"]
+
     assert dispatched == [
         (
             "drain-b",

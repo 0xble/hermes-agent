@@ -1611,7 +1611,7 @@ def _run_no_agent_job(
 
 
 def _apply_monitor_gate(
-    job: dict, job_id: str, job_name: str, extra_prompt: Optional[str],
+    job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], staged: Optional[list] = None,
 ) -> tuple[Optional[tuple], Optional[str], Optional[str]]:
     """Monitor gate (hash-suppressed change detection). Must run BEFORE any agent machinery so an
     unchanged tick costs no LLM/delivery. Returns ``(early_result | None, extra_prompt,
@@ -1622,7 +1622,9 @@ def _apply_monitor_gate(
 
     if not job_has_monitor(job):
         return None, extra_prompt, None
-    _mon = check_monitor(job)
+    _mon = check_monitor(job, commit=staged is None)  # ``staged``: observe only, hand the new state back
+    if staged is not None and _mon.staged is not None:
+        staged.append(_mon.staged)
     _mon_now = _hermes_now().strftime("%Y-%m-%d %H:%M:%S")
     header = _job_doc_header(job_name, job_id, _mon_now, "monitor")
     if not _mon.ok:
@@ -2491,10 +2493,10 @@ def run_job(
             from cron.scheduler_session_cleanup import _end_suppressed_cron_session, owner_store
             _end_suppressed_cron_session(owner_store(owner_execution[0]), job, job_id, job_name, owner_execution[1])
         return refused
-    from cron.scheduler_authority import job_executes_in_gateway, run_canonical_job
-    if job_executes_in_gateway(job) and owner_execution is None:
-        return run_canonical_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
-                                 execution_id=execution_id)
+    from cron.scheduler_authority import job_executes_in_gateway
+    from cron.scheduler_pregate import owner_prepared, pregate_and_submit
+    if job_executes_in_gateway(job) and owner_execution is None:  # gates first: a suppressed tick admits nothing
+        return pregate_and_submit(job, extra_prompt=extra_prompt, cancel_event=cancel_event, execution_id=execution_id)
     job.pop("_session_store_unavailable", None)
     prompt = str(job.get("prompt") or "")
     script_error = None
@@ -2521,7 +2523,10 @@ def run_job(
         _preparing = False
         _session_db = _open_cron_session_db(job)
         _preparing = True
-        early, prompt, script_error = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
+        early, prompt, script_error = _prepare_job_prompt(
+            job, job_id, job_name, extra_prompt, cancel_event,
+            owner_prepared(owner_execution, job, extra_prompt),
+        )
         if early is not None:
             return _merge_script_failure(early, script_error, job=job)
         from run_agent import AIAgent

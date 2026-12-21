@@ -213,6 +213,8 @@ export function useBackgroundQueueDrain({
             ...(liveEntry.moaToken ? { moaToken: liveEntry.moaToken } : {}),
             ...(sent.displayText ? { displayText: sent.displayText } : {}),
             ...(sent.displayKind ? { displayKind: sent.displayKind } : {}),
+            ...(sent.goalResume ? { goalResume: sent.goalResume } : {}),
+            ...(liveEntry.replyTo ? { replyTo: liveEntry.replyTo } : {}),
             fromQueue: true,
             submission_id: sent.submissionId,
             sessionId: runtimeSessionId,

@@ -64,6 +64,13 @@ class AdmissionReceipt:
 
 
 @dataclass(frozen=True)
+class DetachedHoldWindow:
+    first_detected_at: float
+    check_deadline_at: float
+    remaining_s: float
+
+
+@dataclass(frozen=True)
 class PendingAdmission(AdmissionReceipt):
     input_id: str
     text: str
@@ -79,6 +86,7 @@ class PendingAdmission(AdmissionReceipt):
     automation: bool = False
     # ``hidden`` for model-facing text no client may show as a user bubble (``session_display``).
     display_kind: str | None = None
+    detached_hold: DetachedHoldWindow | None = None
 
 
 @dataclass(frozen=True)
@@ -105,7 +113,7 @@ class SessionAuthority(Protocol):
     async def receipt(self, actor: SessionActor, ref: SessionRef, admission_id: str) -> AdmissionReceipt: ...
     async def cancel_queued(self, actor: SessionActor, ref: SessionRef, admission_id: str) -> AdmissionReceipt: ...
     async def interrupt(self, actor: SessionActor, ref: SessionRef, generation: int, *,
-                        hold_queue: bool = False) -> SessionHandle: ...
+                        held: dict | None = None) -> SessionHandle: ...
     async def respond(self, actor: SessionActor, ref: SessionRef, generation: int,
                       prompt_id: str, response: JsonObject) -> JsonObject: ...
     async def mutate(self, actor: SessionActor, ref: SessionRef, revision: int,

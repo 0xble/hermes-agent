@@ -54,6 +54,13 @@ class GoalGate:
     # make any test pass by editing the test; a frozen path that no longer matches fails the gate.
     frozen: dict[str, str] = field(default_factory=dict)
 
+    def failure_prompt(self, goal: str) -> str:
+        from hermes_cli.goals.prompts import CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE
+
+        return CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE.format(
+            goal=goal, command=self.command, exit_code=self.last_exit_code, attempt=self.attempts,
+            max_retries=self.max_retries, output=self.last_output_tail or "(no output)")
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 

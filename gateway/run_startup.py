@@ -690,52 +690,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         return await self._redeliver_claimed_obligations(await self._claim_pending_obligations())
 
     def _resume_pending_candidates(self, platform=None, *, record_boot=True) -> Optional[list]:
-        """Snapshot resume-pending entries; only the boot path spends breaker budget."""
-        relay = self._primary_adapters().get(Platform.RELAY) if platform == Platform.RELAY else None
-        fronts = getattr(relay, "fronts_platform", None)
-        try:
-            from gateway.delivery_ledger import ledger_enabled, pending_resume_sessions
-            self.session_store._ensure_loaded()
-            # Recovery already owes a saved answer. Never start a second turn for it.
-            owed = pending_resume_sessions() if ledger_enabled() else set()
-            with self.session_store._lock:
-                candidates = ResumeCandidates([
-                    entry for entry in self.session_store._entries.values()
-                    if entry.resume_pending
-                    and not entry.suspended
-                    and entry.origin is not None
-                    and entry.resume_reason in self._AUTO_RESUME_REASONS
-                    and getattr(entry, "session_key", None) not in owed
-                    and (platform is None or getattr(entry.origin, "platform", None) == platform
-                         or (callable(fronts) and fronts(getattr(entry.origin, "platform", None))))
-                ])
-        except Exception as exc:
-            logger.warning("Failed to enumerate resume-pending sessions: %s", exc)
-            return None
-        # Only boots with restart-interrupted sessions count. Shutdown stamps one-shot planned
-        # intent after draining; recent chat/home notification markers remain a fallback.
-        # The guard gives the first planned boot one chain-local allowance; repeated planned boots count.
-        candidates.breaker_tripped = bool(getattr(self, "_restart_resume_breaker_tripped", False))
-        if record_boot:
-            try:
-                from gateway import restart_loop_guard as _rlg
-                from gateway.run import _hermes_home, _planned_restart_notification_path
-                _max_restarts, _window, _max_gap = self._restart_loop_guard_config()
-                _planned_exit = _rlg.consume_planned_exit(_window, max_gap_seconds=_max_gap)
-                if not candidates:
-                    return candidates
-                _planned_restart = _planned_exit or _rlg.planned_marker_is_recent(
-                    _hermes_home / ".restart_notify.json", window_seconds=_window,
-                    max_gap_seconds=_max_gap, use_mtime=True,
-                ) or _rlg.planned_marker_is_recent(
-                    _planned_restart_notification_path(), window_seconds=_window, max_gap_seconds=_max_gap,
-                )
-                candidates.breaker_tripped = _rlg.check_and_record(
-                    _max_restarts, _window, max_gap_seconds=_max_gap, planned_restart=_planned_restart,
-                )
-            except Exception as exc:
-                logger.debug("Restart-loop guard check skipped: %s", exc)
-        return candidates
+        from gateway.run_restored_delivery import resume_pending_candidates
+        return resume_pending_candidates(self, platform, record_boot=record_boot)
 
     async def _resume_pending_candidates_async(self, platform=None, *, record_boot=True) -> Optional[list]:
         """Snapshot resume-pending entries without running the state.db load on the gateway loop."""
@@ -763,11 +719,13 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             event._outbox_admission_id = f"resume:{resume_marker}"
         return event
 
-    async def _drop_queued_resume(self, session_key: str) -> None:
+    async def _drop_queued_resume(self, session_key: str, claim_ts=None) -> None:
         """Release a shutdown-dropped resume sentinel and keep the durable marker recoverable."""
         from gateway.run import _AGENT_PENDING_SENTINEL
-        getattr(self, "_startup_resume_inflight", set()).discard(session_key)
         state = self._peek_session_state(session_key)
+        if state is not None and claim_ts is not None and state.turn.started_ts != claim_ts:
+            return
+        getattr(self, "_startup_resume_inflight", set()).discard(session_key)
         if state is None or state.turn.agent is not _AGENT_PENDING_SENTINEL:
             return
         # No turn was admitted, so the original reason, turn ID and marker token still own recovery.
@@ -883,11 +841,14 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         finished its turn (the marker is held until the reply is ledgered), so nothing re-runs it —
         the old 120 s recency sweep re-answered every recently active chat. Returns (resumed,
         ledgered)."""
-        from gateway.run import _float_env
+        from gateway.session_lifecycle import crash_turn_max_age
         resumed = ledgered = 0
-        max_age = max(60 * 60, int(max(1.0, _float_env("HERMES_AGENT_TIMEOUT", 1800)) * 2))
+        max_age = crash_turn_max_age()
         with _log_suppressed(logging.WARNING, "Crash-left reply recovery on startup failed: %s"):
             ledgered = await self._ledger_crash_left_replies(max_age)
+        with _log_suppressed(logging.WARNING, "Crash-left strike counting on startup failed: %s"):
+            from gateway.stuck_loop_counts import count_crash_left_turns
+            await count_crash_left_turns(self, max_age)
         with _log_suppressed(logging.WARNING, "Exact active-turn recovery on startup failed: %s"):
             resumed = await self.async_session_store.recover_interrupted_turns(max_age_seconds=max_age)
         return resumed, ledgered
@@ -1411,7 +1372,7 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             # Creates and wires the adapter; a platform with none is flagged unavailable and, when it can
             # heal on its own, queued for the reconnect watcher.
             build_print = await asyncio.to_thread(self._primary_build_print, platform, platform_config)
-            adapter = await self._prepare_primary_adapter(platform, platform_config, build_print)
+            adapter = await self._prepare_primary_adapter(platform, platform_config, build_print, defer_install=True)
             if adapter:
                 _pending_connects.append((platform, platform_config, adapter))
         return False, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
@@ -1764,6 +1725,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         from gateway.run import _planned_restart_notification_pending, _restart_notification_pending
         self._restart_resume_outcomes = set()
         await self._start_post_connect_services(connected_count)
+        from hermes_cli.mem_trim import freeze_boot_heap  # later idle full collections skip the boot heap (#153727)
+        freeze_boot_heap(reason="gateway boot")
         # Let fresh adapters settle before lifecycle sends (helps Discord thread deliveries).
         if connected_count > 0:
             await asyncio.sleep(1.0)
@@ -2181,4 +2144,3 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             group_sessions_per_user=self.config.group_sessions_per_user,
             thread_sessions_per_user=self.config.thread_sessions_per_user, profile=handoff_profile,
         )
-    

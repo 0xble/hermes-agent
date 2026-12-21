@@ -104,7 +104,7 @@ ALLOWED = {
     ('agent/secret_sources/command.py', '_log'): ('secret helper status: errno, exit code or timeout only', frozenset({
         "f'[secrets:command] {message}'",
     })),
-    ('agent/shell_hooks.py', '_prompt_and_record'): ('interactive TTY consent prompt', frozenset({
+    ('agent/shell_hooks/consent.py', '_prompt_and_record'): ('interactive TTY consent prompt', frozenset({
         '',
         "f'\\n⚠ Hermes is about to register a shell hook t",
     })),

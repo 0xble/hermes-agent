@@ -2,6 +2,11 @@
 from __future__ import annotations
 from typing import Optional
 
+from gateway.config import Platform
+from gateway.session_identity import receiving_bridge_home
+from gateway.whatsapp_identity import canonical_whatsapp_identifier
+
+
 def _strip_slot(text: str, slot: str) -> Optional[str]:
     """Remainder after ``slot`` when ``text`` starts with it as a WHOLE slot, else None.
 
@@ -41,3 +46,32 @@ def _same_chat_key_slots(
         if tail is not None:
             return chat_type, tail
     return None
+
+
+def same_chat_runs(source, own_key: str, snapshot) -> list[tuple[str, str, str]]:
+    """``(key, chat_type, tail)`` for every OTHER running turn in the caller's chat (``tail`` is
+    the key text after the chat id, ``""`` when the key ends there).
+
+    The namespace comes from ``own_key`` — the session store's own answer, so a named-profile
+    stop matches that profile's runs and never a literal. ``_snapshot_running_agents`` already
+    drops the pending sentinel (a session still being set up has no agent). Callers gate on
+    authorization; ``own_key`` is excluded. Both tiers share one call.
+    """
+    chat_id = str(getattr(source, "chat_id", None) or "")
+    if not chat_id:
+        return []
+    if source.chat_type == "dm" and source.platform == Platform.WHATSAPP:
+        # Match the same text build_session_key keyed: WhatsApp DM chat ids are canonicalised
+        # there, so a raw JID/LID alias would never line up with the stored key.
+        chat_id = canonical_whatsapp_identifier(chat_id, receiving_bridge_home(source)) or chat_id
+    namespace = ":".join(own_key.split(":", 2)[:2])
+    prefix = f"{namespace}:{source.platform.value}:"
+    scope_id = str(getattr(source, "scope_id", None) or "") or None
+    runs = []
+    for key in snapshot():
+        if key == own_key:
+            continue
+        parsed = _same_chat_key_slots(key, prefix=prefix, chat_id=chat_id, scope_id=scope_id)
+        if parsed is not None:
+            runs.append((key, parsed[0], parsed[1]))
+    return runs

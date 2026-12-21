@@ -139,7 +139,7 @@ def test_build_failing_with_nous_auth_error_surfaces_oauth_auth_on_turn(monkeypa
     from hermes_cli.auth import AuthError
     from tui_gateway import entry
 
-    monkeypatch.setattr(server.threading, "Thread", _InlineThread)
+    patch_server_threads(monkeypatch, server, _InlineThread)
     monkeypatch.setattr(server, "_wire_callbacks", lambda sid: None)
     monkeypatch.setattr(server, "_sync_agent_model_with_config", lambda sid, session: None)
     monkeypatch.setattr(server, "_session_cwd", lambda session: str(tmp_path))

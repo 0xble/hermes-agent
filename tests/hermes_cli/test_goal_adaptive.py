@@ -104,7 +104,8 @@ def test_details_evidence_outside_recent_window_reaches_judge(hermes_home, monke
     assert len(citations["evidence_ids"]) == 1
     assert {str(c["message_id"]) for c in citations["cited"]} == set(citations["evidence_ids"])
     assert decision["verdict"] == "done"
-    assert response in prompts[0]
+    from hermes_cli.goals.progress import numbered_report
+    assert numbered_report(response) in prompts[0]
     cited = prompts[0].split("Evidence the response cites")[1]
     assert proof in cited
     assert proof not in prompts[0].split("Tool results recorded")[1]

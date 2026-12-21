@@ -135,6 +135,17 @@ def _next_run_overdue_seconds(next_run_at: Any) -> Optional[float]:
     return (now().astimezone(UTC) - dt.astimezone(UTC)).total_seconds()
 
 
+def _effective_overdue_seconds(job: Optional[dict[str, Any]], next_run_at: Any) -> Optional[float]:
+    """Seconds past the job's effective due instant (nominal ``next_run_at`` plus any deterministic
+    spread offset), so a job intentionally held inside its jitter window is not flagged overdue."""
+    overdue_s = _next_run_overdue_seconds(next_run_at)
+    if overdue_s is None or job is None:
+        return overdue_s
+    from cron.occurrences import spread_offset_seconds
+
+    return overdue_s - spread_offset_seconds(job, next_run_at)
+
+
 def _next_run_row(job: dict[str, Any]) -> tuple[str, str]:
     """``("Next run" | "Overdue", value)`` for one job.
 
@@ -145,7 +156,7 @@ def _next_run_row(job: dict[str, Any]) -> tuple[str, str]:
     if job.get("state") == "missed":
         return ("Missed", color(f"{stamp} — payload held; owner decision required "
                                "(cron resume --run-now / --at, or remove)", Colors.YELLOW))
-    overdue_s = _next_run_overdue_seconds(stamp)
+    overdue_s = _effective_overdue_seconds(job, stamp)
     if (overdue_s is None or overdue_s <= _OVERDUE_GRACE_SECONDS
             or not job.get("enabled", True) or job.get("state") in {"paused", "completed"}):
         return ("Next run", stamp)
@@ -265,6 +276,7 @@ def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
          if job.get("no_agent") else ""),
         ("Timezone", job.get("timezone")),
         ("Grace", f"{job['grace_minutes']} min" if job.get("grace_minutes") is not None else ""),
+        ("Jitter", f"up to {job['jitter_seconds']}s" if job.get("jitter_seconds") else ""),
         ("Workdir", job.get("workdir")),
         ("Python", job.get("interpreter")),
         ("Last run", f"{job.get('last_run_at', '?')}  {_last_run_display(job)}"
@@ -358,10 +370,12 @@ def cron_tick():
     return 0
 
 
-# Ledger ``delivery_outcome`` -> what happened to the run's message, as `cron runs` prints it.
+# What happened to the run's message, as `cron runs` prints it.
 _DELIVERY_OUTCOME_LABELS = {
     "delivered": ("delivered", Colors.GREEN),
     "failed": ("NOT delivered", Colors.RED),
+    "unknown": ("unknown (may have arrived)", Colors.YELLOW),
+    "unverified": ("failed or cut off (queue unreadable)", Colors.YELLOW),
     "queued": ("delivery pending", Colors.YELLOW),
     "not_configured": ("not delivered: no target", Colors.YELLOW),
     "suppressed": ("nothing sent", Colors.DIM),
@@ -378,14 +392,16 @@ def _delivery_outcome_label(outcome: Optional[str]) -> str:
 
 def cron_runs(job_id: Optional[str] = None, limit: int = 20):
     """Show indexed durable cron execution history, with what became of each run's message."""
+    from cron.delivery_outcome import reported_outcomes
     from cron.executions import list_executions
     records = list_executions(job_id=job_id, limit=limit)
     if not records:
         print("No cron execution attempts recorded.")
         return
+    outcomes = reported_outcomes(records)
     for record in records:
         print(f"{record.get('id', '?')}  {record.get('status', '?'):<9}  "
-              f"delivery={_delivery_outcome_label(record.get('delivery_outcome'))}  "
+              f"delivery={_delivery_outcome_label(outcomes[record['id']])}  "
               f"job={record.get('job_id', '?')}  source={record.get('source', '?')}  "
               f"{record.get('claimed_at', '?')}")
         if record.get("error"):
@@ -668,12 +684,19 @@ def _print_active_jobs_summary(jobs) -> None:
     # job its configured zone), so order by instant, never by ISO text; display the stored stamp.
     # `_parse_aware` hands back one shared ZoneInfo, and Python compares same-tzinfo datetimes
     # by wall clock (wrong across a DST fold) — normalise to UTC before ordering.
-    next_runs = [(parsed.astimezone(UTC), j["next_run_at"]) for j in jobs
-                 if (parsed := _parse_aware(j.get("next_run_at"))) is not None]
+    from datetime import timedelta
+    from cron.occurrences import spread_offset_seconds
+
+    next_runs = [
+        (parsed.astimezone(UTC) + timedelta(seconds=spread_offset_seconds(j, j["next_run_at"])),
+         j["next_run_at"], j)
+        for j in jobs
+        if (parsed := _parse_aware(j.get("next_run_at"))) is not None
+    ]
     print(f"  {len(jobs)} active job(s)")
     if next_runs:
-        earliest = min(next_runs, key=lambda run: run[0])[1]
-        overdue_by = _next_run_overdue_seconds(earliest)
+        _, earliest, earliest_job = min(next_runs, key=lambda run: run[0])
+        overdue_by = _effective_overdue_seconds(earliest_job, earliest)
         if overdue_by is not None and overdue_by > _OVERDUE_GRACE_SECONDS:
             # #114309: a dead scheduler leaves next_run_at stranded in the past; presenting it
             # as an upcoming "Next run" hides the outage. Same 15m grace as `cron doctor`
@@ -734,9 +757,9 @@ def _script_health_issue(script: str) -> Optional[str]:
 _OVERDUE_GRACE_SECONDS = 15 * 60
 
 
-def _next_run_overdue_issue(next_run: str) -> Optional[str]:
+def _next_run_overdue_issue(next_run: str, job: Optional[dict[str, Any]] = None) -> Optional[str]:
     """Issue string when ``next_run_at`` is parked in the past."""
-    overdue_s = _next_run_overdue_seconds(next_run)
+    overdue_s = _effective_overdue_seconds(job, next_run)
     if overdue_s is None:
         return f"next_run_at is not a valid timestamp: {next_run!r}"
     if overdue_s <= _OVERDUE_GRACE_SECONDS:
@@ -773,7 +796,7 @@ def _cron_doctor_issues_for_job(
                       "cron resume --run-now / --at <ISO-8601>, or remove")
     elif job.get("enabled", True) and job.get("state") not in {"paused", "completed"}:
         next_run = str(job.get("next_run_at") or "").strip()
-        issue = _next_run_overdue_issue(next_run) if next_run else "active job has no next_run_at"
+        issue = _next_run_overdue_issue(next_run, job=job) if next_run else "active job has no next_run_at"
         if issue:
             issues.append(issue)
     if check_tool_requirements:
@@ -850,9 +873,9 @@ _JOB_ARG_FIELDS = (("name", "name"), ("deliver", "deliver"), ("failure_deliver",
                    ("hard_wall_timeout_seconds", "hard_wall_timeout_seconds"),
                    ("max_catch_up_lateness_seconds", "max_catch_up_lateness_seconds"),
                    ("keep_pinned_lane", "keep_pinned_lane"), ("priority", "priority"), ("timezone", "timezone"),
-                   ("grace_minutes", "grace_minutes"), ("catch_up", "catch_up"),
-                   ("user_delivery_reason", "user_delivery_reason"),
-                   ("wrap_response", "wrap_response"))
+                   ("grace_minutes", "grace_minutes"), ("jitter_seconds", "jitter_seconds"),
+                   ("catch_up", "catch_up"),
+                   ("user_delivery_reason", "user_delivery_reason"), ("wrap_response", "wrap_response"))
 
 
 def _job_api_kwargs(args) -> dict[str, Any]:

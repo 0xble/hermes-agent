@@ -18,7 +18,7 @@ from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal, CooldownRestoreRefused
 from persistence.workers import vocabulary
 from persistence.workers.vocabulary import (
-    HANDOFF_MESSAGE_FIELDS, HANDOFF_PROJECTED_FIELDS, MAX_HANDOFF_ROWS, SIDECAR_KEYS, STAGEABLE_FIELDS,
+    HANDOFF_MESSAGE_FIELDS, HANDOFF_PROJECTED_FIELDS, SIDECAR_KEYS, STAGEABLE_FIELDS,
     row_annotations,
 )
 from session_rules.automation import GoalState, HeartbeatState, LoopState
@@ -258,7 +258,7 @@ def worker_watermark(holder, conn, sid, payload):
 
 
 def _handoff_messages(conn, sid, messages):
-    if not isinstance(messages, list) or len(messages) > MAX_HANDOFF_ROWS:
+    if not isinstance(messages, list):
         raise AuthorityRefusal('invalid_params')
     for msg in messages:
         if not isinstance(msg, dict) or set(msg) - HANDOFF_MESSAGE_FIELDS or msg.get('role') not in ('user', 'assistant', 'system', 'tool'):
@@ -319,10 +319,11 @@ def worker_stage(holder, conn, sid, payload):
         raise AuthorityRefusal('invalid_params')
     if payload['field'] not in STAGEABLE_FIELDS or type(payload['index']) is not int or not 0 <= payload['index'] < 100000:
         raise AuthorityRefusal('invalid_params')
+    if not isinstance(payload['rows'], list) or len(payload['rows']) > 1000:
+        raise AuthorityRefusal('invalid_params')
     if payload['field'] in HANDOFF_PROJECTED_FIELDS:
         _handoff_messages(conn, sid, payload['rows'])
-    elif not isinstance(payload['rows'], list) or len(payload['rows']) > 1000 \
-            or any(not isinstance(m, dict) for m in payload['rows']):
+    elif any(not isinstance(m, dict) for m in payload['rows']):
         # The same check worker_archive applies to these fields: they carry persistence markers
         # (_db_persisted, _retired_row) outside the closed handoff projection.
         raise AuthorityRefusal('invalid_params')

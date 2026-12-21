@@ -19,17 +19,16 @@ class GatewayNotificationsMixin:
         Such events only carry ``session_key`` (the daemon worker lacks per-message routing
         metadata). Best-effort: a CLI-origin event (empty session_key) is left as-is and won't route.
         """
-        from gateway.run import _parse_session_key
+        from gateway.session import parse_session_key
         if evt.get("platform"):
             return  # already enriched
-        parsed = _parse_session_key(evt.get("session_key", "") or "")
+        parsed = parse_session_key(evt.get("session_key", "") or "")
         if not parsed:
             return
         evt["platform"] = parsed.get("platform", "")
         evt["chat_type"] = parsed.get("chat_type", "")
         evt["chat_id"] = parsed.get("chat_id", "")
-        if parsed.get("thread_id"):
-            evt["thread_id"] = parsed["thread_id"]
+        evt.update({slot: parsed[slot] for slot in ("scope_id", "thread_id") if parsed.get(slot)})
 
 
     async def _flush_async_delegation_batch(
@@ -190,6 +189,8 @@ class GatewayNotificationsMixin:
                 else:
                     forget(evt)
             return False if False in outcomes else True
+        from gateway.session_detached import batch_admission_route
+        route = await batch_admission_route(self, group[0], len(group))
         deliverable: list[tuple[dict, str]] = []
         acknowledged = False
         retry_needed = False
@@ -200,7 +201,7 @@ class GatewayNotificationsMixin:
                 continue
             if getattr(self, 'session_authority', None) is not None:
                 from gateway.session_automation import completion_admission
-                if await asyncio.to_thread(completion_admission, self, evt) is not None:
+                if await asyncio.to_thread(completion_admission, self, evt, route=route) is not None:
                     outcome = await deliver_one(synth_text, evt)
                     acknowledged = outcome is True or acknowledged
                     retry_needed = outcome is False or retry_needed

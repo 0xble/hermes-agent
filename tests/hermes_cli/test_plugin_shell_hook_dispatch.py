@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from agent import shell_hooks
+from agent.shell_hooks import runner as shell_hooks
 from hermes_cli.plugins import PluginManager, _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
 
 
@@ -68,7 +68,7 @@ class TestShellHookBackoff:
                 return _spawn_result(timed_out=True)
             return _spawn_result(returncode=0)
 
-        monkeypatch.setattr(shell_hooks, "_spawn", spawn)
+        monkeypatch.setattr(shell_hooks, "spawn_hook", spawn)
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [_shell_hook_callback(fail_closed=False)]
 
@@ -86,7 +86,7 @@ class TestShellHookBackoff:
 
         monkeypatch.setattr(plugins_mod, "_resolve_hook_callback_timeout", lambda: 1.0)
         monkeypatch.setattr(dispatch_mod, "_SHELL_HOOK_WRAPPER_MARGIN_SECS", 0.2, raising=False)
-        monkeypatch.setattr(shell_hooks, "_spawn", lambda spec, stdin_json: _spawn_result(timed_out=True))
+        monkeypatch.setattr(shell_hooks, "spawn_hook", lambda spec, stdin_json: _spawn_result(timed_out=True))
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [_shell_hook_callback(fail_closed=True)]
 
@@ -102,7 +102,7 @@ class TestShellHookBackoff:
         def unexpected_spawn(*_args):
             raise AssertionError("requires_env hook must not spawn")
 
-        monkeypatch.setattr(shell_hooks, "_spawn", unexpected_spawn)
+        monkeypatch.setattr(shell_hooks, "spawn_hook", unexpected_spawn)
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [
             _shell_hook_callback(
@@ -129,7 +129,7 @@ class TestShellHookBackoff:
                 return _spawn_result(timed_out=True)
             return _spawn_result(returncode=0)
 
-        monkeypatch.setattr(shell_hooks, "_spawn", spawn)
+        monkeypatch.setattr(shell_hooks, "spawn_hook", spawn)
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [_shell_hook_callback(fail_closed=False)]
 
@@ -182,7 +182,7 @@ class TestShellHookBackoff:
             calls.append(1)
             return _spawn_result(error="command not found")
 
-        monkeypatch.setattr(shell_hooks, "_spawn", spawn)
+        monkeypatch.setattr(shell_hooks, "spawn_hook", spawn)
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [_shell_hook_callback(fail_closed=False)]
         mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={})
@@ -195,7 +195,7 @@ class TestShellHookBackoff:
         monkeypatch.setenv("HERMES_SHELL_HOOK_REQUIRED", "surface-1")
         monkeypatch.setattr(plugins_mod, "_resolve_hook_callback_timeout", lambda: 1.0)
         calls = []
-        monkeypatch.setattr(shell_hooks, "_spawn", lambda spec, stdin_json: calls.append(1) or _spawn_result(returncode=0))
+        monkeypatch.setattr(shell_hooks, "spawn_hook", lambda spec, stdin_json: calls.append(1) or _spawn_result(returncode=0))
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [
             _shell_hook_callback(fail_closed=False, requires_env=("HERMES_SHELL_HOOK_REQUIRED",)),
@@ -214,7 +214,7 @@ class TestShellHookWrapperTimeout:
         monkeypatch.setattr(dispatch_mod, "_SHELL_HOOK_WRAPPER_MARGIN_SECS", 0.2, raising=False)
         monkeypatch.setattr(
             shell_hooks,
-            "_spawn",
+            "spawn_hook",
             lambda spec, stdin_json: (time.sleep(5), _spawn_result())[1],
         )
 
@@ -234,7 +234,7 @@ class TestShellHookWrapperTimeout:
         monkeypatch.setattr(dispatch_mod, "_SHELL_HOOK_WRAPPER_MARGIN_SECS", 0.2, raising=False)
         monkeypatch.setattr(
             shell_hooks,
-            "_spawn",
+            "spawn_hook",
             lambda spec, stdin_json: (time.sleep(5), _spawn_result())[1],
         )
 
@@ -252,7 +252,7 @@ class TestShellHookWrapperTimeout:
         monkeypatch.setattr(dispatch_mod, "_SHELL_HOOK_WRAPPER_MARGIN_SECS", 0.2, raising=False)
         monkeypatch.setattr(
             shell_hooks,
-            "_spawn",
+            "spawn_hook",
             lambda spec, stdin_json: (time.sleep(5), _spawn_result())[1],
         )
 
@@ -271,7 +271,7 @@ class TestShellLayerDecisionWins:
 
         monkeypatch.setattr(plugins_mod, "_resolve_hook_callback_timeout", lambda: 30.0)
         monkeypatch.setattr(dispatch_mod, "_SHELL_HOOK_WRAPPER_MARGIN_SECS", 10.0, raising=False)
-        monkeypatch.setattr(shell_hooks, "_spawn", lambda spec, stdin_json: _spawn_result(timed_out=True))
+        monkeypatch.setattr(shell_hooks, "spawn_hook", lambda spec, stdin_json: _spawn_result(timed_out=True))
 
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [_shell_hook_callback(fail_closed=False)]
@@ -285,7 +285,7 @@ class TestShellLayerDecisionWins:
 
         monkeypatch.setattr(plugins_mod, "_resolve_hook_callback_timeout", lambda: 30.0)
         monkeypatch.setattr(dispatch_mod, "_SHELL_HOOK_WRAPPER_MARGIN_SECS", 10.0, raising=False)
-        monkeypatch.setattr(shell_hooks, "_spawn", lambda spec, stdin_json: _spawn_result(timed_out=True))
+        monkeypatch.setattr(shell_hooks, "spawn_hook", lambda spec, stdin_json: _spawn_result(timed_out=True))
 
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [_shell_hook_callback(fail_closed=True)]

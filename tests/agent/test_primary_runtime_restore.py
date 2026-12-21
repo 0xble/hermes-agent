@@ -9,7 +9,6 @@ Verifies that:
 6. Non-transport errors don't trigger recovery
 """
 
-import time
 from hermes_time import deadline_clock
 import pytest
 from unittest.mock import MagicMock, patch
@@ -792,7 +791,7 @@ class TestRateLimitCooldown:
         agent = _make_agent(
             fallback_model={"provider": "openrouter", "model": "anthropic/claude-sonnet-4"},
         )
-        before = time.monotonic()
+        before = deadline_clock()
         mock_client = _mock_resolve()
         with patch("agent.auxiliary_client.resolve_provider_client", return_value=(mock_client, None)):
             agent._try_activate_fallback(reason=FailoverReason.rate_limit)

@@ -750,6 +750,18 @@ def gateway_retry_origin(record: dict[str, Any]) -> bool:
     return platform not in {Platform.LOCAL, Platform.API_SERVER}
 
 
+def cancel_pending_retries_safely(caller: str, **selectors: Any) -> set:
+    """Best-effort durable cancellation; a locked ledger must not block live stops."""
+    reason = str(selectors.pop("reason", ""))
+    if not is_user_cancel_reason(reason):
+        return set()
+    try:
+        return set(cancel_pending_retries(**selectors, reason=reason))
+    except Exception as exc:
+        logger.warning("%s: durable retry cancellation failed: %s", caller, exc, exc_info=True)
+        return set()
+
+
 def cancel_pending_retries(*, delegation_id: str = "", session_key: str = "", origin_ui_session_id: str = "",
                            parent_session_id: str = "", all_sessions: bool = False,
                            reason: str = "stop_command") -> set[str]:

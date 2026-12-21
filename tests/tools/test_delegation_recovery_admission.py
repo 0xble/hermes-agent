@@ -127,7 +127,7 @@ def _legacy_batch(monkeypatch, *, shape="tasks"):
     monkeypatch.setattr(dispatch, "_cleanup_unit", Mock())
     monkeypatch.setattr(dispatch, "_run_sync_with_note", Mock(return_value='{"status":"completed"}'))
     monkeypatch.setattr(dispatch, "_execute_and_aggregate", Mock(return_value={"results": []}))
-    monkeypatch.setattr(delegate_config, "_get_max_async_children", lambda: 0)
+    monkeypatch.setattr(dispatch, "_get_max_async_children", lambda: 0)
     monkeypatch.setattr(delegate_config, "_get_max_queued_delegations", lambda: 1)
     return did, batch, payload["tasks"][0]
 

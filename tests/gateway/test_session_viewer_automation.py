@@ -76,13 +76,21 @@ async def test_the_goal_judge_runs_on_the_owner(owner, monkeypatch):
         return 'continue', 'only the outline exists', False, None, False
     monkeypatch.setattr(goals, 'judge_goal', judge)
     await owner.call('goal', 'set', 'write the report')
-    reply = await owner.call('goal', 'evaluate_after_turn', 'drafted the outline')
+    reply = await owner.call('goal', 'evaluate_after_turn', 'drafted the outline', user_initiated=True)
     decision = reply['value']
     assert seen == [('write the report', 'drafted the outline')]
     assert decision['should_continue'] is True
     assert decision['message'] == '↻ Continuing toward goal (1/250): only the outline exists'
     assert decision['continuation_prompt'].startswith('[Continuing toward your standing goal]')
     assert json.loads(owner.db.state_meta.get('goal:' + owner.target))['turns_used'] == 1
+
+    # An automatic recheck without new tool evidence backs off on the owner.
+    recheck = await owner.call('goal', 'evaluate_after_turn', 'still only the outline')
+    assert seen[-1] == ('write the report', 'still only the outline')
+    assert recheck['value']['verdict'] == 'wait'
+    assert recheck['value']['should_continue'] is False
+    assert recheck['value']['message'] == ''
+    assert json.loads(owner.db.state_meta.get('goal:' + owner.target))['backoff_level'] == 1
 
     from gateway.session_viewer_automation import viewer_driven
     assert not viewer_driven(owner.authority, owner.ref.session_id), 'no subscription: the gateway hooks run'

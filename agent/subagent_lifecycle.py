@@ -293,7 +293,7 @@ class SubagentLifecycleService:
         from agent.subagents.config import _get_max_iterations, _load_config, _resolve_delegation_credentials
         # Explicit lifecycle routes win over the configured default route.
         routing_cfg = (
-            {"provider": request.provider, "model": request.model or ""}
+            {"provider": request.provider}
             if request.provider is not None else _load_config()
         )
         if request.model:
@@ -305,7 +305,7 @@ class SubagentLifecycleService:
         child = _build_child_preserving_parent_tools(
             task_index=0, goal=request.goal, context=request.context,
             toolsets=list(request.allowed_toolsets) if request.allowed_toolsets else None,
-            model=request.model or creds["model"], max_iterations=_get_max_iterations(),
+            model=creds["model"], max_iterations=_get_max_iterations(),
             task_count=1, parent_agent=parent, role=request.role, **_credential_overrides(creds, routing_cfg),
             reasoning_cfg=routing_cfg if request.provider is None else None,
         )

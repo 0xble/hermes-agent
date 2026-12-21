@@ -19,7 +19,13 @@ def _runner(state, **kwargs):
     from gateway.run_busy import GatewayBusySessionMixin
     from gateway.run_inbound import GatewayInboundMixin
     from gateway.config import Platform
+    from gateway.run import GatewayRunner
+
     runner = _watcher_runner(state, **kwargs)
+    for method in ("_authorize_source_prepared", "_followup_superseded", "_is_session_run_current",
+                   "_current_session_run_generation", "_run_still_current_fn", "_begin_session_run_generation"):
+        setattr(runner, method, MethodType(getattr(GatewayRunner, method), runner))
+    assert runner._begin_session_run_generation(runner.target.session_key) == 1
     runner._authorization_home_for_source = lambda source: None
     runner._is_user_authorized_for_source = lambda source: source.platform == Platform.TELEGRAM
     for method in ("_follow_up_turn_scope", "_carry_over_event", "_follow_up_turn_event",
