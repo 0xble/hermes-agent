@@ -135,6 +135,7 @@ def _turn_runner(policy_config, adapter, *, message="", resume_pending=True):
     from unittest.mock import MagicMock
 
     from gateway.run_turn_runner import TurnRunner
+    from gateway.turn_context import TurnContext
 
     entry = SimpleNamespace(
         resume_pending=resume_pending, resume_reason="restart_timeout",
@@ -146,10 +147,7 @@ def _turn_runner(policy_config, adapter, *, message="", resume_pending=True):
     runner.session_store._entries = {"sess": entry}
     runner._pending_model_notes = {}
     runner._pending_skills_reload_notes = {}
-    ctx = SimpleNamespace(
-        message=message, session_key="sess", history=[], persist_user_message=None,
-        persist_user_timestamp=None, source=object(),
-    )
+    ctx = TurnContext(message=message, session_key="sess", history=[], source=object())
     return TurnRunner(runner, ctx), ctx
 
 

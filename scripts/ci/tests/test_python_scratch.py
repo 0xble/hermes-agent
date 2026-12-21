@@ -18,6 +18,15 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
+def _copy_runner(root: Path) -> None:
+    scripts = root / 'scripts'
+    (scripts / 'ci').mkdir(parents=True)
+    for name in ('run_tests.sh', 'run_tests_parallel.py', 'run_tests_launch.py', 'run_tests_timeout.py',
+                 '_activation.sh', '_setup_guard.sh', 'setup_guard.py', 'ci/list_os_marked_tests.py'):
+        shutil.copy2(ROOT / 'scripts' / name, scripts / name)
+    shutil.copytree(ROOT / 'scripts/run_tests', scripts / 'run_tests', ignore=shutil.ignore_patterns('__pycache__'))
+
+
 class PythonScratchTests(unittest.TestCase):
     def test_portable_invocation_uses_owned_original_home_when_linux_default_unwritable(self):
         spec = importlib.util.spec_from_file_location('portable_ci', ROOT / 'scripts/ci/portable.py')
@@ -103,11 +112,7 @@ class PythonScratchTests(unittest.TestCase):
     def test_shell_forwards_scratch_and_parallel_runner_cleans_each_attempt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / 'scripts').mkdir()
-            for name in ('run_tests.sh', 'run_tests_parallel.py', 'run_tests_launch.py', 'run_tests_timeout.py', '_activation.sh', '_setup_guard.sh', 'setup_guard.py'):
-                shutil.copy2(ROOT / 'scripts' / name, root / 'scripts' / name)
-            (root / 'scripts/ci').mkdir()
-            shutil.copy2(ROOT / 'scripts/ci/list_os_marked_tests.py', root / 'scripts/ci/list_os_marked_tests.py')
+            _copy_runner(root)
             # A bare executable symlink loses relocatable Python's stdlib path
             # on macOS. Use a real, dependency-free venv for the shell boundary.
             subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(root / '.venv')], check=True)
@@ -142,11 +147,7 @@ if __name__ == '__main__':
         # runner exited "no virtualenv with pytest found", so reviewers could not run tests.
         with tempfile.TemporaryDirectory() as directory:
             primary = Path(directory) / 'primary'
-            (primary / 'scripts').mkdir(parents=True)
-            for name in ('run_tests.sh', 'run_tests_parallel.py', 'run_tests_launch.py', 'run_tests_timeout.py', '_activation.sh', '_setup_guard.sh', 'setup_guard.py'):
-                shutil.copy2(ROOT / 'scripts' / name, primary / 'scripts' / name)
-            (primary / 'scripts/ci').mkdir()
-            shutil.copy2(ROOT / 'scripts/ci/list_os_marked_tests.py', primary / 'scripts/ci/list_os_marked_tests.py')
+            _copy_runner(primary)
             (primary / 'tests').mkdir()
             (primary / 'tests/test_probe.py').write_text('def test_probe(): pass\n', encoding='utf-8')
             git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-C', str(primary)]

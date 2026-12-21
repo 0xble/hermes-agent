@@ -13,8 +13,10 @@ import time
 from unittest.mock import patch
 
 import pytest
+from hermes_cli.heartbeat import SILENCE_MARKER
 
 from hermes_cli.goals import manager as goals
+from hermes_cli.goals.prompts import _AUTONOMOUS_REPLY_RULES
 from hermes_cli.goals.manager import GoalContract, GoalManager, load_goal
 from tests.fixtures.storage_seed import append_message, ensure_session
 
@@ -136,10 +138,10 @@ def test_prompt_without_evidence_is_unchanged(monkeypatch):
 
 
 def test_unchanged_done_repeat_is_explicitly_silent():
-    assert goals.SILENCE_MARKER in goals._AUTONOMOUS_REPLY_RULES
-    assert "FIRST time" in goals._AUTONOMOUS_REPLY_RULES
-    assert "nothing material changed" in goals._AUTONOMOUS_REPLY_RULES
-    assert "still require a visible reply" not in goals._AUTONOMOUS_REPLY_RULES
+    assert SILENCE_MARKER in _AUTONOMOUS_REPLY_RULES
+    assert "FIRST time" in _AUTONOMOUS_REPLY_RULES
+    assert "nothing material changed" in _AUTONOMOUS_REPLY_RULES
+    assert "still require a visible reply" not in _AUTONOMOUS_REPLY_RULES
 
 
 def test_silent_repeat_still_rejudges_and_can_finish_from_evidence(hermes_home, monkeypatch):
@@ -152,11 +154,11 @@ def test_silent_repeat_still_rejudges_and_can_finish_from_evidence(hermes_home, 
                       PR_CHECK_OUTPUT, call_id="silent-call")
     prompts = _capture_prompts(monkeypatch, ['{"verdict":"done","reason":"recorded proof is sufficient"}'])
 
-    decision = mgr.evaluate_after_turn(goals.SILENCE_MARKER, user_initiated=False)
+    decision = mgr.evaluate_after_turn(SILENCE_MARKER, user_initiated=False)
 
     assert decision["verdict"] == "done"
     assert len(prompts) == 1
-    assert goals.SILENCE_MARKER in prompts[0]
+    assert SILENCE_MARKER in prompts[0]
     assert "wiki-check\\tpass" in prompts[0]
 
 
@@ -197,12 +199,12 @@ def test_silent_recheck_passes_newest_visible_report_with_older_citations(hermes
 
     monkeypatch.setattr(goals, "_call_goal_judge_llm", judge)
     mgr = GoalManager(session_id=sid)
-    first = mgr.evaluate_after_turn(goals.SILENCE_MARKER, user_initiated=False)
+    first = mgr.evaluate_after_turn(SILENCE_MARKER, user_initiated=False)
     # A silent no-progress continue parks quietly on the first ladder rung.
     assert first["verdict"] == "wait" and first["message"] == ""
     assert mgr.state.waiting_seconds == goals._NO_PROGRESS_BACKOFF_S[0]
     mgr.stop_waiting()
-    second = mgr.evaluate_after_turn(goals.SILENCE_MARKER, user_initiated=False)
+    second = mgr.evaluate_after_turn(SILENCE_MARKER, user_initiated=False)
     assert second["verdict"] == "done"
     assert mgr.state.status == "done"
     assert len(seen) == 2
@@ -235,11 +237,11 @@ def test_silent_recheck_newer_failed_report_replaces_done_and_its_citations(herm
     append_message(db, sid, "assistant", "Done. Tool-call commentary.", tool_calls=[{
         "id": "commentary", "function": {"name": "terminal", "arguments": "{}"},
     }])
-    append_message(db, sid, "assistant", goals.SILENCE_MARKER)
+    append_message(db, sid, "assistant", SILENCE_MARKER)
     for i in range(goals._EVIDENCE_MAX_ENTRIES + 2):
         _record_tool_call(db, sid, "read_file", {"path": f"notes-{i}"}, f"note {i}", call_id=f"note-{i}")
     prompts = _capture_prompts(monkeypatch, ['{"verdict":"continue","reason":"verification failed"}'])
-    decision = mgr.evaluate_after_turn(goals.SILENCE_MARKER, user_initiated=False)
+    decision = mgr.evaluate_after_turn(SILENCE_MARKER, user_initiated=False)
     assert decision["verdict"] == "continue"
     assert latest in prompts[0]
     assert "failure-333333: wiki-check failed" in prompts[0]
@@ -254,11 +256,11 @@ def test_silent_recheck_without_visible_report_keeps_original_judge_input(hermes
     state = mgr.set("Publish the wiki", max_turns=0)
     append_message(db, sid, "assistant", "Done. Old goal: `old-proof-123456`.", timestamp=state.created_at - 1)
     append_message(db, sid, "assistant", "Done. Hidden report.", display_kind="hidden")
-    append_message(db, sid, "assistant", goals.SILENCE_MARKER)
+    append_message(db, sid, "assistant", SILENCE_MARKER)
     prompts = _capture_prompts(monkeypatch, ['{"verdict":"continue","reason":"r"}'] * 2)
     monkeypatch.setattr(goals, "safe_strftime", lambda *_args: "fixed current time")
-    goals.judge_goal(state.goal, goals.SILENCE_MARKER)
-    mgr.evaluate_after_turn(goals.SILENCE_MARKER, user_initiated=False)
+    goals.judge_goal(state.goal, SILENCE_MARKER, progress_state=state)
+    mgr.evaluate_after_turn(SILENCE_MARKER, user_initiated=False)
     assert prompts[0] == prompts[1]
     assert "Agent's last visible report" not in prompts[1]
 
@@ -278,7 +280,7 @@ def test_silent_recheck_bounds_report_without_losing_cited_proof(hermes_home, mo
     for i in range(goals._EVIDENCE_MAX_ENTRIES + 2):
         _record_tool_call(db, sid, "read_file", {"path": f"notes-{i}"}, f"note {i}", call_id=f"note-{i}")
     prompts = _capture_prompts(monkeypatch, ['{"verdict":"done","reason":"recorded proof"}'])
-    decision = mgr.evaluate_after_turn(goals.SILENCE_MARKER, user_initiated=False)
+    decision = mgr.evaluate_after_turn(SILENCE_MARKER, user_initiated=False)
     assert decision["verdict"] == "done"
     rendered = prompts[0].split("(newest final report; agent prose, not proof):\n", 1)[1].split("\n\n", 1)[0]
     assert rendered.startswith(report[:head])

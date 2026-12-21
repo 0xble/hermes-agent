@@ -77,7 +77,7 @@ def _end_idle_acp_sessions(authority, stopped):
     (the settle budget ran out while this worker thread still held the store)."""
     if stopped.is_set():
         return 0
-    ids = authority_persistence(authority).bindings.local_session_ids()
+    ids = authority_persistence(authority).bindings.acp_session_ids()
     ended = 0
     for session_id in ids:
         if stopped.is_set():

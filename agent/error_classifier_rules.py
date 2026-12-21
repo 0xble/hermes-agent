@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Optional, Sequence
 import enum
 import json
 import re
 
 from agent.error_classifier_missing_model import _MODEL_NOT_FOUND_MATCHERS
+from agent.retry_utils import _from_cause_chain
 
 
 class FailoverReason(enum.Enum):
@@ -191,12 +192,16 @@ class _Ctx:
     num_messages: int
     base_url: str = ""  # the route the call went to; "" when the caller did not say
     anonymous: bool = False
+    rate_limit_error: Optional[Exception] = None
 
     def __post_init__(self) -> None:
         self.error_type = type(self.error).__name__
         self.error_code = _extract_error_code(self.body)
         self.code = self.error_code.lower()
-        self.headers = _from_cause_chain(self.error, _headers_of, {})
+        if self.rate_limit_error is not None:
+            self.headers = _headers_of(self.rate_limit_error) or {}
+        else:
+            self.headers = _from_cause_chain(self.error, _headers_of, {})
         self.provider_slug = (self.provider or "").strip().lower()
         self.model_slug = (self.model or "").strip().lower()
 
@@ -246,20 +251,6 @@ def _json_dict(text: Any) -> Optional[dict]:
     except (json.JSONDecodeError, TypeError):
         return None
     return inner if isinstance(inner, dict) else None
-
-
-def _from_cause_chain(error: Exception, pick: Callable[[Any], Any], default: Any) -> Any:
-    """First non-None ``pick(exc)`` over the error and its __cause__/__context__ chain (max 5 deep)."""
-    current = error
-    for _ in range(5):
-        found = pick(current)
-        if found is not None:
-            return found
-        cause = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
-        if cause is None or cause is current:
-            break
-        current = cause
-    return default
 
 
 def _headers_of(exc: Any) -> Any:

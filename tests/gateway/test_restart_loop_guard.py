@@ -95,7 +95,7 @@ async def test_chat_restart_after_long_drain_exempts_next_boot(tmp_path, monkeyp
 
     async def finish_shutdown(**kwargs):
         assert kwargs == {"restart": True, "detached_restart": False, "service_restart": True}
-        ctx = SimpleNamespace(timed_out=True, active_agents={}, elapsed=lambda: 0)
+        ctx = SimpleNamespace(timed_out=True, active_agents={}, stuck_strikes={}, elapsed=lambda: 0)
         await GatewayShutdownMixin._stop_persist_exit_state(predecessor, ctx)
 
     predecessor._await_active_work_before_restart = long_drain
@@ -124,6 +124,39 @@ def test_restart_notification_fallback_requires_recent_marker(tmp_path, monkeypa
 
     assert _resume_runner()._resume_pending_candidates()
     assert guard._load_state() == (([], [now]) if planned else ([now], []))
+
+
+def test_overlapping_enumerations_use_the_same_boot_decision(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    runner = _resume_runner()
+    entered = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+    monkeypatch.setattr(guard, "consume_planned_exit", lambda *a, **k: True)
+
+    def check(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return True
+
+    record = Mock(side_effect=check)
+    monkeypatch.setattr(guard, "check_and_record", record)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(runner._resume_pending_candidates)
+        assert entered.wait(5)
+        second_read = threading.Event()
+        runner.session_store._ensure_loaded = second_read.set
+        second = pool.submit(runner._resume_pending_candidates)
+        try:
+            assert second_read.wait(5)
+        finally:
+            release.set()
+        assert first.result().breaker_tripped
+        assert second.result().breaker_tripped
+        assert runner._resume_pending_candidates(record_boot=False).breaker_tripped
+    record.assert_called_once()
 
 
 def test_planned_exit_is_consumed_on_a_boot_without_pending_sessions(tmp_path, monkeypatch):

@@ -1511,6 +1511,7 @@ def test_immutable_opt_in_rejects_non_launchd_before_staging(tmp_path, monkeypat
     home = tmp_path / "profile"
     monkeypatch.setattr(update_cmd, "get_hermes_home", lambda: home)
     monkeypatch.setattr(update_cmd, "_updates_config", lambda: {"immutable_releases": True})
+    monkeypatch.setattr(update_cmd._m(), "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(update_cmd.sys, "platform", manager)
     monkeypatch.setattr(releases, "stage_release", lambda *args, **kw: pytest.fail("staged"))
     with pytest.raises(RuntimeError, match="macOS launchd"):
@@ -1577,7 +1578,7 @@ def test_update_stages_before_transaction_without_advancing_checkout(tmp_path, m
     monkeypatch.setattr(update_cmd._m(), "_warn_orphaned_update_autostashes", lambda *args: None)
     monkeypatch.setattr(update_cmd, "_resolve_update_options", lambda *args: SimpleNamespace(
         gw_input_fn=None, assume_yes=True, switch_branch=False, pre_update_version="old",
-        no_gateway_restart=False))
+        no_gateway_restart=False, force=False))
     monkeypatch.setattr(update_cmd, "_begin_update_receipt_and_plan", lambda *args: None)
     monkeypatch.setattr(update_cmd._m(), "_desktop_packaged_executable", lambda *args: None)
     monkeypatch.setattr(update_cmd._m(), "_desktop_dist_exists", lambda *args: False)

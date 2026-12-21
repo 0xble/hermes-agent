@@ -56,6 +56,7 @@ def _runner():
     runner.session_store._generate_session_key.return_value = key
     adapter = _DrainProbeAdapter()
     runner.adapters = {Platform.SLACK: adapter}
+    assert runner._begin_session_run_generation(key) == 1
     return runner, adapter, source, key, entry
 
 

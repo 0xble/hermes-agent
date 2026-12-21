@@ -1026,12 +1026,12 @@ def nonretryable_client_error_result(
         # filter on every later message and locks the chat (the "stuck session" report); the owner
         # erases the durable turn-start row after the lease releases. Mirrors #1630.
         from agent.turn_context import history_before_current_turn, refused_turn_boundary_row_id
-        _clean = history_before_current_turn(messages, current_turn_user_idx, conversation_history)
+        _clean = history_before_current_turn(messages, current_turn_user_idx, conversation_history, agent=agent)
         return _content_policy_blocked_result(
             _clean, api_call_count,
             final_response="⚠️ " + content_policy_copy(label=_plabel, summary=_nonretryable_summary),
             error_detail=_nonretryable_summary,
-            boundary_row_id=refused_turn_boundary_row_id(messages, current_turn_user_idx),
+            boundary_row_id=refused_turn_boundary_row_id(messages, current_turn_user_idx, agent=agent),
         )
     # Skip persistence only for genuine context-overflow verdicts. A large 400 with no
     # classified reason retains the historical #1630 guard; classified billing/auth/rate-limit
@@ -1820,7 +1820,8 @@ def route_classified_error(
                 # from the engine's overflow guard (upstream PR #77169 review).
                 messages, system_message,
                 approx_tokens=estimate_request_tokens_rough(api_messages, tools=agent.tools or None),
-                task_id=effective_task_id, trigger="overflow", overflow_reason=classified.reason.value,
+                task_id=effective_task_id, bypass_cooldown=True, trigger="overflow",
+                overflow_reason=classified.reason.value,
             )
             if compression_pool_saturated(agent):
                 # Pool admission is a transient defer, not a spent recovery attempt.

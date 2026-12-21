@@ -10,7 +10,8 @@ from datetime import UTC, datetime
 from typing import Any, Optional
 
 from hermes_cli.goal_evidence import _called_tool_names, _render_evidence_block, _truncate
-from hermes_cli.goals.state import GoalContract, _render_extra_criteria, contract_items
+from hermes_cli.goals.progress import PROGRESS_RULES, numbered_report, progress_prompt, reconcile
+from hermes_cli.goals.state import GoalContract, GoalState, _render_extra_criteria, contract_items
 from hermes_cli.heartbeat import is_intentional_silence_response
 
 logger = logging.getLogger(__name__)
@@ -56,14 +57,14 @@ _CITATION_COUNT_RE = re.compile(r"\b\d+ (?:tests? )?pass(?:ed|es)?\b")
 _CITATION_TOKEN_RE = re.compile(r"\b(?:[0-9a-f]{7,64}|\d{8,}|[A-Za-z]+_[A-Za-z0-9]{8,}|[0-9]{8}T[0-9]{6}Z-[0-9a-f]+)\b")
 
 
-JUDGE_SYSTEM_PROMPT = (
+_JUDGE_POLICY = (
     "You are a strict judge evaluating whether an autonomous agent has "
     "achieved a user's stated goal. You receive the goal text, the agent's "
     "most recent response, and — when present — tool results the runtime "
     "recorded while the goal was active and a list of background processes "
     "the agent has running. Recorded tool results come from the tool layer, "
     "not the agent's prose, so they count as concrete evidence even when the "
-    "response only summarizes them. Decide one of five verdicts.\n\n"
+    "response only summarizes them. Decide one of six verdicts.\n\n"
     "DONE — the goal is fully satisfied:\n"
     "- The response explicitly confirms the goal was completed, OR\n"
     "- The response clearly shows the final deliverable was produced.\n"
@@ -87,12 +88,15 @@ JUDGE_SYSTEM_PROMPT = (
     "send the user says they made themselves are NOT breaches and take no "
     "``breach_tool``.\n"
     "If progress only needs user input (an answer, approval or decision), that is "
-    "NOT BLOCKED: return WAIT with ``wait_on_user_message`` instead. Before "
+    "NOT BLOCKED: return NEEDS_USER instead. Before "
     "choosing BLOCKED, prefer CONTINUE if the agent can investigate, adapt its "
     "method, or do independent authorized work. Return BLOCKED with the precise "
     "breach or reason in the reason; BLOCKED pauses the goal.\n"
-    "NEEDS_USER — use when the user must perform an action (such as signing in) "
-    "whose completion the agent can verify later. Describe that blocker in the reason.\n"
+    "NEEDS_USER — the user must answer, decide, give permission or provide input. "
+    "Use this for ANY approval or stop condition, mixed blockers, or an uncertain blocker type.\n"
+    "NEEDS_EXTERNAL — the only blocker is a change the agent can independently "
+    "verify with a read-only tool (e.g. a sign-in or missing file). Never use "
+    "for a decision, permission or consent. Describe the check in the reason.\n"
     "When the block is an error the agent hit (an HTTP status, an API, "
     "sign-in or token failure), quote the error text verbatim in the reason "
     "and attribute it only to a provider, service or credential the response "
@@ -110,9 +114,6 @@ JUDGE_SYSTEM_PROMPT = (
     "actionable step now. Return ``wait_until`` as an ISO-8601 timestamp for a "
     "known deadline, or ``wait_for_seconds`` for a relative delay. There is no "
     "short ceiling on either form.\n"
-    "- If the next step specifically needs a real user decision, return "
-    '``{"verdict":"wait", "wait_on_user_message":true, ...}``; do not call this '
-    "a permanent block.\n"
     "Picking WAIT parks the loop without burning a turn; it resumes "
     "automatically when the deadline or input arrives. Do NOT pick WAIT "
     "just because work remains — only when re-poking now would be pure "
@@ -122,11 +123,15 @@ JUDGE_SYSTEM_PROMPT = (
     "take right now. This is the default when in doubt.\n\n"
     "Judge the end state, not the route. The agent may change its method, "
     "order, tools or plan as it learns; hold it to the outcome.\n\n"
+)
+
+JUDGE_SYSTEM_PROMPT = _JUDGE_POLICY + (
     "Reply ONLY with a single JSON object on one line. Shapes:\n"
     '{"verdict": "done", "reason": "<one sentence>"}\n'
     '{"verdict": "blocked", "reason": "<one sentence>", "breach_tool": "<tool name of the recorded '
     'call that performed a forbidden action; omit when the agent took no such action>"}\n'
     '{"verdict": "needs_user", "reason": "<one sentence: what the user must do>"}\n'
+    '{"verdict": "needs_external", "reason": "<one independently observable condition>"}\n'
     '{"verdict": "continue", "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_for_seconds": <int>, "reason": "<one sentence>"}\n'
     '{"verdict": "wait", "wait_until": "<ISO-8601 timestamp>", "reason": "<one sentence>"}\n'
@@ -194,7 +199,7 @@ JUDGE_USER_PROMPT_TEMPLATE = (
     "{evidence_block}"
     "{background_block}"
     "Current time: {current_time}\n\n"
-    "Is the goal satisfied — done, blocked, needs_user, continue, or wait?"
+    "Is the goal satisfied — done, blocked, needs_user, needs_external, continue, or wait?"
 )
 
 # With /goal add criteria: the judge must see ALL of them met, not just the original goal.
@@ -260,10 +265,10 @@ JUDGE_USER_PROMPT_WITH_CONTRACT_TEMPLATE = (
     "itself breached a constraint (not a draft shown for approval or an action "
     "the user reports taking), return BLOCKED with the reason describing it. "
     "If it hits the stated Stop condition and only needs user input, return "
-    "WAIT with ``wait_on_user_message`` naming the decision.\n"
+    "NEEDS_USER naming the decision.\n"
     "- For a user-only action that must be verified before work can resume, return NEEDS_USER.\n"
     "- Otherwise the goal is NOT done — CONTINUE.\n\n"
-    "Is the goal satisfied per its completion contract — done, blocked, needs_user, continue, or wait?"
+    "Is the goal satisfied per its completion contract — done, blocked, needs_user, needs_external, continue, or wait?"
 )
 
 # /goal draft: turn a plain objective into a reviewable contract (after Codex's "draft the goal").
@@ -394,7 +399,7 @@ def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, 
         done_val = data.get("done")
         done = done_val.strip().lower() in {"true", "yes", "1", "done"} if isinstance(done_val, str) else bool(done_val)
         verdict = "done" if done else "continue"
-    if verdict not in {"done", "blocked", "needs_user", "continue", "wait"}:
+    if verdict not in {"done", "blocked", "needs_user", "needs_external", "continue", "wait"}:
         verdict = "continue"
     if verdict == "blocked":
         named = data.get("breach_tool")
@@ -799,6 +804,7 @@ def judge_goal(
     citations: Optional[dict[str, Any]] = None,
     last_visible_report: str = "",
     user_messages_block: str = "",
+    progress_state: Optional[GoalState] = None,
     resume_override: bool | list[str] = False,
 ) -> tuple[str, str, bool, Optional[dict[str, Any]], bool]:
     """Ask the auxiliary model whether the goal is satisfied.
@@ -807,7 +813,7 @@ def judge_goal(
     shown to the judge so verification gathered with tools counts without being pasted into prose.
 
     Returns ``(verdict, reason, parse_failed, wait_directive, transport_failed)``; verdict is done /
-    blocked / needs_user / continue / wait / skipped. ``parse_failed`` means unusable output; transport
+    blocked / needs_user / needs_external / continue / wait / skipped. ``parse_failed`` means unusable output; transport
     errors set ``transport_failed`` instead and fail-open to ``continue``.
     """
     from hermes_cli.goals.manager import _call_goal_judge_llm, safe_strftime
@@ -850,6 +856,10 @@ def judge_goal(
         background_block="",
         current_time=safe_strftime(datetime.now(tz=UTC).astimezone(), "%Y-%m-%d %H:%M:%S %Z"),
     )
+    system = JUDGE_SYSTEM_PROMPT
+    if progress_state is not None:
+        system = _JUDGE_POLICY + PROGRESS_RULES
+        common["response"] = numbered_report(common["response"])
     if contract is not None and not contract.is_empty():
         contract_block = contract.render_block()
         if clean_subgoals:
@@ -862,7 +872,9 @@ def judge_goal(
         prompt = JUDGE_USER_PROMPT_TEMPLATE.format(**common)
 
     try:
-        raw = _call_goal_judge_llm(call_llm, JUDGE_SYSTEM_PROMPT, prompt, timeout)
+        if progress_state is not None:
+            prompt += progress_prompt(progress_state)
+        raw = _call_goal_judge_llm(call_llm, system, prompt, timeout)
     except AuxiliaryClientUnavailable as exc:
         # No client at all (e.g. a dead Nous refresh token): name the cause so the user is sent to
         # re-authenticate, not to context-length / model debugging (#42177). Still fails open.
@@ -873,6 +885,8 @@ def judge_goal(
         return "continue", f"judge error: {type(exc).__name__}", False, None, True
 
     verdict, reason, parse_failed, wait_directive = _parse_judge_response(raw)
+    if progress_state is not None and not parse_failed:
+        reconcile(progress_state, _judge_response_window(last_response), _extract_json_object(raw) or {})
     logger.info("goal judge: verdict=%s reason=%s%s", verdict, _truncate(reason, 120),
                 f" wait={wait_directive}" if wait_directive else "")
     return verdict, reason, parse_failed, wait_directive, False

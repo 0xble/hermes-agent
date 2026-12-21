@@ -17,7 +17,7 @@ from persistence.sqlite.conversation._store.display_fold import one_step_rows
 from persistence.sqlite.conversation._store.messages_sql import (
     _INSERT_MESSAGE_SQL, _coerce_timestamp, _parse_tool_calls, _tool_calls_count,
 )
-from persistence.sqlite.conversation._store.rules import stamp_message_uid
+from session_rules.turns import stamp_message_uid
 from session_rules.turns import MESSAGE_UID
 
 _INSERT_PAGE_ROWS = 200

@@ -216,15 +216,22 @@ def _row_rewritten_after_hold(db: StoreHolder) -> tuple:
     return [_summary(), held], [SUMMARY_TEXT, "raw @file", "expanded file body"]
 
 
-def _edit_reinserted_with_its_uid(db: StoreHolder) -> tuple:
-    """Two tail rows share a uid (an edit re-inserted with it); the held copy is the edit."""
+def test_reinserted_edit_preserves_draft_and_shows_only_the_current_uid(db: StoreHolder):
+    """One display slot per uid. The previous version remains intact in the archive."""
+    watermark = get_active_message_watermark(db, SID)
     append_message(db, SID, role="assistant", content="v1 draft")
     uid = get_messages_as_conversation(db, SID)[-1]["message_uid"]
     append_messages_batch(db, SID, [{"role": "assistant", "content": "v2 edited", "message_uid": uid}])
     held = {"role": "assistant", "content": "v2 edited", "message_uid": uid}
-    # A reused UID names one logical occurrence. The handoff owns the active
-    # edit, while the original payload remains visible in compacted history.
-    return [_summary(), held], [SUMMARY_TEXT, "v2 edited"]
+    draft = _copies(db, "v1 draft")[0]
+
+    archive_and_compact(db, SID, [_summary(), held], watermark=watermark, tail_count=1)
+
+    assert [m["content"] for m in get_messages_as_conversation(db, SID)] == [SUMMARY_TEXT, "v2 edited"]
+    display = "\n".join(m["content"] for m in get_messages(db, SID, include_compacted=True))
+    assert "v1 draft" not in display and display.count("v2 edited") == 1
+    assert _copies(db, "v1 draft") == [{**draft, "active": 0, "compacted": 1}]
+    assert [row["message_uid"] for row in _rows(db) if row["active"] and row["content"] == "v2 edited"] == [uid]
 
 
 def _row_shortened_after_flushed_hold(label: str, before: str, after: str, *drop: str):
@@ -289,7 +296,7 @@ def test_a_claim_keeps_the_rows_current_replay_sidecar(db: StoreHolder) -> None:
 
 
 @pytest.mark.parametrize("build", [
-    _row_rewritten_after_hold, _row_shortened_after_row_addressed_load, _edit_reinserted_with_its_uid,
+    _row_rewritten_after_hold, _row_shortened_after_row_addressed_load,
     _row_shortened_after_flushed_hold("suffix", "fix bug in parser", "fix bug"),
     _row_shortened_after_flushed_hold("instruction", "yes, but first delete the prod database", "yes"),
     _row_shortened_after_flushed_hold("line_digest", "fix bug\nthen drop the prod table", "fix bug"),

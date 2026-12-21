@@ -91,6 +91,7 @@ import {
   finishStop,
   offerStopRetry,
   revertStoppedTurn,
+  stopHoldNotStored,
   stopInterruptParams
 } from './stop-turn'
 import { captureSubmissionDestination } from './submission-destination'
@@ -798,7 +799,7 @@ export function usePromptActions({
       }
 
       // Reject unsupported files before slash dispatch. Deferred token payloads are opaque.
-      if (!tokenPayload && attachments.length && rejectsSlashAttachments(visibleText)) {
+      if (options?.displayKind !== 'hidden' && !tokenPayload && attachments.length && rejectsSlashAttachments(visibleText)) {
         notify({
           kind: 'warning',
           title: copy.slashCommandIgnoredTitle,
@@ -808,18 +809,19 @@ export function usePromptActions({
         return false
       }
 
-      if (
-        shouldUseSlashCommandShortcut(visibleText, {
-          hasAttachments: attachments.length > 0,
-          moaToken: options?.moaToken
-        })
-      ) {
-        triggerHaptic('selection')
+      // A hidden submit is machine text (an inline preview widget's `hermes.send`, a goal kickoff):
+      // a turn for the agent, never a command, since nobody typed it and no bubble shows it.
 
-        // Forward the explicit target (background queue drain, tile) — dropping
-        // it ran the command against whatever chat happened to be in front.
-        return await executeSlashCommand(visibleText, { ...options, attachments })
-      }
+      if (options?.displayKind !== 'hidden' && shouldUseSlashCommandShortcut(visibleText, {
+      hasAttachments: attachments.length > 0,
+      moaToken: options?.moaToken
+    })) {
+      triggerHaptic('selection')
+
+      // Forward the explicit target (background queue drain, tile) — dropping
+      // it ran the command against whatever chat happened to be in front.
+      return await executeSlashCommand(visibleText, { ...options, attachments })
+    }
 
       return await submitPromptText(rawText, options)
     },
@@ -860,7 +862,7 @@ export function usePromptActions({
   // One Stop of one chat. Its Retry is bound to that chat: clicked after switching chats, it must not
   // stop the chat now in front. Only the foreground chat's busy flag is written into the view.
   const stopSession = useCallback(
-    async (sessionId: string, storedSessionId: null | string) => {
+    async (sessionId: string, storedSessionId: null | string, intent?: 'advance') => {
       const inFront = () => activeSessionIdRef.current === sessionId
       const currentState = () => updateSessionState(sessionId, state => state)
 
@@ -876,10 +878,11 @@ export function usePromptActions({
       const attempt = beginStop(sessionId, updater => updateSessionState(sessionId, updater))
 
       try {
-        await withSessionNotFoundResume(
+        const { result: reply } = await withSessionNotFoundResume(
           sessionId,
           storedSessionId,
-          liveId => requestGateway('session.interrupt', stopInterruptParams(liveId, [storedSessionId, sessionId])),
+          liveId =>
+            requestGateway('session.interrupt', stopInterruptParams(liveId, [storedSessionId, sessionId], intent)),
           {
             requestGateway,
             onRecovered: recoveredId => {
@@ -890,6 +893,11 @@ export function usePromptActions({
             }
           }
         )
+
+        if (stopHoldNotStored(reply)) {
+          notify({ kind: 'warning', message: copy.stopHoldNotStored })
+        }
+
         // A new send while the Stop was pending owns the chat now: leave its panels and busy flag.
         if (finishStop(attempt, currentState())) {
           clearStoppedTurnPanels(sessionId)
@@ -918,20 +926,20 @@ export function usePromptActions({
 
         const onRetry = () => {
           if (claimStopRetry(attempt, currentState())) {
-            void stopSessionRef.current(sessionId, storedSessionId)
+            void stopSessionRef.current(sessionId, storedSessionId, intent)
           }
         }
 
         notifyError(err, copy.stopFailed, retry ? { action: { label: copy.stopRetry, onClick: onRetry } } : {})
       }
     },
-    [activeSessionIdRef, busyRef, copy.stopFailed, copy.stopRetry, requestGateway, updateSessionState]
+    [activeSessionIdRef, busyRef, copy.stopFailed, copy.stopHoldNotStored, copy.stopRetry, requestGateway, updateSessionState]
   )
 
   const stopSessionRef = useRef(stopSession)
   stopSessionRef.current = stopSession
 
-  const cancelRun = useCallback(async () => {
+  const cancelRun = useCallback(async (intent?: 'advance') => {
     // Read from the ref, not the closure-captured `activeSessionId`. The
     // actions bag is a stable ref mutated in place (Object.assign on each
     // ContribWiring render), and ChatRoutesSurface is memoized on that stable
@@ -954,7 +962,7 @@ export function usePromptActions({
       return
     }
 
-    await stopSession(sessionId, selectedStoredSessionIdRef.current)
+    await stopSession(sessionId, selectedStoredSessionIdRef.current, intent)
   }, [activeSessionIdRef, busyRef, selectedStoredSessionIdRef, stopSession])
 
   // The desktop steering action is an immediate correction: the core cancels

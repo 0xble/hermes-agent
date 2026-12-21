@@ -41,7 +41,7 @@ from tools.code_kernel_memory import KernelMemoryWatch, RUNNER_MEMORY_SOURCE, ke
 
 from agent import deadline as agent_deadline
 from agent.delegation_context import current_delegation_id, is_delegated_child_context
-from tools.code_execution_rpc import dispatch_sandbox_call
+from tools.code_execution_rpc import RpcLog, dispatch_sandbox_call
 from tools.context import prompt_callback_accessors
 from tools.terminal_tool_result import _cwd_fallback_note
 
@@ -486,7 +486,7 @@ class SessionKernel:
         self.sock_path: Optional[str] = None
         self.server_sock: Optional[socket.socket] = None
         self.stop_event = threading.Event()
-        self.tool_call_log: list = []
+        self.tool_call_log = RpcLog()
         self.cell_log_start = 0
         self.tool_call_counter: list[int] = [0]
         self.kernel_id = uuid.uuid4().hex
@@ -1441,6 +1441,7 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
             staging_dir = kernel.tmpdir  # read before the result is assembled: a timeout tears the kernel down
             # Per-cell tool budget: the RPC loop enforces counter < max; reset without restarting.
             kernel.tool_call_counter[0] = 0
+            kernel.tool_call_log.limit_error = None
             kernel.cell_log_start = len(kernel.tool_call_log)
             kernel.raw.drain(), kernel.stderr.drain()  # raw output leaked between cells belongs to no cell
             from tools.code_execution_rpc import cell_deadline

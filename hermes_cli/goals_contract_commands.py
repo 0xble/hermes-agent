@@ -205,7 +205,11 @@ class GoalContractCommandsMixin:
             idx = int(index_1based) - 1
             if idx < 0 or idx >= len(items):
                 raise IndexError(f"index out of range (1..{len(items)})")
-            return items.pop(idx)
+            removed = items.pop(idx)
+            if attr == "subgoals":
+                state.evidence.pop(removed, None)
+                state.criteria_initialized = True
+            return removed
         return self._mutate_current(_apply)
 
     def _clear_items(self, attr: str) -> int:
@@ -219,6 +223,9 @@ class GoalContractCommandsMixin:
             state = _live_goal(state)
             prev = len(getattr(state, attr))
             setattr(state, attr, [])
+            if attr == "subgoals":
+                state.evidence.clear()
+                state.criteria_initialized = True
             return prev
         return self._mutate_current(_apply)
 

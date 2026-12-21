@@ -68,6 +68,10 @@ class _FakeGateway:
 
     # -- shutdown collaborators the real stop() reaches into ---------------
 
+    _STUCK_LOOP_FILE = gw_mod.GatewayRunner._STUCK_LOOP_FILE
+    _stuck_loop_counts_path = gw_mod.GatewayShutdownMixin._stuck_loop_counts_path
+    _increment_restart_failure_counts = gw_mod.GatewayShutdownMixin._increment_restart_failure_counts
+
     def _running_agent_count(self):
         return len(self._running_agents)
 

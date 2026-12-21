@@ -197,6 +197,8 @@ def _drive(agent: AIAgent, provider_behaviour):
     fb_client.api_key, fb_client.base_url = "fallback-key-abcdef12", _FALLBACK_BASE
     fb_client._custom_headers = fb_client.default_headers = None
     with (
+        # This fixture exercises a failing provider over a reachable network.
+        patch("agent.turn_recovery_autorecover.hop_reachable", return_value=True),
         patch("agent.retry_utils.jittered_backoff", side_effect=lambda attempt, **k: min(2.0 ** attempt, 60.0)),
         patch.object(agent, "_interruptible_api_call", side_effect=fake_api_call),
         patch.object(agent, "_persist_session"),

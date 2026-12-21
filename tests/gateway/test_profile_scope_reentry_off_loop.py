@@ -90,6 +90,48 @@ async def _async_reenter(home: Path) -> str | None:
 
 
 @pytest.mark.asyncio
+async def test_first_turn_survives_config_then_env_refresh(profile_home, monkeypatch):
+    """First-contact config writes and a platform refresh can race consecutive worker reads."""
+    from gateway import run_profile_scope
+    from hermes_cli.config import atomic_config_write
+    from terminal_backends.terminal_scope import terminal_env
+
+    prepare = run_profile_scope.prepare_profile_runtime_scope
+    updates = iter(("config", "env"))
+
+    def prepare_during_startup(*args):
+        result = prepare(*args)
+        update = next(updates, None)
+        if update == "config":
+            atomic_config_write(profile_home / "config.yaml", {"terminal": {"backend": "docker"}})
+        elif update == "env":
+            (profile_home / ".env").write_text("PROBE_TOKEN=latest\n", encoding="utf-8")
+            invalidate_env_file_cache(profile_home / ".env")
+        return result
+
+    monkeypatch.setattr(run_profile_scope, "prepare_profile_runtime_scope", prepare_during_startup)
+    async with _async_profile_runtime_scope(profile_home):
+        assert terminal_env("TERMINAL_ENV") == "docker"
+        assert get_secret("PROBE_TOKEN") == "latest"
+
+
+@pytest.mark.asyncio
+async def test_continuous_refresh_never_binds_a_stale_profile(profile_home, monkeypatch):
+    from gateway import profile_scope_prefetch, run_profile_scope
+
+    prepare = run_profile_scope.prepare_profile_runtime_scope
+
+    def always_stale(*args):
+        result = prepare(*args)
+        invalidate_env_file_cache(profile_home / ".env")
+        return result
+
+    monkeypatch.setattr(run_profile_scope, "prepare_profile_runtime_scope", always_stale)
+    with pytest.raises(profile_scope_prefetch._ScopeInvalidatedError):
+        await asyncio.wait_for(profile_scope_prefetch.prepare_profile_scope(profile_home), timeout=10)
+
+
+@pytest.mark.asyncio
 async def test_reentry_after_a_hermes_config_write_reads_the_new_terminal_policy(profile_home):
     """A record prepared before a Hermes config write is never served after it: media delivery
     inside the same body must see the backend the turn just switched to."""

@@ -9,6 +9,7 @@ from persistence.core.errors import AuthorityRefusal
 
 from .._state.keys import prefix_range
 from ._runtime import _epoch, _text
+from .state_compat import activate_for_running_build
 
 
 def _profile_home_of(holder) -> Optional[Path]:
@@ -63,7 +64,11 @@ def begin_runtime_epoch(holder, *, instance_id: str) -> int:
     another process's lock refuses ``ownership_conflict``, and a caller without this process's
     gateway reservation or this thread's maintenance reservation of the exact home refuses
     ``not_owner`` (an offline caller reserves first; an unreserved store is not writable).
-    A store with no profile directory has no owner and never refuses."""
+    A store with no profile directory has no owner and never refuses.
+
+    The takeover is also the activation of the store's saved state: inside the same write, before the bump, this
+    build must read every saved-state feature the store declares (``state_compat.activate_for_running_build``), else
+    ``IncompatibleSavedState`` rolls the write back with the epoch and the store unchanged."""
     _text(instance_id)
     home = _profile_home_of(holder)
     if home is not None:
@@ -73,6 +78,7 @@ def begin_runtime_epoch(holder, *, instance_id: str) -> int:
                                    detail=f'another process owns the gateway runtime of {home}')
         _assert_profile_unowned(holder)
     def write(conn):
+        activate_for_running_build(conn)
         conn.execute('''INSERT INTO runtime_epoch(singleton,epoch,instance_id) VALUES(1,1,?)
             ON CONFLICT(singleton) DO UPDATE SET epoch=runtime_epoch.epoch+1, instance_id=excluded.instance_id''', (instance_id,))
         return conn.execute('SELECT epoch FROM runtime_epoch WHERE singleton=1').fetchone()[0]

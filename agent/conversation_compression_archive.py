@@ -14,23 +14,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from persistence.conversation.messages import HeldCoverage, HeldMessage, NewMessage, Watermark, stamp_live
 from persistence.core.identity import MessageId, SessionId
+from session_rules.turns import MERGED_DURABLE_ROWS, OWN_ROW, RETIRED_DURABLE_ROWS, RETIRED_ROW, UNNAMED_DURABLE_ROWS
+
 
 ABSORBED_ROW_IDS = "_absorbed_row_ids"
-# How many durable rows an alternation repair folded into one user dict. A reload without row ids
-# has no other way to tell that dict from a prompt that was never persisted.
-MERGED_DURABLE_ROWS = "_merged_durable_rows"
-# How many more durable rows a dict stands for on a reload without row ids, besides a merged user
-# run: rows the repair dropped behind it (a tool call with no result, a result with no call) or
-# folded into an assistant turn. The caller was handed them, and nothing else names them.
-UNNAMED_DURABLE_ROWS = "_unnamed_durable_rows"
-# What names those rows at commit: role, content and tool-call ids of each, one per counted row.
-# The commit matches each to one active row, so the rest of the held history keeps exact coverage.
-RETIRED_DURABLE_ROWS = "_retired_durable_rows"
-# Tags an entry of RETIRED_DURABLE_ROWS once coverage_for_commit hands it to the commit as unresolved.
-RETIRED_ROW = "_retired_row"
-# Marks the entry for the dict's own row: an assistant fold rewrote its text, so content no longer names it.
-# It stands in the dict's own tail slot and is not one of the counted rows behind it.
-OWN_ROW = "_own_row"
 
 
 def optional_archive_method(session_db):
@@ -94,16 +81,9 @@ def held_message(message: dict[str, Any]) -> HeldMessage:
 
 
 def adopt_one_per_uid(messages: list[dict[str, Any]]) -> None:
-    """Stamp each handoff dict's ``message_uid`` and keep the last position of a repeated one, in place.
-
-    A compaction commit stores one active row per uid (the newest position); the caller adopts that
-    generation before the commit stamps row state back by position, so no kept dict goes unstamped and
-    a later flush cannot re-append a dropped duplicate as a second live copy."""
-    from agent.message_metadata import stamp_message_uid
-    from persistence.sqlite.conversation._store.identity import _newest_message_uid_rows
-    for message in messages:
-        stamp_message_uid(message)
-    messages[:] = _newest_message_uid_rows(messages)
+    """Align handoff positions with the committed rows before applying their stamps."""
+    from session_rules.turns import newest_handoff_messages
+    messages[:] = newest_handoff_messages(messages)
 
 
 def commit_compaction(
@@ -117,6 +97,19 @@ def commit_compaction(
     rewrite (proactive prune, micro-compaction), which a client store admits non-stickily. ``retry(fn, *args)``
     replays a busy publication: every attempt commits the same candidate, built once."""
     call = retry or (lambda fn, *args, **kw: fn(*args, **kw))
+    # A replay notice has no original to rewind or copy. The surviving partial
+    # batch regenerates its notice on the next read. Keep the caller's view intact.
+    def projected(m):
+        return isinstance(m, dict) and m.get("_projected_orphan")
+
+    if any(map(projected, compacted_messages)):
+        start = max(0, len(compacted_messages) - kwargs.get("tail_count", 0))
+        kwargs["tail_count"] = kwargs.get("tail_count", 0) - sum(
+            bool(projected(m)) for m in compacted_messages[start:])
+        compacted_messages = [m for m in compacted_messages if not projected(m)]
+    for key in ("held_for_cas", "carried_messages"):
+        if kwargs.get(key):
+            kwargs[key] = [m for m in kwargs[key] if not projected(m)]
     if persistence is None:
         call((optional_archive_method(session_db) if best_effort else session_db.archive_and_compact),
              session_id, compacted_messages, **kwargs)
@@ -126,16 +119,22 @@ def commit_compaction(
         messages = kwargs.get(key)
         return None if messages is None else tuple(held_message(m) for m in messages if isinstance(m, dict))
 
+    # Carried and held lists can share dicts with the replacement. Snapshot
+    # their loaded identities before the write stamps legacy messages, or a
+    # carried row names its new copy and both versions appear in history.
+    carried = held("carried_messages") or ()
+    unresolved = held("unresolved_held") or ()
+    held_for_cas, held_messages = held("held_for_cas"), held("held_messages")
     adopt_one_per_uid(compacted_messages)
     watermark, covered_ids = kwargs.get("watermark"), kwargs.get("covered_ids")
     result = call(persistence.messages.compact,
         SessionId(session_id), [NewMessage.from_live(m) for m in compacted_messages],
         watermark=None if watermark is None else Watermark(MessageId(int(watermark)) if watermark else None),
         carried_tail_count=kwargs.get("tail_count", 0), lock_holder=kwargs.get("lock_holder"),
-        model_config_patch=kwargs.get("model_config_patch"), carried=held("carried_messages") or (),
+        model_config_patch=kwargs.get("model_config_patch"), carried=carried,
         coverage=None if covered_ids is None else HeldCoverage(
-            covered_ids=tuple(MessageId(int(i)) for i in covered_ids), unresolved=held("unresolved_held") or ()),
-        held_for_cas=held("held_for_cas"), held_messages=held("held_messages"))
+            covered_ids=tuple(MessageId(int(i)) for i in covered_ids), unresolved=unresolved),
+        held_for_cas=held_for_cas, held_messages=held_messages)
     stamp_live(compacted_messages, result)
 
 
@@ -153,7 +152,8 @@ def held_archive_coverage(
     unresolved: list[dict[str, Any]] = []
     for batch in (messages or (), verbatim_tail or ()):
         for message in batch:
-            if not isinstance(message, dict):
+            # Replay-only notices skip the append scan but have no durable row to claim.
+            if not isinstance(message, dict) or message.get("_projected_orphan"):
                 continue
             row_id = _positive_id(message.get("_row_id"))
             if row_id is None:

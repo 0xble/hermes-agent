@@ -45,12 +45,12 @@ class ConfigContext:
         return replace(self, **kw) if kw else self
 
 
-def load_picker_context() -> ConfigContext:
-    """Load the disk-config snapshot every consumer needs."""
+def load_picker_context(*, config: dict | None = None) -> ConfigContext:
+    """Build the picker context from the supplied profile snapshot, or load it from disk."""
     from hermes_cli.config import (
         coerce_provider_id, get_compatible_custom_providers, load_config, stringify_provider_map,
     )
-    cfg = load_config()
+    cfg = load_config() if config is None else config
     model_cfg = cfg.get("model", {})
     if isinstance(model_cfg, dict):
         # YAML parses unquoted scalars as int (`provider: 2070`); keep strings so picker/options
@@ -115,6 +115,8 @@ def build_models_payload(
     refresh: bool = False, probe_custom_providers: bool = True, probe_current_custom_provider: bool = False,
     for_picker: bool = False, max_models: int | None = None, non_blocking_catalogs: bool = False,
     fast_custom_probe: bool | None = None, registry_cache_only: bool = False,
+    strip_aggregator_overlaps: bool = True,
+    incomplete_catalogs: set[str] | None = None,
 ) -> dict:
     """Build the ``{providers, model, provider}`` shape every consumer needs. ``explicit_only`` keeps
     only providers the user explicitly configured — hides ambient/auto-seeded credentials from
@@ -136,6 +138,7 @@ def build_models_payload(
         excluded_providers=ctx.excluded_providers or [],
         non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
         registry_cache_only=registry_cache_only,
+        **({"incomplete_catalogs": incomplete_catalogs} if incomplete_catalogs is not None else {}),
     )
 
     rows, local_row = inject_local_runtime_row(rows, ctx)
@@ -157,7 +160,8 @@ def build_models_payload(
 
     # A local proxy serving a model also in an aggregator's catalog would show under both, and picking
     # the aggregator row silently breaks the call — aggregators only list models no specific provider has.
-    _strip_aggregator_overlaps(rows, allow_network=not registry_cache_only)
+    if strip_aggregator_overlaps:  # Only for display; route selection needs to see every match.
+        _strip_aggregator_overlaps(rows, allow_network=not registry_cache_only)
 
     if include_unconfigured:
         rows = list(rows) + _without_slug(_append_unconfigured_rows(rows, ctx), "moa")

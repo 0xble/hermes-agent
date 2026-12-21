@@ -54,7 +54,7 @@ class GatewayProcessEventSourcesMixin:
 
         Prefer the persisted session-store origin; the active foreground event causes cross-topic bleed.
         """
-        from gateway.run import _parse_session_key
+        from gateway.session import parse_session_key
         session_key = str(evt.get("session_key") or "").strip()
         event_profile = str(evt.get("profile") or "").strip() or None
 
@@ -104,7 +104,7 @@ class GatewayProcessEventSourcesMixin:
             cached_source = detached_live_source(self, session_key) or self._get_cached_session_source(session_key)
             if cached_source is not None:
                 return _apply_event_thread(_stamp_profile(cached_source))
-            derived = _parse_session_key(session_key) or {}
+            derived = parse_session_key(session_key) or {}
         profile = event_profile or derived.get("profile")
         platform_name = str(evt.get("platform") or derived.get("platform") or "").strip().lower()
         chat_type = str(evt.get("chat_type") or derived.get("chat_type") or "").strip().lower()
@@ -137,7 +137,7 @@ class GatewayProcessEventSourcesMixin:
             return None
 
         def _opt(field: str) -> Optional[str]:
-            return str(evt.get(field) or "").strip() or None
+            return str(evt.get(field) or derived.get(field) or "").strip() or None
 
         scope_id = _opt("scope_id")
         if scope_id is None and chat_type not in ("dm", "thread"):

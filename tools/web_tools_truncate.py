@@ -9,6 +9,8 @@ origin (tools.web_tools) logger.
 import logging
 import re
 from typing import Any, List, Optional
+from terminal_backends import credential_files
+from tools.results import spill_session_text
 
 logger = logging.getLogger("tools.web_tools")
 
@@ -57,27 +59,30 @@ def convert_base64_images_to_links(text: str) -> str:
 
 
 def _store_full_text(url: str, content: str) -> Optional[str]:
-    """Write the full page to cache/web; absolute path or None (best-effort: the truncated content is still
-    returned). cache/web is mounted read-only into remote backends (credential_files _CACHE_DIRS) so
-    read_file can page the complete text on any backend."""
+    """Save the bounded page in the session container or cache/web, returning None on failure."""
     try:
+        if len(content) > MAX_STORED_TEXT_CHARS:
+            content = content[:MAX_STORED_TEXT_CHARS] + (
+                f"\n\n[... stored copy truncated at {MAX_STORED_TEXT_CHARS:,} chars "
+                f"of {len(content):,}; re-extract a more specific URL for the rest ...]"
+            )
+        from tools.terminal_tool import _docker_session_isolation_enabled  # health: allow PLC0415 -- defer terminal tool registration until use
+        if _docker_session_isolation_enabled():
+            return spill_session_text(content)
         import hashlib
         from hermes_constants import get_hermes_dir
         from tools.web_result_cache import _host_slug
         cache_dir = get_hermes_dir("cache/web", "web_cache")
         cache_dir.mkdir(parents=True, exist_ok=True)
         path = cache_dir / f"{_host_slug(url)}-{hashlib.sha256(url.encode('utf-8')).hexdigest()[:10]}.md"
-        if len(content) > MAX_STORED_TEXT_CHARS:
-            content = content[:MAX_STORED_TEXT_CHARS] + (
-                f"\n\n[... stored copy truncated at {MAX_STORED_TEXT_CHARS:,} chars "
-                f"of {len(content):,}; re-extract a more specific URL for the rest ...]"
-            )
         from utils.spill_safety import write_text_exclusive
         # Deterministic name in a well-known dir: refuse symlinks (lstat-unlink + exclusive create);
         # same-URL re-extraction legitimately overwrites. Not private: cache/web is bind-mounted
         # into remote backends' container UID.
         write_text_exclusive(path, content, private=False, overwrite=True)
-        return str(path)
+        # Session spills above already name the copy in the container. Only
+        # the host cache needs mapping to the agent's read_file environment.
+        return credential_files.to_agent_visible_cache_path(str(path), fallback_to_host=False)
     except Exception as exc:
         logger.debug("Failed to store full web_extract text for %s: %s", url, exc)
         return None
@@ -99,11 +104,6 @@ def _truncate_with_footer(content: str, url: str, char_limit: int) -> tuple[str,
         tail = tail[nl + 1:]
 
     stored_path = _store_full_text(url, content)
-    if stored_path:
-        # The footer is read by the AGENT, whose read_file runs inside the active backend: render the
-        # path where docker/modal/ssh/... see the mounted cache, not the host path (#72389, #81984).
-        from terminal_backends.credential_files import to_agent_visible_cache_path
-        stored_path = to_agent_visible_cache_path(stored_path, fallback_to_host=False)
     footer_lines = [
         "", "─" * 8 + " [TRUNCATED] " + "─" * 8,
         f"Showing {len(head):,} chars (head) + {len(tail):,} chars (tail) "

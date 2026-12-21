@@ -72,22 +72,18 @@ def recover_abandoned_delegations() -> int:
                 from cron.delivery_queue import MISSING_EXECUTION_GRACE
                 from cron.executions import get_execution
                 execution = get_execution(cron_execution_id)
-                if execution is None:
-                    if now - dispatched_at < MISSING_EXECUTION_GRACE.total_seconds():
-                        if last_state in ("queued", "admitted"):
-                            conn.execute("""UPDATE async_delegations SET state='running', updated_at=?
-                                   WHERE delegation_id=? AND state=?""", (now, delegation_id, last_state))
-                        continue
-                    # A pruned row has no provable outcome. Use the generic
-                    # unknown event below; never rerun or invent a completion.
-                elif execution["status"] not in ("completed", "failed", "unknown"):
-                    # The scheduler owns ledger recovery on its tick. A delegation
-                    # sweep must not mutate the cron store under its own DB lock.
+                # The scheduler owns live executions. A just-created receipt
+                # may also be missing briefly, so protect it for the same grace.
+                waiting = (now - dispatched_at < MISSING_EXECUTION_GRACE.total_seconds()
+                           if execution is None else execution["status"] not in ("completed", "failed", "unknown"))
+                if waiting:
                     if last_state in ("queued", "admitted"):
                         conn.execute("""UPDATE async_delegations SET state='running', updated_at=?
                                WHERE delegation_id=? AND state=?""", (now, delegation_id, last_state))
                     continue
-                else:
+                # A missing receipt past grace has no provable outcome. Fall
+                # through to the generic unknown event without rerunning it.
+                if execution is not None:
                     from tools.cronjob_tools import _manual_run_completion
                     completed = _manual_run_completion(
                         {}, task["cron_job_id"], task["cron_job_name"],
@@ -142,6 +138,8 @@ def recover_abandoned_delegations() -> int:
                 error = (f"The unit did not finish; {done}/{len(recovered_results)} child "
                          "results were recorded and are included below, the rest are unknown.")
             diagnostics = {"last_known_status": last_state, "task_transcripts": task.get("task_transcripts") or {}}
+            if task.get("hide_transcript_paths"):
+                diagnostics["hide_transcript_paths"] = True
             # Verbatim transcript tails + a git snapshot of the owner's cwd, so the parent can
             # continue or re-dispatch from the event alone instead of opening files (#116000).
             from agent.subagents.recovery_hints import git_state_hint, transcript_tails

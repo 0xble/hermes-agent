@@ -41,7 +41,7 @@ def test_capacity_refusal_cools_down_and_retries_without_losing_history(tmp_path
     if mode == 'defrag':
         compressor._micro_compact_defrag_threshold_tokens = 1
         # Seed a resumed rolling marker without attempting another archive.
-        from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY, MICRO_COMPACT_MARKER_KEY
+        from session_rules.turns import COMPRESSED_SUMMARY_METADATA_KEY, MICRO_COMPACT_MARKER_KEY
         compressor._micro_compact_rolling_summary = 'previous summary ' * 20
         messages[2][COMPRESSED_SUMMARY_METADATA_KEY] = True
         messages[2][MICRO_COMPACT_MARKER_KEY] = True

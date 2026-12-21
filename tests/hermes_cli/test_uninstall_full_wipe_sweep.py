@@ -76,6 +76,7 @@ def test_full_uninstall_sweeps_macos_caches_and_dashboard_launchd(monkeypatch, t
     # install-kind gate refuses before the sweep runs.
     (project_root / ".git").mkdir()
     hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text("model: {}\n", encoding="utf-8")
 
     removed_caches, removed_jobs = [], []
     cache_dirs = [tmp_path / "caches" / name for name in

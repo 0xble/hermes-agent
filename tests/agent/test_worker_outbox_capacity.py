@@ -27,8 +27,7 @@ def test_large_operation_reopens_and_replays_exactly_once(tmp_path, operation):
     register_worker_execution(db, **scope, kind='compute', adoption_secret='test-secret')
     def owner(method, **params):
         return mutate_worker_execution(db, **params)
-    # The archive stays under the staging threshold (a larger one travels as staged chunks), so a
-    # smaller journal budget is what makes it outgrow the budget uncompressed.
+    # Use a smaller journal budget to exercise compression with a native inline receipt.
     store = RuntimeSessionStore(owner, scope, tmp_path / 'outbox',
                                 max_bytes=4 * 1024 * 1024 if operation == 'transcript.append' else 1024 * 1024)
     try:
@@ -71,7 +70,11 @@ def test_large_operation_reopens_and_replays_exactly_once(tmp_path, operation):
 
 
 @pytest.mark.parametrize('limit,size', [(500, 4000), (4 * 1024 * 1024, 4 * 1024 * 1024)])
-def test_definitely_unsent_capacity_rejection_keeps_sequence_and_turn_usable(tmp_path, limit, size):
+def test_definitely_unsent_capacity_rejection_keeps_sequence_and_turn_usable(tmp_path, limit, size, monkeypatch):
+    from agent import runtime_session_store as rss
+    # Exercise the journal cap and canonical payload cap independently.
+    if size == 4 * 1024 * 1024:
+        monkeypatch.setattr(rss, 'RECEIPT_PAYLOAD_MAX_BYTES', size)
     calls = []
     def owner(method, **params):
         calls.append(params)

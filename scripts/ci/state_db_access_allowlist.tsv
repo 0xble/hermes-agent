@@ -1,0 +1,24 @@
+# Files outside persistence/ allowed to keep raw state.db access: path<TAB>reason.
+# A new line needs a persistence-owner review (see Making storage changes in the session storage guide).
+hermes_cli/backup_sqlite.py	integrity check of the emergency snapshot copy; stdlib-only so Desktop runs it without app imports
+
+# Existing personal fork access carried from v1.0.7. Remove each path as its operations move into persistence.
+gateway/lifecycle_ledger.py	runs the startup integrity probe with a bounded deadline and lease renewal
+gateway/run_goals.py	checks admission of a continuation under the same lock that hands it to the watcher
+gateway/shutdown_goal_wakes.py	checks successor admissions while preserving pending goal wakes at shutdown
+gateway/stream_recovery.py	owns the streamed preview journal until preview recovery moves into the storage contract
+gateway/telegram_retire.py	compares the runtime epoch in the transaction retiring the routed topic
+hermes_cli/config_migrations_alias_routing.py	plans a read-only alias migration and replaces unchanged routing entries atomically
+hermes_cli/schema_smoke.py	compares the schemas of scratch copies across repeated initializations
+hermes_cli/session_controls.py	checks session ownership, lineage and authority in the cross-session control transaction
+hermes_cli/sessions_reconcile_outboxes.py	checks stored receipt digests and execution state before reconciling worker outboxes
+hermes_cli/sqlite_util.py	serializes first open with recovery and cleans up only a newly created empty file on failure
+hermes_state_runtime.py	imports legacy admission rows and their migration marker in the same transaction
+scripts/bench_compaction_insert.py	resets the disposable insert benchmark to a fixed transcript between samples
+scripts/benchmark_session_search.py	seeds the scratch search corpus and models a concurrent open writer
+scripts/schema_rehearsal.py	compares schema, metadata and search rows on disposable upgrade copies
+tools/async_delegation_completion.py	writes completion checkpoints and replays child results in the delegation transaction
+tools/async_delegation_ledger.py	reserves report capacity, links retries and commits delivery claims on the same ledger connection
+tools/async_delegation_recovery.py	recovers abandoned units, requeues undelivered reports and transfers ownership during topic retirement
+tools/delegation_resume.py	claims interrupted work and reconciles replacement attempts against stored child results
+tools/mcp_tool_caller.py	resolves the originating topic through a deadline-bounded read-only parent walk

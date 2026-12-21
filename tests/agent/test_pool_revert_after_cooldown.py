@@ -154,6 +154,12 @@ def test_revert_never_swaps_back_onto_a_login_another_process_removed(monkeypatc
 
     from hermes_constants import get_hermes_home
 
+    # Only the 2 manual entries in this store participate in the removal race.
+    monkeypatch.setattr("agent.anthropic_credentials.read_claude_code_credentials", lambda: None)
+    monkeypatch.setattr("agent.anthropic_credentials.read_hermes_oauth_credentials", lambda: None)
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
     def _row(entry_id, label, priority, token):
         return {"id": entry_id, "label": label, "auth_type": "api_key", "priority": priority,
                 "access_token": token, "base_url": _BASE, "source": "manual"}

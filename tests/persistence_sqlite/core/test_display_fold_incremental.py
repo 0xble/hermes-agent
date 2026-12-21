@@ -10,7 +10,7 @@ import threading
 
 import pytest
 
-from agent.context_compressor import (
+from session_rules.turns import (
     HISTORICAL_TASK_HEADING, MODEL_ONLY_DISPLAY_METADATA_KEY, SUMMARY_PREFIX,
     _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
 )
@@ -108,7 +108,8 @@ def _fixture(db, seed):
     db._execute_write(generations)
 
 
-def test_alias_only_repair_requires_stored_alias_expansion(tmp_path):
+@pytest.mark.parametrize("same_message", [False, True])
+def test_alias_only_repair_requires_stored_alias_expansion(tmp_path, same_message):
     states = {}
     for expand_aliases in (True, False):
         with _open(tmp_path / f"aliases-{expand_aliases}") as store:
@@ -121,6 +122,11 @@ def test_alias_only_repair_requires_stored_alias_expansion(tmp_path):
             ids = [row[0] for row in db._read_all("SELECT id FROM messages ORDER BY id")]
 
             def corrupt(conn):
+                if same_message:
+                    # The first row is an archived version of the live message.
+                    # Equal content alone does not make independent appends copies.
+                    conn.execute("UPDATE messages SET active=0, compacted=1, message_uid="
+                                 "(SELECT message_uid FROM messages WHERE id=?) WHERE id=?", (ids[1], ids[0]))
                 for row_id, alias in zip(ids, (b"a" * 32, b"b" * 32)):
                     conn.execute("UPDATE messages SET display_identity = ?, display_order = 99 WHERE id = ?",
                                  (alias, row_id))
@@ -142,7 +148,7 @@ def test_alias_only_repair_requires_stored_alias_expansion(tmp_path):
             db._execute_write(lambda conn: _reconcile_display_orders(db, conn, "s"))
             oracle = _state(db)
             assert (states[expand_aliases] == oracle) is expand_aliases
-            assert [row[2] for row in oracle] == [min(ids), min(ids)]
+            assert [row[2] for row in oracle] == ([min(ids), min(ids)] if same_message else ids)
     assert [row[2] for row in states[False]] == [99, 99]
 
 

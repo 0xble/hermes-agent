@@ -724,7 +724,7 @@ async def test_in_band_drain_drops_a_preparation_queued_before_the_hold(runtime,
     from gateway import run_turn_followup_ack as ack
     from gateway.platforms.base import MessageEvent, ProcessingOutcome
     from gateway.run_turn import GatewayTurnMixin
-    from gateway.session_state import TurnState
+    from gateway.session_state import SessionState, TurnState
     from gateway.turn_context import TurnContext
 
     r = runtime
@@ -747,15 +747,16 @@ async def test_in_band_drain_drops_a_preparation_queued_before_the_hold(runtime,
     turn = TurnState(event=preparation)
     runner = r.runner
     from types import MethodType
-    from gateway.run_busy import GatewayBusySessionMixin
-    from gateway.run_inbound import GatewayInboundMixin
+    from gateway.run import GatewayRunner
 
-    for method in ("_follow_up_turn_scope", "_follow_up_turn_event", "_rotate_durable_active_turn", "_turn_resume_skipped"):
-        setattr(runner, method, MethodType(getattr(GatewayBusySessionMixin, method), runner))
-    runner._reply_is_private = MethodType(GatewayInboundMixin._reply_is_private, runner)
+    for method in ("_follow_up_turn_scope", "_follow_up_turn_event", "_rotate_durable_active_turn", "_turn_resume_skipped",
+                   "_reply_is_private", "_followup_superseded", "_run_still_current_fn", "_is_session_run_current",
+                   "_current_session_run_generation", "_begin_session_run_generation"):
+        setattr(runner, method, MethodType(getattr(GatewayRunner, method), runner))
     runner._MAX_INTERRUPT_DEPTH = 5
-    session = SimpleNamespace(turn=turn, conversation=SimpleNamespace())
+    session = SessionState(turn=turn)
     runner._session_state = runner._peek_session_state = lambda _: session
+    generation = runner._begin_session_run_generation(r.entry.session_key)
     runner._run_in_executor_with_context = in_executor
     runner._prepare_profile_scoped_inbound_message_text = AsyncMock(side_effect=lambda **kw: kw["event"].text)
     runner._reply_anchor_for_event = lambda event: None
@@ -767,7 +768,7 @@ async def test_in_band_drain_drops_a_preparation_queued_before_the_hold(runtime,
     runner._post_turn_goal_identity = lambda event, **_: {}
     runner._run_agent = AsyncMock(return_value={"final_response": "", "messages": []})
     ctx = TurnContext(source=r.source, session_key=r.entry.session_key, session_id=r.entry.session_id,
-                      run_generation=1, history=[])
+                      run_generation=generation, history=[])
     await GatewayTurnMixin._run_agent_queued_followup(
         runner, ctx, r.adapter, preparation.text, preparation, "", {"interrupted": True, "messages": []}, None)
     assert runner._run_agent.await_count == (0 if held else 1)
