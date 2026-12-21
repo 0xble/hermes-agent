@@ -358,7 +358,7 @@ class GoalRevisionsMixin:
 
     @staticmethod
     def _resume_state(state, *, reset_budget: bool) -> None:
-        state.last_wake_control_at = time.time()
+        state.last_wake_control_at = state.resumed_at = time.time()
         state.status = "active"
         state.paused_reason = None
         state.paused_by = ""
@@ -371,6 +371,7 @@ class GoalRevisionsMixin:
         if reset_budget:
             state.turns_used = 0
             state.round += 1
+            state.edited_round_key = ""
 
     @snapshot_control
     def stop_waiting(self, *, resume: bool = False) -> bool:

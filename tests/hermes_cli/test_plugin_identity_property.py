@@ -198,14 +198,17 @@ def test_every_plugin_list_reader_gives_the_loaders_verdict(
 
     # The CLI walks the same immutable bundle separately to resolve exact keys.
     # Read each bundled manifest once per plugin. Rescan every generated user tree.
-    read_info = plugins_cmd._read_manifest_info
-    bundled_info = cache(read_info)
+    def cache_bundled(read):
+        cached = cache(read)
 
-    def _manifest_info(d, prefix):
-        read = bundled_info if d.is_relative_to(bundled_root) else read_info
-        return read(d, prefix)
+        def read_manifest(directory, *args):
+            reader = cached if directory is not None and Path(directory).is_relative_to(bundled_root) else read
+            return reader(directory, *args)
 
-    monkeypatch.setattr(plugins_cmd, "_read_manifest_info", _manifest_info)
+        return read_manifest
+
+    for name in ("_read_manifest_info", "_manifest_parse_error"):
+        monkeypatch.setattr(plugins_cmd, name, cache_bundled(getattr(plugins_cmd, name)))
 
     row = next((f for f in LEFT_CORE if f.plugin == plugin), None)
     entry = entry_from_mapping({"name": plugin, "repo": "https://github.com/NousResearch/hermes-official-plugins",

@@ -1049,6 +1049,14 @@ def _state_db_write_guard(request, monkeypatch):
 # this replaces; the running example was ``test_command_guards`` failing
 # 12/15 CI runs because ``approval.gate._session_approved`` carried
 # approvals from one test's session into another's.
+@pytest.fixture(autouse=True)
+def _reset_hosted_room_task_progress():
+    """A retry in one room test must not fence generation 1 under the same IDs in the next test."""
+    yield
+    mod = sys.modules.get("tui_gateway.hosted_room_member_activity")
+    if mod is not None:
+        with mod._progress_lock:
+            mod._progress.clear()
 
 
 @pytest.fixture()

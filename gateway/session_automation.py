@@ -13,11 +13,12 @@ import re
 
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway import session_queue_hold
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
-from persistence.authority.admissions import GateRefusal
+from persistence.authority.admissions import AdmissionHold, GateRefusal
 from persistence.core.errors import AuthorityRefusal
-from session_rules.automation import automation_descriptor as _descriptor
+from session_rules.automation import admits_identity, automation_descriptor as _descriptor, encode_completion_identity
 
 logger = logging.getLogger(__name__)
 
@@ -46,23 +47,22 @@ def producer_identity(runner, event):
     if identity is None:
         raise AuthorityRefusal('invalid_params', field='producer_identity',
                                detail=f"event_type={event.get('type', 'completion')}")
-    return json.dumps(identity, separators=(',', ':'))
+    return encode_completion_identity(identity)
 
 
-def completion_admission(runner, event):
+def completion_admission(runner, event, *, route=None):
     from gateway.session_authorities import active_authority
     authority = active_authority(runner)
     if authority is None:
         return None
     from gateway.session_detached import route_entry
-    entry = route_entry(authority, str(event.get('session_key') or ''))
+    entry = route_entry(authority, str(route or event.get('session_key') or ''))
     if entry is None:
         return None
     identity = producer_identity(runner, event)
     rows = authority_persistence(authority).admissions.list(session_id=_route_owner(authority, entry), pending_only=False)
     for row in rows:
-        descriptor = row.payload.get('local_automation_v1') or row.payload.get('native_text_v1', {}).get('automation', {})
-        if identity in descriptor.get('identities', [descriptor.get('identity')]):
+        if admits_identity(row.payload, identity):
             from gateway.session_authority import admission_row
             return admission_row(row)
     return None
@@ -318,15 +318,12 @@ def _process_completed(runner, authority, owner, event):
         {'type': 'completion', 'session_id': event.get('session_id'), 'started_at': event.get('started_at')})
     if completion is None:
         return False
-    identity = json.dumps(completion, separators=(',', ':'))
+    identity = encode_completion_identity(completion)
     store = authority_persistence(authority)
     if store.admissions.match(session_id=owner, request_id=identity):
         return True
-    for row in store.admissions.list(session_id=owner, pending_only=False):
-        descriptor = row.payload.get('local_automation_v1') or row.payload.get('native_text_v1', {}).get('automation', {})
-        if identity in (descriptor.get('identities') or ()):
-            return True
-    return False
+    rows = store.admissions.list(session_id=owner, pending_only=False)
+    return any(admits_identity(row.payload, identity) for row in rows)
 
 
 def _identities(raws):
@@ -787,10 +784,10 @@ def goal_wake_round(request_id):
     return True, head if sep else None
 
 
-def queued_goal_wakes(rows, route):
+def queued_goal_wakes(rows, route, round_key=None):
     """The route's still-queued /goal continuation rows (never a user's input or another producer's)."""
     return [row for row in rows if row.status == 'queued' and row.principal_id == 'automation:' + route
-            and goal_wake_round(row.request_id) == (True, None)]
+            and goal_wake_round(row.request_id) == (True, round_key)]
 
 
 def restore_origin(event, descriptor):
@@ -966,6 +963,8 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         if sid not in authority.sessions:
             authority.sessions[sid] = LiveSession(source, entry.session_key)
         principal, payload = 'automation:' + entry.session_key, deepcopy(payload)
+        if replaces is not None:
+            session_queue_hold.reserve(authority, prepared['ref'], replaces, identity, principal)
 
         def admit():
             # A replaced tick is cancelled in this admission's own transaction; one claimed or settled first
@@ -987,26 +986,37 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
 
             def gate():
                 return owner_gate() or (_EXISTING_ONLY if existing_only else None)
+            decision = AdmissionHold()
             row, created = store.admissions.admit(
                 epoch=authority.epoch, principal_id=principal, session_id=sid, request_id=identity,
                 payload=payload, gate=gate, supersedes=replaces if fold is None else None,
                 fold=None if fold is None else QueuedFold(replaces, frozenset(fold)), goal_wait=goal_wait,
-                unique_request=unique_request)
-            replaced[:] = [replaces] if created and replaces is not None else []
+                unique_request=unique_request, hold_result=decision)
+            replaced[:] = [replaces, decision.held] if created and replaces is not None else []
             if replay is not None:
                 replay.created = created
             return admission_row(row)
         return admit
 
     def admitted(row):
+        # Held in the view before its drain is scheduled: a committed replacement of a row the view
+        # holds, or one whose write inherited the stored hold. A refused one (``refused``) never is.
         ref = prepared['ref']
+        if replaces is not None:
+            session_queue_hold.retire(authority, ref, identity, committed=bool(replaced))
+            session_queue_hold.inherit_stored(authority, ref, identity, replaced and replaced[1])
         if replaced:  # cancelled in the committed write; an exact replay cancels nothing
             authority._settle_cancelled(ref, replaces)
         return authority._admitted(ref, event, row)
 
+    def refused(exc):
+        if 'ref' in prepared:
+            if replaces is not None:
+                session_queue_hold.retire(authority, prepared['ref'], identity)
+            return authority._wake_full_fifo(prepared['ref'], exc)
+
     return await tracked_write(authority, None, then=admitted, ordered=True, prepare=prepare,
-        after=lambda receipt: authority._schedule_admitted(prepared['ref'], receipt),
-        refused=lambda exc: authority._wake_full_fifo(prepared['ref'], exc) if 'ref' in prepared else None)
+        after=lambda receipt: authority._schedule_admitted(prepared['ref'], receipt), refused=refused)
 
 
 _ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick'})
@@ -1062,8 +1072,13 @@ async def _move_route_wake(authority, old, new, row):
     if synthetic and not synthetic['metadata'].get('gateway_session_strict'):
         synthetic['metadata']['gateway_session_id'] = new.session_id
 
+    decision = AdmissionHold()
+
     def admitted(result):
         replacement, created = result
+        source = authority.sessions.get(old.session_id)
+        held = decision.held or (source is not None and replacement.request_id in source.held_requests)
+        session_queue_hold.inherit_stored(authority, new, replacement.request_id, held)
         if created:
             authority._settle_cancelled(old, row.admission_id)
         return authority._admitted(new, None, admission_row(replacement))
@@ -1071,7 +1086,8 @@ async def _move_route_wake(authority, old, new, row):
     await tracked_write(authority, partial(
         authority_persistence(authority).admissions.admit, epoch=authority.epoch, principal_id=row.principal_id,
         session_id=new.session_id, request_id=row.request_id, payload=payload, gate=authority.gate_refusal(),
-        replaces=QueuedReplacement(row.admission_id, source_session_id=old.session_id)),
+        replaces=QueuedReplacement(row.admission_id, source_session_id=old.session_id),
+        inherits_hold_from=old.session_id, hold_result=decision),
         then=admitted, ordered=True, after=partial(authority._schedule_admitted, new))
 
 
@@ -1196,8 +1212,9 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     local = _local_owner(authority, session_key) if authority else None
     if local is not None:
         return await _reset_and_retarget_local(authority, runner, session_key, old_session_id, local), lambda: None
-    if live is None:
+    if old is None or live is None:
         return await runner.async_session_store.reset_session(session_key), lambda: None
+    source_id, source_held = old.session_id, live.held_requests
     import asyncio
     from gateway.session_authority import LiveSession
     from gateway.session_runtime_workers import tracked_write
@@ -1207,7 +1224,10 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     from gateway.session_detached import lane_source
     chat_source = lane_source(live.source)  # the rotation detaches the old conversation off the route
 
+    moving = {}  # admission id -> request id of the old FIFO, for the view's hold (``fence``)
+
     def rotate_and_move():
+        moving.update((row.admission_id, row.request_id) for row in store.admissions.list(session_id=source_id))
         entry = runner.session_store.reset_session(session_key)
         if entry is None:
             return None, None, []
@@ -1228,6 +1248,8 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
         if new is None:
             return result, None
         fresh = authority.sessions.setdefault(new.session_id, LiveSession(chat_source, session_key))
+        # A moved row the old view holds stays held: the store moved only a hold a Stop's write stored.
+        fresh.held_requests.update(moving[aid] for aid in result[2] if moving.get(aid) in source_held)
         await fresh.claim_gate.acquire()
         return result, fresh
 

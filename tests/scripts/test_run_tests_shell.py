@@ -20,7 +20,8 @@ def _cache_runner(tmp_path):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / relative, target)
-    shutil.copytree(source / "pm", root / "pm", ignore=shutil.ignore_patterns("__pycache__"))
+    for package in ("pm", "scripts/run_tests"):
+        shutil.copytree(source / package, root / package, ignore=shutil.ignore_patterns("__pycache__"))
     subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(root), "add", "scripts"], check=True, capture_output=True)
     return root

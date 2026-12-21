@@ -85,7 +85,7 @@ def test_pre_create_policy_sees_the_connected_board(kanban_home, monkeypatch):
 def test_pre_create_policy_cannot_be_a_shell_hook():
     from agent import shell_hooks
 
-    specs = shell_hooks._parse_hooks_block({"kanban_task_pre_create": [{"command": "/tmp/gate.sh"}]})
+    specs = shell_hooks.spec._parse_hooks_block({"kanban_task_pre_create": [{"command": "/tmp/gate.sh"}]})
     assert specs == []
 
 

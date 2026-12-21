@@ -50,8 +50,10 @@ The `gateway.log` contract remains exactly `received`, `agent_start` and
 `first_reply`, where `first_reply` means confirmed assistant text. Progress never
 ends that clock. Only JSONL receives `admitted`, `first_visible`, `final_delivery`,
 `no_reply`, `instrumentation_start` and `coverage`. Both outputs keep text-only
-`first_reply` semantics. `src/hermes/factory_kpis.py::reply_evidence`
-reads the JSONL contract and ignores unknown events.
+`first_reply` semantics. [The local reader](../gateway/reply_latency_report.py)
+groups deliveries by platform message ID. Inputs without an ID and intentional
+silence are traceable in the raw JSONL by `receipt_id`. The report excludes
+ID-less inputs and records no final delivery for silence.
 
 `gateway.log` also carries 1 `gateway_turn_timing` JSON line per human turn,
 emitted at final delivery or intentional silence. It names the turn by profile,

@@ -77,7 +77,8 @@ class GatewayGoalCommandsMixin:
         if result.prompt:
             self._enqueue_goal_turn(
                 event, result.prompt, label="command enqueue", kickoff=result.kickoff,
-                goal_session_id=mgr.session_id, goal_state=mgr.state,
+                goal_session_id=mgr.session_id,
+                goal_state=mgr.state,
             )
         return result.output
 
@@ -107,6 +108,8 @@ class GatewayGoalCommandsMixin:
         if (sink := active_sink()) is not None:
             sink.prompt = text
             if not kickoff:  # the resume as the user typed it (``/goal continue 30``)
+                from hermes_cli.goal_command import resume_token
+                sink.goal_resume = resume_token(goal_state, text)
                 sink.display = f"/goal {(event.get_command_args() or '').strip() or 'resume'}"
             return
         try:

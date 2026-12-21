@@ -157,7 +157,8 @@ async def test_reconnect_restore_gate_is_set_before_interrupted_note_delivery(tm
 
     release_note.set()
     await asyncio.wait_for(recovery, 10)
-    assert resumed.is_set()
+    # Fresh human input supersedes the empty resume, while the earlier follow-up keeps its place.
+    assert not resumed.is_set()
     assert [event.text for event in handled if not event.internal] == [
         "older spooled follow-up", "arrived during reconnect",
     ]

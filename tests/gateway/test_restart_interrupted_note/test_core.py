@@ -616,6 +616,7 @@ async def test_missed_s2_note_gets_one_shutdown_fallback_only_on_send_failure(
     runner.session_store = store
     runner._async_session_store = AsyncSessionStore(store)
     runner._s2_note_session_keys = {entry.session_key}
+    runner._snapshot_running_agents = lambda: []
     runner._running_agents = {}
     runner._shutdown_notification_target = AsyncMock(
         return_value=(source, "telegram", source.chat_id, source.thread_id, None),
@@ -1539,6 +1540,7 @@ def _post_delivery_turn_runner(store, source, entry):
     runner._run_in_executor_with_context = GatewayRunner._run_in_executor_with_context.__get__(runner)
     runner._get_executor = lambda: None
     runner.async_session_store = AsyncSessionStore(store)
+    runner._current_session_run_generation = lambda _key: 1
     runner._hmwa_resolve_session = AsyncMock(return_value=(source, entry, entry.session_key))
     runner._hmwa_prepare_turn = AsyncMock(
         return_value=(runner._PreparedTurn([], "", "message", True, None, None), []),
@@ -1741,6 +1743,7 @@ async def test_drain_completion_removes_s2_fallback_candidate(tmp_path, monkeypa
     runner.session_store = store
     runner._async_session_store = AsyncSessionStore(store)
     runner._s2_note_session_keys = {entry.session_key}
+    runner._snapshot_running_agents = lambda: []
     runner._running_agents = {}
     runner._active_api_run_count = lambda: 0
     runner._running_agent_count = lambda: 0
@@ -1856,6 +1859,7 @@ async def test_late_s2_note_cannot_follow_fallback_notice(tmp_path, monkeypatch)
     runner.async_session_store = AsyncSessionStore(store)
     runner.config = GatewayConfig(restart_resume_policy="continue")
     runner._s2_note_session_keys = {entry.session_key}
+    runner._snapshot_running_agents = lambda: []
     runner._running_agents = {}
     runner._active_api_run_count = lambda: 0
     runner._running_agent_count = lambda: 0
@@ -1925,6 +1929,7 @@ async def test_shutdown_cancelled_pre_send_note_gets_one_ordinary_fallback(tmp_p
     runner.session_store = store
     runner._async_session_store = AsyncSessionStore(store)
     runner._s2_note_session_keys = {entry.session_key}
+    runner._snapshot_running_agents = lambda: []
     runner._running_agents = {}
     target_started = asyncio.Event()
     target_released = asyncio.Event()

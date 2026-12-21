@@ -7,9 +7,13 @@ import logging
 import os
 import sqlite3
 import threading
+import uuid
 from typing import Any, Callable, Literal, Optional
 from pathlib import Path
 
+from agent.subagents import worker_ledger as worker_store
+from gateway import status as gateway_status
+from persistence import AuthorityRefusal
 from tools import delegation_resume
 
 
@@ -128,28 +132,10 @@ def _capture_routing_origin() -> dict[str, Any]:
         return {}
 
 
-def _persist_dispatch(record: dict[str, Any]) -> None:
-    """Insert a new record exactly once, in durable ``queued`` state.
-
-    This is intentionally not ``INSERT OR REPLACE``: replacing a row can erase
-    a terminal event written by a racing cancellation.  The caller holds
-    ``_records_lock`` while this commits, so cancellation cannot transition the
-    in-memory record until the row exists.
-    """
-    from agent.subagents.background import (
-        _DB_LOCK, _ROUTING_KEYS, _prune_durable_records, _transaction, json, os, time, worker_ledger,
-    )
-    if remote := worker_ledger():
-        return remote.dispatch(record)
-    now = time.time()
-    try:
-        from gateway.status import get_process_start_time
-        owner_started_at = get_process_start_time(os.getpid())
-    except Exception:
-        owner_started_at = None
+def _dispatch_task(record: dict[str, Any], now: float, routing_keys: tuple[str, ...]) -> dict[str, Any]:
     task_payload = {
         key: record.get(key)
-        for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes", "task_contexts", "task_routing", "task_transcripts", "route_chain", "cron_execution_id", "cron_job_id", "cron_job_name", "cron_deliver", "unit_id", *_ROUTING_KEYS)
+        for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch", "task_indexes", "task_contexts", "task_routing", "task_transcripts", "hide_transcript_paths", "route_chain", "cron_execution_id", "cron_job_id", "cron_job_name", "cron_deliver", "unit_id", *routing_keys)
         if key in record}
     if child_sessions := record.get("child_sessions"):
         task_payload["child_execution"] = {
@@ -160,12 +146,29 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
         task_payload["owner_cwd"] = os.getcwd()
     except OSError:
         pass
-    from tools.delegation_resume import (
-        RetryAdmissionError, link_replacement, replacement_admission_error,
+    task_payload["registration_id"] = record["_registration_id"] = uuid.uuid4().hex
+    return task_payload
+
+
+def _persist_dispatch(record: dict[str, Any], *siblings: dict[str, Any]) -> None:
+    """Register an entire split before submitting its first child, with one report slot per unit."""
+    from agent.subagents.background import (
+        _DB_LOCK, _ROUTING_KEYS, _prune_durable_records, _transaction, json, os, time, worker_ledger,
     )
+    if remote := worker_ledger():
+        return remote.dispatch(record, siblings)
+
+    from persistence.sqlite.authority.coordination import reserve_report_slot  # health: allow PLC0415 -- remote dispatch skips loading the local SQLite backend (43 ms cold)
+    now = time.time()
+    owner_started_at = gateway_status.get_process_start_time(os.getpid())
+    units = [(item, _dispatch_task(item, now, _ROUTING_KEYS)) for item in (record, *siblings)]
     with _DB_LOCK, _transaction(immediate=True) as conn:
-        admission_error = replacement_admission_error(conn, record, json.dumps(task_payload))
-        if admission_error is None:
+        reserve_report_slot(conn, [item["delegation_id"] for item, _ in units])
+        # Reject the whole split before inserting any sibling. Expiring the previous
+        # retry claim is itself a durable outcome and must commit on refusal.
+        admission_error = next((error for item, payload in units if (
+            error := delegation_resume.replacement_admission_error(conn, item, json.dumps(payload)))), None)
+        for record, task_payload in ([] if admission_error else units):
             changed = conn.execute("""INSERT INTO async_delegations
                    (delegation_id, origin_session, origin_ui_session_id,
                     parent_session_id, state, dispatched_at, updated_at,
@@ -177,15 +180,14 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
                  record.get("parent_session_id"), record["dispatched_at"], now, os.getpid(), owner_started_at,
                  json.dumps(task_payload), record.get("origin_session_id", ""), record["delegation_id"])).rowcount
             if changed != 1:
-                raise RuntimeError(f"async delegation {record['delegation_id']} already exists or was not inserted")
+                raise AuthorityRefusal("admission_conflict", field="delegation_id")
             # Only messaging gateway origins have a durable retry driver. CLI/TUI stay on main's path.
-            from tools.delegation_resume import gateway_retry_origin
-            retry_state = "armed" if gateway_retry_origin(record) else "none"
+            retry_state = "armed" if delegation_resume.gateway_retry_origin(record) else "none"
             conn.execute("UPDATE async_delegations SET retry_state=?, retry_root=?, retry_root_started_at=? "
                          "WHERE delegation_id=?", (retry_state, record["delegation_id"], record["dispatched_at"], record["delegation_id"]))
-            link_replacement(conn, record, json.dumps(task_payload))
+            delegation_resume.link_replacement(conn, record, json.dumps(task_payload))
     if admission_error:
-        raise RetryAdmissionError(admission_error)
+        raise delegation_resume.RetryAdmissionError(admission_error)
     try:
         _prune_durable_records()
     except Exception:
@@ -196,6 +198,8 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
 
 def _persist_transition(delegation_id: str, expected: str, new: str) -> int:
     """Conditionally persist one lifecycle transition and return rowcount."""
+    if worker_store.worker_ledger() is not None:
+        return 1
     from agent.subagents.background import _DB_LOCK, _LIFECYCLE_STATES, _transaction, time
     if expected not in _LIFECYCLE_STATES or new not in _LIFECYCLE_STATES:
         raise ValueError(f"invalid async delegation transition {expected!r} -> {new!r}")
@@ -214,6 +218,8 @@ def _persist_transition_group(delegation_ids: list[str], expected: str, new: str
     conditional update commits or SQLite rolls the whole group back.  The
     caller must not change any in-memory state until this returns successfully.
     """
+    if worker_store.worker_ledger() is not None:
+        return True
     from agent.subagents.background import _DB_LOCK, _LIFECYCLE_STATES, _transaction, time
     if expected not in _LIFECYCLE_STATES or new not in _LIFECYCLE_STATES:
         raise ValueError(f"invalid async delegation transition {expected!r} -> {new!r}")
@@ -277,7 +283,7 @@ def _prune_durable_records() -> None:
     require_ledger_owner()
     # The row a waiting child reports on is neither deleted nor counted against a cap: a silent unit is
     # 'delivered', the first kind the caps delete, and its one give-up failure is routed through that row.
-    from persistence.sqlite.authority.subagents import KEEP_WAITING_UNITS_SQL as keep
+    from persistence.sqlite.authority.subagents import KEEP_PROTECTED_ROUTES_SQL as keep  # health: allow PLC0415 -- only the local ledger owner loads the SQLite backend (43 ms cold)
     cutoff = time.time() - _DURABLE_RETENTION_SECONDS
     from tools.delegation_resume import classify_armed
     classify_armed()

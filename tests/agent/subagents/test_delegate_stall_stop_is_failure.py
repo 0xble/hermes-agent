@@ -7,7 +7,8 @@ reports the child as the timeout it is, and the async stall monitor stamps its s
 """
 import threading
 
-from tests.tools.test_async_delegation import _drain_for, _fast_stale_monitor
+from tests.tools.async_delegation_test_helpers import _drain_for
+from tests.tools.test_async_delegation import _fast_stale_monitor
 from tests.agent.subagents.test_delegate_stale_heartbeat_collect import _Child, _fast_watchdog, _parent
 from agent.subagents import background as ad
 from agent.subagents import spawn as delegate_tool

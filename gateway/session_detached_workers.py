@@ -1,26 +1,29 @@
 """Owner side of ``gateway.detached_workers``: managed-worker turns that survive a gateway restart.
 
-With ``gateway.managed_workers`` and ``gateway.detached_workers`` both true (POSIX only), a turn's
+With ``gateway.managed_workers`` and ``gateway.detached_workers`` both true on Linux or macOS, a turn's
 worker is told a private unix socket at bootstrap and the reservation writes a durable record of
-it (``RECORD_PREFIX`` + execution id in ``state_meta``, deleted when the execution goes terminal).
-The worker no longer dies with its owner's pipe (``agent/managed_worker_detach.py``); a stopping
-gateway hands its turns over instead of interrupting them (``stop_authority_turns``).
+it (``DETACHED_RECORD_PREFIX`` + execution id in ``state_meta``, retained through admission settlement).
+The worker outlives its owner's pipe (``agent/managed_worker_detach/channel.py``); a gateway stop a
+successor owner follows hands its turns over instead of interrupting them (``stop_authority_turns``).
 
-At boot, before ``recover_session_inputs`` turns every older-epoch ``started`` admission into
-``unknown``, ``spare_live_workers`` moves the executions whose recorded worker is still alive (same
-pid, kernel birth and user) and their admissions to the new epoch. ``resume_live_workers`` then
-runs each one as that session's drain: the claim is stamped as if just claimed, and
-``execute_managed`` reattaches over the socket (``reattach``) instead of spawning, so the rest of
+Native admission recovery transfers each opted-in live worker and its still-started admission to
+the new epoch together. After publication, each reservation takes over that session's drain:
+the claim is stamped as if just claimed, and resumes over the socket (``reattach``) without
+routing through new-turn ingress, so the rest of
 the turn's frames reach the same settlement path a never-interrupted turn takes. A record whose
-worker is gone, or that fails its handshake, keeps today's verdict: the admission is ``unknown``.
+worker is gone, or that fails its handshake, keeps the native verdict: the admission is ``unknown``.
+One whose liveness cannot be read, at boot or when its loss is settled, is held
+(``DETACHED_HOLD_PREFIX``): neither resumed nor resolvable
+until a re-check (``schedule_unverified_checks``, or the next start) proves the worker alive or gone.
 """
 import asyncio
 import contextlib
-import functools
-import json
+import errno
+import io
 import logging
 import os
 from pathlib import Path
+import secrets
 import socket
 import subprocess
 import sys
@@ -28,188 +31,313 @@ import tempfile
 import time
 
 from agent.managed_worker import encode_frame, outbox_dir, read_frame
-from gateway.session_contract import SessionRef
-from gateway.session_authority import admission_row
+from gateway.session_contract import DetachedHoldWindow, SessionRef
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.workers._runtime_workers import (
-    DETACHED_RECORD_PREFIX as RECORD_PREFIX, descendant_range, drop_detached_record)
+from persistence.workers.executions import UNVERIFIED_CHECK_OFFSETS_S
 
 logger = logging.getLogger(__name__)
 
 HANDSHAKE_SECONDS = 15
 _MAX_UNIX_PATH = 100  # sun_path is 104 bytes on macOS/BSD, 108 on Linux
+# Last fallback root for a listener directory, as in gateway.control_socket.
+_LAST_RESORT_ROOT = '/tmp'  # no-tmp: ok — AF_UNIX path limit needs the short root; the worker's own dir is 0700
 
 
 def detach_enabled(policy):
-    """The frozen session config opts in (with ``managed_workers``, which routed it here), on a host
-    whose kernel names a unix socket's peer (``_handshake``): elsewhere no owner could re-adopt the
-    worker, so it keeps dying with its owner."""
+    """The frozen session config opts in (with ``managed_workers``, which routed it here)."""
+    # Both ends need kernel peer identity: SO_PEERCRED or LOCAL_PEERPID/getpeereid.
+    if sys.platform != 'darwin' and not (sys.platform == 'linux' and hasattr(socket, 'SO_PEERCRED')):
+        return False
     gateway = policy.config().get('gateway', {})
-    return (_PEER_CREDENTIALS and isinstance(gateway, dict) and gateway.get('detached_workers') is True)
+    return isinstance(gateway, dict) and gateway.get('detached_workers') is True
 
 
-#: SO_PEERCRED (Linux) or LOCAL_PEERPID/getpeereid (macOS): ``socket_peer_pid``/``socket_peer_uid``.
-_PEER_CREDENTIALS = hasattr(socket, 'SO_PEERCRED') or sys.platform == 'darwin'
+def _fits(path):
+    return len(os.fsencode(path)) <= _MAX_UNIX_PATH  # the bytes bind() receives, not characters
+
+
+def _listener_roots():
+    """Short roots for a fallback listener, in order; one that cannot be resolved is skipped."""
+    from gateway.control_socket import _private_runtime_dir
+    try:
+        temp = tempfile.gettempdir()
+    except OSError:  # no usable temp directory at all (FileNotFoundError)
+        temp = None
+    return [str(root) for root in (_private_runtime_dir(), temp, _LAST_RESORT_ROOT) if root is not None]
 
 
 def socket_path(home, execution_id):
-    """The worker's private listener: in its 0700 outbox directory when that fits ``sun_path``,
-    else in a fresh 0700 ``mkdtemp`` directory (a long profile home)."""
+    """The worker's private listener: in its 0700 outbox directory when that fits ``sun_path``
+    (a short profile home), else ``hmw-<random>/w.sock`` under the first writable short root it
+    fits in, measured in bytes (the random name is not predictable by another user). That directory
+    is the worker's (``agent/managed_worker_detach/channel.py``): it creates it 0700 only while it waits for
+    a new owner and removes it once reattached or exiting, so a turn that never changes owner leaves
+    nothing behind. None when no root fits: the turn then
+    runs without a detached reservation."""
     direct = outbox_dir(home, execution_id) / 'control.sock'
-    if len(str(direct).encode()) <= _MAX_UNIX_PATH:
+    if _fits(direct):
         direct.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         return str(direct)
-    from gateway.control_socket import _private_runtime_dir
-    root = _private_runtime_dir() or Path(tempfile.gettempdir())
-    return str(Path(tempfile.mkdtemp(prefix='hmw-', dir=root)) / 'w.sock')
+    name = Path('hmw-' + secrets.token_hex(8), 'w.sock')
+    for root in _listener_roots():
+        path = Path(root) / name
+        if _fits(path) and os.access(root, os.W_OK | os.X_OK):
+            return str(path)
+    logger.warning('No directory is short enough for a detached worker listener; the turn runs undetached.')
+    return None
 
 
-def fence_stop(authority, execution_id, pid, birth):
-    """A Stop reached this worker: mark its record so no later owner re-adopts the turn (the Stop
-    itself lives only in this owner's memory, which a crash loses). An UPDATE, never an insert: a
-    record the terminal transition already dropped stays gone. A fence that cannot be written
-    ends the worker's group instead, so a later owner finds it dead rather than spares it."""
-    try:
-        authority_persistence(authority)._bound_store().holder()._execute_write(lambda conn: conn.execute(
-            "UPDATE state_meta SET value=json_set(value,'$.stopped',json('true')) WHERE key=?",
-            (RECORD_PREFIX + execution_id,)))
-    except Exception:  # health: allow BLE001 -- any failed fence write ends the worker instead
-        logger.warning('Could not record Stop for detached managed worker %s; ending it', execution_id,
-                       exc_info=True)
-        kill_recorded({'pid': pid, 'birth': birth})
-
-
-def _worker_alive(record):
+def _worker_alive(record, *, numeric_uid=False):
     import psutil
     from hermes_cli.process_identity import worker_birth
     try:
         proc = psutil.Process(record['pid'])
-        return (worker_birth(proc) == record['birth'] and proc.status() != psutil.STATUS_ZOMBIE
-                and proc.username() == psutil.Process().username())
+        if worker_birth(proc) != record['birth'] or proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        if numeric_uid:
+            # Do not invoke NSS (which may block on a remote lookup) in the retry loop.
+            return proc.uids().real == os.getuid()  # windows-footgun: ok — POSIX only (detach_enabled)
+        return proc.username() == psutil.Process().username()
     except psutil.Error:
         return False
 
 
-def _fenced(conn, execution_id):
-    row = conn.execute("SELECT json_extract(value,'$.stopped') FROM state_meta WHERE key=?",
-                       (RECORD_PREFIX + execution_id,)).fetchone()
-    return row is not None and row[0] == 1
+def _resume_row(persistence, admission):
+    """The claimed row as its drain built it: a grouped claim's head with its started siblings
+    (one generation, FIFO order) compiled in, never input queued behind them."""
+    from gateway.session_authority import admission_row
+    row = admission_row(admission)
+    siblings = [admission_row(r) for r in persistence.admissions.list(session_id=admission.target_session_id)
+                if r.admission_id != admission.admission_id and r.status == 'started'
+                and r.owner_epoch == admission.owner_epoch and r.generation == admission.generation]
+    if not siblings:
+        return row
+    from gateway.session_queue_batch import compile_claim
+    return dict(compile_claim(row, [row, *siblings]), batch_rows=siblings)
 
 
-def _record_shape(value):
-    """A detached record as ``write_detached_record`` wrote it, or None: a malformed row (a partial or
-    hand-edited ``state_meta`` value) is dropped, never a boot failure for every later owner."""
-    try:
-        record = json.loads(value)
-    except ValueError:
-        return None
-    if not isinstance(record, dict):
-        return None
-    if any(not isinstance(record.get(key), str) or not record[key]
-           for key in ('execution_id', 'session_id', 'admission_id', 'socket')):
-        return None
-    if type(record.get('pid')) is not int or type(record.get('generation')) is not int:
-        return None
-    if not isinstance(record.get('birth'), (int, float)) or isinstance(record.get('birth'), bool):
-        return None
-    return record
+def read_resume_slots(authority):
+    """Read startup candidates without publishing routes, starting a drain or recording loss."""
+    persistence = authority_persistence(authority)
+    slots = {}
+    for record in persistence.worker_executions.detached_reservations(epoch=authority.epoch):
+        admission = persistence.admissions.get(admission_id=record['admission_id'])
+        if (admission is None or admission.status != 'started'
+                or admission.owner_epoch != authority.epoch or admission.generation != record['generation']):
+            continue
+        row = _resume_row(persistence, admission)
+        if record.get('stop_generation') == row['generation']:
+            row['stop_generation'] = row['generation']  # a Stop its reservation or earlier hold carried
+        slots[row['target_session_id']] = (row, record)
+    return slots
 
 
-def cleanup_socket_dir(path):
-    """Remove a fallback socket's ``mkdtemp`` directory (``socket_path``) once no owner will
-    listen on it again. The outbox-directory socket's parent is the worker's outbox and stays."""
-    parent = Path(path).parent
-    if parent.name.startswith('hmw-'):
-        import shutil
-        shutil.rmtree(parent, ignore_errors=True)
-
-
-def spare_live_workers(authority, epoch):
-    """Boot fence, before ``recover_session_inputs``: move each live recorded worker's execution,
-    its delegated children and its still-started admission to ``epoch``; forget dead records. A
-    worker a Stop reached (``fence_stop``) is never spared: its group is ended and its admission
-    recovers ``unknown``. Returns the spared records."""
-    db = authority_persistence(authority)._bound_store().holder()
-    with db._read_ctx() as conn:
-        rows = conn.execute(
-            'SELECT key,value FROM state_meta WHERE key>=? AND key<?', (RECORD_PREFIX, RECORD_PREFIX[:-1] + '/')).fetchall()
-    records, malformed = [], []
-    for key, value in rows:
-        record = _record_shape(value)
-        if record is None:
-            malformed.append(key)
-            logger.warning('Dropping malformed detached managed-worker record %s', key)
-        else:
-            records.append(record)
-    if malformed:
-        db._execute_write(lambda conn: conn.executemany(
-            'DELETE FROM state_meta WHERE key=?', [(key,) for key in malformed]))
-    for record in records:
-        if record.get('stopped') is True:
-            kill_recorded(record)
-    alive = {record['execution_id']: record.get('stopped') is not True and _worker_alive(record)
-             for record in records}
-
-    def write(conn):
-        spared = []
-        for record in records:
-            execution_id = record['execution_id']
-            # A Stop fence the still-serving predecessor wrote after the read above still wins.
-            moved = alive[execution_id] and not _fenced(conn, execution_id) and conn.execute(
-                "UPDATE worker_executions SET owner_epoch=? WHERE execution_id=? AND generation=? "
-                "AND status IN ('registered','running')", (epoch, execution_id, record['generation'])).rowcount
-            admitted = moved and conn.execute(
-                "UPDATE session_admissions SET owner_epoch=? WHERE admission_id=? AND generation=? AND status='started'",
-                (epoch, record['admission_id'], record['generation'])).rowcount
-            if not admitted:
-                drop_detached_record(conn, execution_id)
-                if moved:  # its admission settled without it: recovery decides as before
-                    conn.execute("UPDATE worker_executions SET status='unknown' WHERE execution_id=?", (execution_id,))
-                continue
-            conn.execute("UPDATE worker_executions SET owner_epoch=? WHERE execution_id>=? AND execution_id<? "
-                         "AND status!='terminal'", (epoch, *descendant_range(execution_id)))
-            spared.append(record)
-        return spared
-    spared = db._execute_write(write)
-    # A live worker this owner will not run has no owner left: end it now rather than let it run
-    # its tools, every write refused, until its adopt grace runs out.
-    kept = {record['execution_id'] for record in spared}
-    for record in records:
-        if record['execution_id'] not in kept:
-            if alive[record['execution_id']]:
-                kill_recorded(record)
-            cleanup_socket_dir(record['socket'])
-    return spared
-
-
-async def resume_live_workers(authority, records):
-    """Run each spared turn as its session's drain (after ``recover_local_sessions``). A turn with
-    no restored session to run in is lost as before: ``unknown``, and its worker ended."""
+def start_reserved_resume_slots(authority):
+    """Transfer each reservation to its drain in the current event-loop turn."""
     from gateway.session_authority import _log_drain_failure
     from gateway.session_runtime_workers import persist_work_count
-    resumes = authority.detached_resumes = {}
-    for record in records:
-        store = authority_persistence(authority)
-        row = admission_row(await asyncio.to_thread(store.admissions.get, admission_id=record['admission_id']))
-        live = authority.sessions.get(row['target_session_id'])
-        if live is None or (live.task is not None and not live.task.done()):
-            logger.warning('Detached managed worker %s has no session to resume into', record['execution_id'])
-            await lose_recorded(authority, row, record)
+    if not authority.detached_resume_slots:
+        return
+    for sid, (row, record) in tuple(authority.detached_resume_slots.items()):
+        live = authority.sessions.get(sid)
+        if live is None:
             continue
-        resumes[record['admission_id']] = record
-        ref = SessionRef(authority.profile_id, row['target_session_id'])
-        live.task = asyncio.create_task(_resume(authority, ref, live, row))
+        if live.task is not None and not live.task.done():
+            # That drain ends without looking at the slot (a hold promoted while it ran): the slot
+            # is retried once it ends, through the same gate as a boot or hot-serve start.
+            live.task.add_done_callback(lambda _task: _retry_resume_slots(authority))
+            continue
+        ref = SessionRef(authority.profile_id, sid)
+        live.task = asyncio.create_task(_resume(authority, ref, live, row, record))
+        del authority.detached_resume_slots[sid]
         live.task.add_done_callback(_log_drain_failure)
         live.task.add_done_callback(lambda task: persist_work_count(authority, task))
 
 
-async def lose_recorded(authority, row, record):
-    """Today's verdict for a spared turn this owner cannot run: ``unknown``, worker group ended."""
-    from gateway.session_worker_reservation import lose_admission_worker
-    with contextlib.suppress(AuthorityRefusal):
-        await asyncio.to_thread(lose_admission_worker, authority, row, resume_scope(authority, record))
-    await asyncio.to_thread(kill_recorded, record)
+def _retry_resume_slots(authority):
+    from gateway.run_runtime import _start_detached_resumes
+    _start_detached_resumes(authority.runner, authority)
+
+
+def _owner_stopping(authority):
+    return authority.retiring or getattr(authority.runner, '_draining', False)
+
+
+def _wake_released(authority, session_id):
+    live = authority.sessions.get(session_id)
+    if live is not None and live.task is not None and not live.task.done():
+        # That drain may hold the refusal the released hold caused and pause without reading the
+        # wake (``_schedule`` only sets ``rescan``): wake the session again once it ends.
+        live.task.add_done_callback(
+            lambda _task: None if _owner_stopping(authority) else authority.wake_after_worker(session_id))
+    authority.wake_after_worker(session_id)
+
+
+def _unverified_check_due_times(hold):
+    first = float(hold['first_detected_at'])
+    deadline = float(hold['check_deadline_at'])
+    return tuple(min(first + offset, deadline) for offset in UNVERIFIED_CHECK_OFFSETS_S
+                 if first + offset <= deadline + 1e-6)
+
+
+async def _run_unverified_check_loop(authority, hold, *, manual=False):
+    """Single-flight bounded re-verification for one unverified hold. A verified live or gone worker
+    releases the hold; the deadline only stops the checks, it never releases the hold."""
+    execution_id = hold['execution_id']
+    persistence = authority_persistence(authority)
+    due_times = (time.time(),) if manual else _unverified_check_due_times(hold)
+    try:
+        for due in due_times:
+            if _owner_stopping(authority):
+                return
+            wait_s = due - time.time()
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+            if _owner_stopping(authority):
+                return
+            try:
+                verdict = await asyncio.to_thread(
+                    persistence.worker_executions.recheck_detached_hold,
+                    epoch=authority.epoch, execution_id=execution_id,
+                )
+            except AuthorityRefusal as exc:
+                logger.warning('Detached-worker hold recheck for %s refused: %s', execution_id, exc.reason)
+                return
+            # Retirement does not wait for this check: an owner that began stopping while it ran
+            # starts nothing, and what the check wrote stays durable for the next owner's boot.
+            if _owner_stopping(authority):
+                return
+            if verdict.status == 'alive' and verdict.reservation is not None:
+                admission = await asyncio.to_thread(
+                    persistence.admissions.get, admission_id=verdict.reservation['admission_id'],
+                )
+                if _owner_stopping(authority):
+                    return
+                if (admission is not None and admission.status == 'started'
+                        and admission.owner_epoch == authority.epoch
+                        and admission.generation == verdict.reservation['generation']):
+                    row = await asyncio.to_thread(_resume_row, persistence, admission)
+                    if _owner_stopping(authority):
+                        return
+                    if hold.get('stop_generation') == row['generation']:
+                        row['stop_generation'] = row['generation']
+                    authority.detached_resume_slots[row['target_session_id']] = (row, verdict.reservation)
+                    start_reserved_resume_slots(authority)
+                return verdict.status
+            if verdict.status == 'dead':
+                # The hold is gone and the turn is an ordinary lost one: the paused drain settles an
+                # automation turn and runs what was queued behind it, or shows a person's turn as lost.
+                sid = hold['target_session_id']
+                _wake_released(authority, sid)
+                # A person's turn stays unknown: there may be no subsequent admission change
+                # to tell attached viewers it is now safe to offer ordinary resolution.
+                if sid in authority.sessions:
+                    authority._publish_pending(SessionRef(authority.profile_id, sid))
+                return verdict.status
+            if verdict.status == 'missing':
+                return
+            if manual:
+                return verdict.status
+            if verdict.check_window_expired:
+                _warn_hold_outlived_checks(hold)
+                return verdict.status
+    finally:
+        authority._detached_hold_checks.pop(execution_id, None)
+
+
+def _warn_hold_outlived_checks(hold):
+    logger.warning('Session %s is held: its detached worker (pid %s) could not be verified alive or gone, so the '
+                   'turn and every message queued behind it wait and /discard is refused while it may still run. '
+                   'Do not stop an unverified process: pid %s may have been reused. Restore process inspection, '
+                   'then restart the gateway to recheck the worker.',
+                   hold['target_session_id'], hold['pid'], hold['pid'])
+
+
+def read_hold_slots(authority):
+    """The durable holds, not the transient slots consumed when check tasks start."""
+    persistence = authority_persistence(authority)
+    return {hold['execution_id']: hold for hold in persistence.worker_executions.detached_holds(epoch=authority.epoch)}
+
+
+def project_held_turns(holds, ref, rows):
+    """Every sibling can resolve the entire batch. Expose only its check window, not worker identity."""
+    for hold in holds.values():
+        if hold['target_session_id'] != ref.session_id:
+            continue
+        head = next((row for row in rows if row['admission_id'] == hold['admission_id']), None)
+        if head is None:
+            continue
+        first, deadline = hold['first_detected_at'], hold['check_deadline_at']
+        window = DetachedHoldWindow(first, deadline, max(0.0, deadline - max(first, time.time())))
+        for row in rows:
+            if (row['status'] == 'unknown' and row['owner_epoch'] == head['owner_epoch']
+                    and row['generation'] == hold['generation']):
+                row['detached_hold'] = window
+
+
+async def recheck_held_turn(connection, ref, params):
+    """Inspect an expired hold through the same single-flight path as the owner's final check."""
+    from gateway.session_queue_batch import unknown_group
+    authority = connection.authority
+    authority.authorize(connection.actor, ref, 'session:control')
+    admission_id, generation = params['admission_id'], params['execution_generation']
+    await authority.receipt(connection.actor, ref, admission_id)
+    group = await unknown_group(authority_persistence(authority), ref, admission_id, generation)
+    if not group:
+        raise AuthorityRefusal('stale_generation')
+    holds = await asyncio.to_thread(read_hold_slots, authority)
+    hold = next((h for h in holds.values() if h['target_session_id'] == ref.session_id
+                 and h['admission_id'] == group[0].admission_id and h['generation'] == generation), None)
+    if not hold or time.time() < hold['check_deadline_at']:
+        raise AuthorityRefusal('stale_generation')
+    execution_id = hold['execution_id']
+    task = authority._detached_hold_checks.get(execution_id)
+    if task is None:
+        task = asyncio.create_task(_run_unverified_check_loop(authority, hold, manual=True))
+        authority._detached_hold_checks[execution_id] = task
+        task.add_done_callback(_log_hold_check_failure)
+    # Closing the requesting tab must not strand a promoted reservation before reattachment.
+    status = await asyncio.shield(task)
+    if status is None:
+        raise AuthorityRefusal('stale_generation')
+    return {'status': status}
+
+
+def schedule_unverified_checks(authority):
+    """Start one bounded verification task per durable unverified hold (no overlap, no deadline reset)."""
+    holds, tasks = authority.detached_hold_slots, authority._detached_hold_checks
+    now = time.time()
+    for execution_id, hold in tuple(holds.items()):
+        existing = tasks.get(execution_id)
+        if existing is not None and not existing.done():
+            continue
+        if now >= float(hold['check_deadline_at']):
+            holds.pop(execution_id, None)
+            _warn_hold_outlived_checks(hold)
+            continue
+        task = asyncio.create_task(_run_unverified_check_loop(authority, hold))
+        tasks[execution_id] = task
+        holds.pop(execution_id, None)
+        task.add_done_callback(_log_hold_check_failure)
+
+
+def _log_hold_check_failure(task):
+    if not task.cancelled() and task.exception() is not None:
+        logger.error('Detached-worker hold check died; that hold is not re-checked again until the next '
+                     'gateway start', exc_info=task.exception())
+
+
+def fence_stop(authority, scope):
+    """Write before the first Stop frame. A successor will re-latch it for this generation only."""
+    try:
+        executions = authority_persistence(authority).worker_executions
+        if executions.record_reservation_stop(epoch=scope['epoch'], execution_id=scope['execution_id'],
+                                              generation=scope['generation']):
+            return
+    except Exception:  # health: allow BLE001 -- a failed write must not leave an unfenced worker
+        logger.warning('Could not persist Stop for detached worker %s', scope['execution_id'], exc_info=True)
+    kill_recorded(scope)
 
 
 def kill_recorded(record):
@@ -226,42 +354,13 @@ def kill_recorded(record):
             os.kill(record['pid'], signal.SIGKILL)  # windows-footgun: ok — POSIX only (detach_enabled)
 
 
-async def _resume(authority, ref, live, row):
+async def _resume(authority, ref, live, row, record):
+    # A Stop persisted on this generation: re-latch it so the adoption path sends it.
+    if row.pop('stop_generation', None) == row['generation']:
+        authority.pending_stops[ref.session_id] = row['generation']
     authority._stamp_claim(ref, live, row)
-    if await authority._run_claimed(ref, live, row):
+    if await authority._run_claimed(ref, live, row, resume=record):
         await authority._drain(ref)
-
-
-def take_resume(authority, row):
-    """The spared record ``execute_managed`` reattaches to for this claim, or None (spawn)."""
-    return getattr(authority, 'detached_resumes', {}).pop(row['admission_id'], None)
-
-
-def has_resume(authority, row):
-    """A spared worker is still waiting to resume this claim: its turn already started, so the
-    gates that decide whether to start one (a removed workspace, a refused command, no viewer)
-    do not re-decide it and settle the admission out from under the running worker."""
-    return row['admission_id'] in getattr(authority, 'detached_resumes', {})
-
-
-async def drop_unresumed(authority, row):
-    """Safety net at the settlement boundary: a claim that settled without consuming its spared
-    record (a route that never reaches ``execute_managed``) ends that worker instead of leaving
-    it running its tools, every write refused, into a settled session. The admission keeps the
-    verdict the settling route gave it; only the worker's execution is closed out."""
-    record = take_resume(authority, row)
-    if record is None:
-        return
-    await asyncio.to_thread(kill_recorded, record)
-    cleanup_socket_dir(record['socket'])
-
-    def write(conn):
-        conn.execute("UPDATE worker_executions SET status='terminal' WHERE execution_id=? AND status!='terminal'",
-                     (record['execution_id'],))
-        from persistence.sqlite.workers._runtime_workers import compact_terminal_receipts
-        compact_terminal_receipts(conn, record['execution_id'])
-
-    await asyncio.to_thread(authority_persistence(authority)._bound_store().holder()._execute_write, write)
 
 
 def resume_scope(authority, record):
@@ -284,7 +383,7 @@ class AdoptedProcess:
         from hermes_cli.process_identity import worker_birth
         try:
             proc = psutil.Process(self.pid)
-            return proc if worker_birth(proc) == self.birth and proc.status() != psutil.STATUS_ZOMBIE else None
+            return proc if worker_birth(proc) == self.birth else None
         except psutil.Error:
             return None
 
@@ -300,7 +399,7 @@ class AdoptedProcess:
             try:
                 proc.wait(timeout)
             except psutil.TimeoutExpired as exc:
-                raise subprocess.TimeoutExpired(str(self.pid), timeout) from exc
+                raise subprocess.TimeoutExpired(str(self.pid), timeout or 0.0) from exc
             except psutil.Error:
                 pass
         self.returncode = -1 if self.returncode is None else self.returncode
@@ -322,77 +421,140 @@ class AdoptedProcess:
         """Hand the worker to the next owner: end this side's writes; the worker reads EOF."""
         with contextlib.suppress(OSError):
             self.stdin.flush()
-        with contextlib.suppress(OSError, ValueError):
-            fd = os.dup(self.stdin.fileno())
-            try:
-                sock = socket.socket(fileno=fd)
-            except OSError:
-                os.close(fd)
-                raise
-            with sock:
-                sock.shutdown(socket.SHUT_WR)
+        with contextlib.suppress(OSError):
+            socket.socket(fileno=os.dup(self.stdin.fileno())).shutdown(socket.SHUT_WR)
 
 
-def _connect(path):
-    """The worker's listener. A worker handed off a moment ago binds it only once it reads its old
-    owner's EOF, so a missing or refusing socket is retried within ``HANDSHAKE_SECONDS``."""
-    deadline = time.monotonic() + HANDSHAKE_SECONDS
+def _wait_for_worker_retry(record, deadline):
+    if time.monotonic() >= deadline or not _worker_alive(record, numeric_uid=True):
+        return False
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    time.sleep(min(0.05, remaining))
+    return time.monotonic() < deadline
+
+
+def _connect_spared_worker(record, deadline):
+    """Wait only for the recorded live worker's listener, before any handshake."""
     while True:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(HANDSHAKE_SECONDS)
         try:
-            sock.connect(path)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('detached_worker_listener_timeout')
+            sock.settimeout(remaining)
+            sock.connect(record['socket'])
             return sock
-        except (FileNotFoundError, ConnectionRefusedError):
+        except BaseException as exc:
             sock.close()
-            if time.monotonic() >= deadline:
+            if not isinstance(exc, OSError) or exc.errno not in (errno.ENOENT, errno.ECONNREFUSED):
                 raise
-            time.sleep(0.05)  # health: allow HX013 -- bounded wait for the worker's own bind
+            if not _wait_for_worker_retry(record, deadline):
+                raise
+
+
+def _set_handshake_timeout(sock, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('detached_worker_handshake_timeout')
+    sock.settimeout(remaining)
+
+
+class _HandshakeReader(io.RawIOBase):
+    """Use the same deadline on every read, without buffering the next frame."""
+
+    def __init__(self, sock, deadline):
+        self._socket = sock
+        self._deadline = deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        _set_handshake_timeout(self._socket, self._deadline)
+        data = self._socket.recv(len(buffer))
+        buffer[:len(data)] = data
+        return len(data)
+
+
+def _handshake(record):
+    """Connect and authenticate the recorded worker, without confirming ownership."""
+    deadline = time.monotonic() + HANDSHAKE_SECONDS
+    expected = {k: record[k] for k in ('pid', 'birth', 'execution_id', 'generation')}
+    while True:
+        sock = _connect_spared_worker(record, deadline)
+        try:
+            from hermes_cli.gateway_runtime_discovery import socket_peer_pid, socket_peer_uid
+            # The hello alone cannot prove that this pid was not reused after recovery.
+            if (socket_peer_pid(sock) != record['pid']
+                    or socket_peer_uid(sock) != os.getuid()  # windows-footgun: ok — POSIX only (detach_enabled)
+                    or not _worker_alive(record, numeric_uid=True)):
+                raise AuthorityRefusal('permission_denied')
+            try:
+                # A retiring listener can drop a queued connection. Only retry if
+                # it closed before even the first byte, not after a partial hello.
+                _set_handshake_timeout(sock, deadline)
+                if not sock.recv(1, socket.MSG_PEEK):
+                    raise EOFError('managed_worker_pipe_closed')
+            except (EOFError, ConnectionResetError):
+                sock.close()
+                if not _wait_for_worker_retry(record, deadline):
+                    raise
+                continue
+            with _HandshakeReader(sock, deadline) as reader:
+                hello = read_frame(reader)
+            if hello != {'type': 'hello', **expected}:
+                raise AuthorityRefusal('permission_denied')
+            return sock, deadline
         except BaseException:
             sock.close()
             raise
 
 
-def _handshake(authority, record):
-    """Connect, check the listener is the recorded worker (kernel peer pid, then its hello), and
-    tell it this owner's epoch. Returns the connected socket."""
-    sock = _connect(record['socket'])
-    try:
-        from hermes_cli.gateway_runtime_discovery import socket_peer_pid, socket_peer_uid
-        # A platform without kernel peer credentials cannot prove the listener is the worker. The
-        # hello's birth is the peer's own claim, so the kernel's birth for the peer pid is re-read
-        # here: a process that reused the recorded pid after the boot fence is refused.
-        if (socket_peer_pid(sock) != record['pid']
-                or socket_peer_uid(sock) != os.getuid()  # windows-footgun: ok — POSIX only (detach_enabled)
-                or not _worker_alive(record)):
-            raise AuthorityRefusal('permission_denied')
-        # A Stop the predecessor fenced after this owner spared the record still wins.
-        with authority_persistence(authority)._bound_store().holder()._read_ctx() as conn:
-            if _fenced(conn, record['execution_id']):
-                raise AuthorityRefusal('managed_worker_stopped')
-        reader = sock.makefile('rb', buffering=0)  # unbuffered: nothing past the hello is consumed here
-        hello = read_frame(reader)
-        reader.close()
-        expected = {k: record[k] for k in ('pid', 'birth', 'execution_id', 'generation')}
-        if hello != {'type': 'hello', **expected}:
-            raise AuthorityRefusal('permission_denied')
-        sock.sendall(encode_frame({'type': 'reattached', 'epoch': authority.epoch}))
-        sock.settimeout(None)
-        return sock
-    except BaseException:
+async def _close_unclaimed_handshake(task):
+    # Cancellation of the consumer cannot cancel the blocking read. Join it before
+    # releasing ownership, so the worker is not left talking to an abandoned socket.
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+        except Exception:  # health: allow BLE001 -- preserve the caller's cancellation
+            break
+    if not task.cancelled() and task.exception() is None:
+        sock, _ = task.result()
         sock.close()
-        raise
 
 
 async def reattach(authority, ref, row, record, worker_class):
     """The ``ManagedWorker`` for a spared turn, registered for Stops like a spawned one."""
+    connection = asyncio.create_task(asyncio.to_thread(_handshake, record))
     try:
-        sock = await asyncio.to_thread(_handshake, authority, record)
+        try:
+            sock, deadline = await asyncio.shield(connection)
+        except asyncio.CancelledError:
+            await _close_unclaimed_handshake(connection)
+            raise
+        try:
+            sid = ref.session_id
+            if authority._managed_reattaching[sid] and authority.pending_stops.get(sid) != row['generation']:
+                sock.close()
+                return None
+            if time.monotonic() >= deadline:
+                raise TimeoutError('detached_worker_handshake_timeout')
+            # Confirm on the owner loop, with no suspension or blocking I/O between the
+            # hand-off check and publication. This is the first send on the fresh socket.
+            sock.setblocking(False)
+            sock.sendall(encode_frame({'type': 'reattached', 'epoch': authority.epoch}))
+            sock.setblocking(True)
+        except BaseException:
+            sock.close()
+            raise
     except (OSError, ValueError, EOFError) as exc:
         raise AuthorityRefusal('managed_worker_lost') from exc
     worker = worker_class(AdoptedProcess(sock, record))
     worker.worker, worker.detachable = (record['pid'], record['birth']), True
-    worker.on_stop = functools.partial(fence_stop, authority, record['execution_id'], record['pid'], record['birth'])
     workers = getattr(authority, '_managed_workers', None)
     if workers is None:
         workers = authority._managed_workers = {}

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 _UpdatePaths = Any
 _UpdateTarget = Any
 
+from agent.completion_notices.rendering import OPT_IN_WAKE_TYPES
 from agent.i18n import t
 from agent.retry_utils import jittered_backoff
 from gateway.config import Platform
@@ -27,6 +28,8 @@ from agent.notice_style import ContextNotice, notice_metadata
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
+from gateway.session_detached import follow_detached_pin
+from gateway.session_local_recovery import restore_completion_route
 from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
@@ -1623,8 +1626,6 @@ class GatewayNotificationsMixin(
         gateway route or a refused notice pinned to a permanently-gone session (``_watch_pin_gone``).
         Not transactional: a crash after acceptance can replay (at-least-once).
         """
-        from gateway.session_detached import follow_detached_pin
-        from gateway.session_local_recovery import restore_completion_route
         from gateway.wake import WakeNotAccepted, adapter_supports_push, admit_internal_event
         await restore_completion_route(self, str(evt.get("session_key") or ""))  # watch notices and heartbeats too
         if self._completion_held_by_stop(evt):
@@ -1809,7 +1810,7 @@ class GatewayNotificationsMixin(
                 from agent.completion_notices.rendering import should_surface_notification
                 if not should_surface_notification(evt):
                     continue
-                if self._load_background_notifications_mode() == "off":
+                if self._load_background_notifications_mode() == "off" and evt.get("type") not in OPT_IN_WAKE_TYPES:
                     continue
                 if evt.get("type") == "heartbeat":
                     from gateway.session_automation import deliver_heartbeat

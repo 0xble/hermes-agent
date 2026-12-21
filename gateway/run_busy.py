@@ -7,7 +7,7 @@ for GatewayRunner (mixin bound via the MRO).
 
 from __future__ import annotations
 from gateway.run_busy_delivery import _busy_accepted, _call_with_steer_delivery
-from gateway.run_busy_keys import _strip_slot, _tail_has_slot, _same_chat_key_slots
+from gateway.run_busy_keys import _tail_has_slot, same_chat_runs
 
 import logging
 from typing import TYPE_CHECKING
@@ -29,8 +29,6 @@ from gateway.response_filters import (
     is_passive_fyi_relay_event,
 )
 from gateway.session import SessionSource
-from gateway.session_identity import receiving_bridge_home
-from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
 
@@ -103,6 +101,28 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             # own; give it one so it survives like any queued turn.
             pending_event = self._carry_over_event(session_key, source, pending or "")
         self._requeue_event_at_front(session_key, pending_event, adapter)
+
+    def _followup_superseded(
+        self, session_key: Optional[str], run_generation: Optional[int], source: SessionSource,
+        pending_event: Optional[MessageEvent], pending: Optional[str],
+    ) -> bool:
+        """Has a /stop, /new or newer turn taken the session since this turn dequeued its follow-up?
+
+        Every await between the drain and the follow-up's start (first-reply delivery, media
+        preparation, pins, typing) lets the session move on. A superseded turn must not start or mark
+        durable the follow-up it holds; it settles it as the queue's new owner would. /stop and /new
+        discard queued human input but keep internal wakes, whose producer holds a receipt and never
+        retries (``_interrupt_and_clear_session``, #114456): a wake goes back to the FIFO head for
+        the current owner, anything else is dropped with the stopped conversation."""
+        if self._run_still_current_fn(session_key, run_generation)():  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return False
+        if pending_event is not None and pending_event.internal:
+            logger.info("Handing a dequeued wake back to %s: its turn was superseded before it started",
+                        session_key or "?")
+            self._requeue_at_depth_cap(session_key, source, pending_event, pending)
+        else:
+            logger.info("Discarding a follow-up dequeued by a superseded turn for %s", session_key or "?")
+        return True
 
     def _carry_over_event(self, session_key: str, source: SessionSource, text: str) -> MessageEvent:
         """A stand-alone event for input the running turn leaves over (a late /steer, interrupt text).
@@ -1225,7 +1245,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         from gateway.run import _AGENT_PENDING_SENTINEL
         # See #17775. A primary transport can route a turn into a secondary
         # profile, so authorize in the stamped transport scope.
-        if not self._is_user_authorized_for_source(event.source):
+        if not await self._authorize_source_prepared(event.source):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             logger.warning(
                 "Dropping message from unauthorized user in active session: "
                 "user=%s, platform=%s, session=%s", event.source.user_id,
@@ -1892,32 +1912,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         return t("gateway.busy.reject_loop")
 
     def _same_chat_runs(self, source: SessionSource, own_key: str) -> list[tuple[str, str, str]]:
-        """``(key, chat_type, tail)`` for every OTHER running turn in the caller's chat (``tail`` is
-        the key text after the chat id, ``""`` when the key ends there).
-
-        The namespace comes from ``own_key`` — the session store's own answer, so a named-profile
-        stop matches that profile's runs and never a literal. ``_snapshot_running_agents`` already
-        drops the pending sentinel (a session still being set up has no agent). Callers gate on
-        authorization; ``own_key`` is excluded. Both tiers share one call.
-        """
-        chat_id = str(getattr(source, "chat_id", None) or "")
-        if not chat_id:
-            return []
-        if source.chat_type == "dm" and source.platform == Platform.WHATSAPP:
-            # Match the same text build_session_key keyed: WhatsApp DM chat ids are canonicalised
-            # there, so a raw JID/LID alias would never line up with the stored key.
-            chat_id = canonical_whatsapp_identifier(chat_id, receiving_bridge_home(source)) or chat_id
-        namespace = ":".join(own_key.split(":", 2)[:2])
-        prefix = f"{namespace}:{source.platform.value}:"
-        scope_id = str(getattr(source, "scope_id", None) or "") or None
-        runs = []
-        for key in self._snapshot_running_agents():
-            if key == own_key:
-                continue
-            parsed = _same_chat_key_slots(key, prefix=prefix, chat_id=chat_id, scope_id=scope_id)
-            if parsed is not None:
-                runs.append((key, parsed[0], parsed[1]))
-        return runs
+        return same_chat_runs(source, own_key, self._snapshot_running_agents)
 
     def _sibling_thread_run_keys(
         self, source: SessionSource, runs: list[tuple[str, str, str]],

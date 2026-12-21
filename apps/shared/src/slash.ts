@@ -109,7 +109,8 @@ export interface SkillCommandDispatchResponse {
 }
 
 export interface SendCommandDispatchResponse {
-  moaToken?: string
+  moaToken?: string;
+  goalResume?: string
   /** Set for a skill-bundle send: see SkillCommandDispatchResponse.display. */
   display?: string
   /** Force the resulting prompt through the server's next-turn queue. */
@@ -159,6 +160,7 @@ export function parseCommandDispatch(raw: unknown): CommandDispatchResponse | nu
       return typeof row.message === 'string'
         ? {
             display: str(row.display),
+            ...(typeof row.goal_resume === 'string' && { goalResume: row.goal_resume }),
             message: row.message,
             notice: str(row.notice),
             ...(row.queued === true ? { queued: true } : {}),

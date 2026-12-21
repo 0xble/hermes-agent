@@ -62,12 +62,23 @@ class InMemoryStateMetaRepository:
             table[key] = new
         return result
 
+    def _latest_admission_seq(self) -> int:
+        from .._authority import authority_state
+        state = authority_state(self._backend, self._backend.scope)
+        with state.guarded():
+            return state.snapshot["meta"].get("admissions_seq", 0)
+
     def transaction(self, fn: Callable[[Any], Any]) -> Any:
         import copy
         table = state_meta_table(self._backend, self._backend.scope)
         staged = copy.deepcopy(table)
 
+        seq = self._latest_admission_seq()
+
         class _Cursor:
+            def latest_admission_seq(self):
+                return seq
+
             def get(self, key):
                 require_key(key)
                 return staged.get(key)
@@ -92,7 +103,12 @@ class InMemoryStateMetaRepository:
     def read(self, fn: Callable[[Any], Any]) -> Any:
         table = state_meta_table(self._backend, self._backend.scope)
 
+        seq = self._latest_admission_seq()
+
         class _ReadCursor:
+            def latest_admission_seq(self):
+                return seq
+
             def get(self, key):
                 require_key(key)
                 return table.get(key)
@@ -115,6 +131,17 @@ class InMemoryStateMetaRepository:
             return False
         table[key] = value
         return True
+
+    def set_at_admission_boundary(self, key: str, encode: Callable[[int], str], *, expected: str | None = None) -> bool:
+        from .._authority import authority_state
+
+        require_key(key)
+        state = authority_state(self._backend, self._backend.scope)
+        with state.guarded():
+            if expected is not None and self.get(key) != expected:
+                return False
+            self.set(key, encode(state.snapshot["meta"].get("admissions_seq", 0)))
+            return True
 
     def list_prefix(self, prefix: str) -> tuple[StateMetaEntry, ...]:
         scope = self._backend.scope

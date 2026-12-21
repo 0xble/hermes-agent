@@ -91,7 +91,7 @@ if False:
 import re
 
 from .method_ctx import bind_module
-from .resume import read_with_retry as _resume_read_with_retry
+from .resume import read_with_retry as _resume_read_with_retry, resume_with_prefix as _resume_with_prefix
 
 def _wait_agent(session: dict, rid: str, timeout: float = 30.0) -> dict | None:
     ready = session.get("agent_ready")
@@ -686,10 +686,7 @@ def _read_resume_transcript(persistence, stored_id: str, *, model_history_only: 
     except Exception:  # health: allow BLE001 -- the logger name is bound at install time (bind_module), so ruff cannot see that the traceback is logged here
         logger.debug("resume lineage guard failed; loading full lineage", exc_info=True)
     if prefix_fits:
-        resume = persistence.messages.read_resume_conversations(stored_id)
-        prefix = persistence.lineage.ancestor_display_prefix(stored_id)
-        return ([m.as_openai_message() for m in resume.model], [m.as_openai_message() for m in resume.display],
-                [m.as_openai_message() for m in prefix])
+        return _resume_with_prefix(persistence, stored_id)
     raw_history = [m.as_openai_message() for m in persistence.messages.read_conversation(stored_id, tip)]
     return raw_history, raw_history, []
 

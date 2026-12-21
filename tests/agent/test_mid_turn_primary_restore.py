@@ -842,6 +842,8 @@ def test_delegated_child_built_on_a_cooled_role_primary_adopts_a_leased_spare_an
         return MagicMock(api_key="spare-key", base_url=kw.get("explicit_base_url")), model
 
     with (
+        # A cold tool registry probes vision and video on other threads during construction.
+        patch("agent.auxiliary_client.resolve_vision_provider_client", return_value=(None, None, None)),
         patch("model_tools.get_tool_definitions", return_value=tool_defs),
         patch("model_tools.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),

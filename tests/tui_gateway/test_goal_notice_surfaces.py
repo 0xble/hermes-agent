@@ -1,4 +1,5 @@
 """Goal visibility must not stop TUI evaluation or continuation."""
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -17,7 +18,8 @@ def test_tui_goal_notice_policy_preserves_continuation(monkeypatch, enabled):
     monkeypatch.setattr(server, "_is_successful_goal_turn", lambda *args: True)
     monkeypatch.setattr(goals, "count_active_delegations", lambda *a, **k: 0)
     monkeypatch.setattr(goals, "gather_background_processes", lambda *a, **k: [])
-    manager = Mock()
+    manager = Mock(superseded=False)
+    manager.unless_replaced.return_value = nullcontext()
     manager.evaluate_after_turn.return_value = {
         "message": "Goal judged", "should_continue": True, "continuation_prompt": "Continue work",
     }

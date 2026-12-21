@@ -6,7 +6,8 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_coalesced_siblings_survive_lost_ack_and_owner_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize('defer', [False, True], ids=['reopened', 'unacknowledged'])
+async def test_coalesced_siblings_survive_lost_ack_and_owner_restart(tmp_path, monkeypatch, defer):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
@@ -43,13 +44,16 @@ async def test_coalesced_siblings_survive_lost_ack_and_owner_restart(tmp_path, m
         await settle_claims([('defer', did, claim) for _operation, did, claim in operations], **settle_kwargs)
 
     with monkeypatch.context() as lost_ack:
-        lost_ack.setattr(runner, '_settle_durable_claims', lose_completion_ack)
+        if defer:
+            lost_ack.setattr(runner, '_settle_durable_claims', lose_completion_ack)
         assert await runner._deliver_async_delegation_group(events) is True
     rows = authority.persistence.admissions.list(session_id=sid, pending_only=False)
     assert len(rows) == 2 and all(e['delegation_id'] in rows[-1].payload['text'] for e in events)
     for event in events:
         delegation_id = event['delegation_id']
-        assert delegation_id is not None
+        if not defer:
+            reopened = authority.persistence.coordination.reopen_admitted_completion(delegation_id=delegation_id)
+            assert reopened is not None and reopened.delegation_id == delegation_id
         record = delegation.get_durable_delegation(delegation_id)
         assert record is not None and record['delivery_state'] == 'pending'
     runner._completion_deliveries_delivered.clear()

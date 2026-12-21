@@ -73,15 +73,16 @@ def reserve_admission_worker(authority, *, admission_id, process, principal_id, 
     (``automation:<session key>``), never a ticket subject, so a claim bound to it refused every
     adopt and each bot DM or completion wake on a managed session ended interrupted (#144139).
 
-    ``detach_socket`` (``gateway.detached_workers``) records the worker in the same transaction,
-    so a restarted owner can find and re-adopt it (gateway/session_detached_workers.py).
+    ``detach_socket`` is an owner-created private listener path. The storage backend records it
+    in the same transaction as the reservation, without recording the bootstrap secret.
     """
     authority._require_admission_open()
     pid, birth = verify_worker_identity(process, hello)
+    detach = {} if detach_socket is None else {'detach_socket': detach_socket}
     return asdict(authority_persistence(authority).worker_executions.reserve_for_admission(
         epoch=authority.epoch, admission_id=admission_id, principal_id=principal_id,
         profile_id=authority.profile_id, pid=pid, birth=birth, secret=secrets.token_urlsafe(32),
-        owner=owner_rule(), worker_subject=worker_subject, detach_socket=detach_socket))
+        owner=owner_rule(), worker_subject=worker_subject, **detach))
 
 
 def lose_admission_worker(authority, row, scope):
@@ -92,4 +93,5 @@ def lose_admission_worker(authority, row, scope):
     """
     authority_persistence(authority).worker_executions.lose_reservation(
         epoch=scope['epoch'], admission_id=row['admission_id'], execution_id=scope['execution_id'],
-        generation=scope['generation'])
+        generation=scope['generation'], require_exit=scope.get('require_exit', False),
+        stop_generation=scope.get('stop_generation'))

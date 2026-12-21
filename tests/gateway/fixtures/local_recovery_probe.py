@@ -54,18 +54,21 @@ CHILD_ENV_KEYS = ('HERMES_TEST_ISOLATION', 'PATH', 'LANG', 'TZ', 'TMPDIR', 'HERM
                   'LOCALAPPDATA', 'APPDATA', 'PROGRAMDATA', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE')
 
 
-# Direct bootstrap probes also use child_env(), without entering daemon().
-# Keep their private socket directories alive until this per-file test process
-# exits, after its children have been joined. Never borrow a live runtime root.
+# A detached worker can open its listener after its first daemon has died.
+# Keep the private runtime roots until this file's children have all exited.
 _child_socket_dirs = ExitStack()
 atexit.register(_child_socket_dirs.close)
+
+
+def _child_socket_dir():
+    return _child_socket_dirs.enter_context(short_socket_dir('hermes-gw-' + 'x' * 16 + '.sock'))
 
 
 def child_env():
     # Keep the parent's hermetic dependency policy in real gateway children. Otherwise a
     # selected CI venv can install optional audio extras during a voice-routing RPC, while
     # a foreign developer/test interpreter refuses that sync and hides the escaped install.
-    runtime = _child_socket_dirs.enter_context(short_socket_dir('hermes-gw-' + 'x' * 16 + '.sock'))
+    runtime = _child_socket_dir()
     return hermes_child_env(CHILD_ENV_KEYS, TMPDIR=str(runtime), XDG_RUNTIME_DIR=str(runtime),
                             HERMES_DISABLE_LAZY_INSTALLS="1")
 
@@ -108,8 +111,8 @@ def daemon(root, home, env, *, barrier, fixture='local_recovery_daemon.py'):
     seed_offline_models_dev(env.get('HERMES_HOME', home))
     command = [sys.executable, str(root / 'tests/gateway/fixtures' / fixture)] if barrier else [sys.executable, '-m', 'gateway.run']
     # Not every daemon consumer builds its environment with child_env().
-    # Both entrypoints use the same bounded private socket-directory helper.
-    with short_socket_dir('hermes-gw-' + 'x' * 16 + '.sock') as runtime, (home / ('first.log' if barrier else 'restart.log')).open('w+') as log:
+    runtime = _child_socket_dir()
+    with (home / ('first.log' if barrier else 'restart.log')).open('w+') as log:
         # Callers may launch a CLI viewer alongside this daemon with the same
         # environment; keep its temporary writes inside the owned runtime too.
         env.update(TMPDIR=str(runtime), XDG_RUNTIME_DIR=str(runtime))

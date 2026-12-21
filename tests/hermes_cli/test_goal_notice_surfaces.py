@@ -68,7 +68,7 @@ def test_cli_barrier_lift_keeps_wake_and_cleanup(monkeypatch, enabled):
     manager.lifted_barrier_prompt.return_value = "Continue after wait"
     manager.is_waiting.return_value = False
     manager.session_id = "target"
-    manager.state = SimpleNamespace(waiting_since=123, created_at="instance", round=2)
+    manager.state = SimpleNamespace(goal="finish work", waiting_since=123, created_at="instance", round=2)
     client = cli_loops_mixin.CLILoopsMixin()
     client._get_goal_manager = lambda: manager
     client._pending_input = queue.Queue()

@@ -214,6 +214,10 @@ def test_claim_next_lists_and_claims_on_the_store_pool_while_default_is_saturate
             threads.append(("list", threading.current_thread().name))
             return [{"admission_id": "adm-1", "request_id": "req-1", "status": "queued", "payload": {"text": "x"}}]
 
+        def queue_hold(self, *, session_id):
+            threads.append(("hold", threading.current_thread().name))
+            return frozenset()
+
         def claim(self, **kwargs):
             threads.append(("claim", threading.current_thread().name))
             assert kwargs["head"] == "adm-1"
@@ -239,7 +243,7 @@ def test_claim_next_lists_and_claims_on_the_store_pool_while_default_is_saturate
     finally:
         store.executor.shutdown(wait=True)
     assert first["admission_id"] == row.admission_id == "adm-1" and stamped == [row]
-    assert [step for step, _ in threads] == ["list", "claim"]
+    assert [step for step, _ in threads] == ["list", "hold", "claim"]
     assert _on_store_pool([name for _, name in threads]), threads
 
 
@@ -349,6 +353,10 @@ def test_api_turn_reopens_on_the_store_pool_while_default_is_saturated():
             threads.append(("list", threading.current_thread().name))
             return [{"admission_id": "adm-1", "request_id": "req-1", "status": "queued", "payload": {"text": "x"}}]
 
+        def queue_hold(self, *, session_id):
+            threads.append(("queue_hold", threading.current_thread().name))
+            return frozenset()
+
         def claim(self, **kwargs):
             threads.append(("claim", threading.current_thread().name))  # claims nothing: the head moved
 
@@ -380,7 +388,7 @@ def test_api_turn_reopens_on_the_store_pool_while_default_is_saturated():
             asyncio.run(scenario())
     finally:
         store.executor.shutdown(wait=True)
-    assert [step for step, _ in threads] == ["list", "get", "reopen", "claim"], threads
+    assert [step for step, _ in threads] == ["list", "queue_hold", "get", "reopen", "claim"], threads
     assert _on_store_pool([name for _, name in threads]), threads
 
 
