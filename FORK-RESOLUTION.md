@@ -20,8 +20,9 @@ Use the published tag and its dependency versions, keeping the fork's document e
 platform markers. Preserve the Hindsight dependency constraint. The desktop release and
 language pack workflows stay in test fixtures. The fork does not publish those artifacts.
 Carry the source checks, package and launcher adaptations forward. Copy the split test runner
-package into both CI fixtures. Refresh the reflection inventory for the upstream module moves
-and keep the test guard isolated from real profiles.
+package into both CI fixtures. Model the config destination and use a marked scratch home for
+the macOS removal test. Refresh the reflection inventory for the upstream module moves and
+keep the test guard isolated from real profiles.
 
 - `MAINTENANCE.md` 9–12, 176, 623–624
 - `hermes_cli/inventory.py` 160
@@ -35,6 +36,7 @@ and keep the test guard isolated from real profiles.
 - `tests/fixtures/upstream_release_workflows/README.md` 1, 3
 - `tests/fixtures/upstream_release_workflows/desktop-release-linux.yml` 160, 176
 - `tests/hermes_cli/serve_handler_ledger.json` 10
+- `tests/hermes_cli/test_gateway_migrate_backends_host_writes.py` 518
 - `tests/hermes_cli/test_immutable_releases.py` 1580
 - `tests/hermes_cli/test_update_client_owned_fleet.py` 116, 118, 120, 123–125, 141
 - `uv.lock` 72, 77, 79, 328, 330, 453, 459, 461, 690, 692, 694, 699, 701, 703–729, 999, 1007, 1009–1013, 1054, 1066, 1068, 1404, 1412, 1414, 2036, 2050, 2052, 2216, 2221, 2223, 2228, 2233, 2239, 2241, 2340–2341, 2347, 2349, 2733–2735, 2789–2790, 3403, 3424, 3442, 3560, 3642, 3648, 3650, 3811–3812, 4142, 4147, 4149, 4367, 4383, 4385, 4434, 4440, 4452, 4454, 4484, 4491, 4507, 4509–4515, 5048, 5054–5101, 5124, 5127–5130, 5437, 5439, 5441, 5902, 5909, 5911, 5947, 5956, 5958, 5963, 5972, 5974, 6410, 6412, 6414, 6552, 6554, 8100, 8109, 8111–8140, 8292, 8298, 8300, 8510, 8512, 8514, 8955–8956, 9200, 9202, 9204, 9236, 9238, 9240–9281, 10061, 10065, 10127
@@ -42,7 +44,8 @@ and keep the test guard isolated from real profiles.
 ## Model routing, request context and retries
 
 Keep the fork's selected routes, provider cooldowns, preemption and bounded recovery across
-the release's request and error handling. Bind auxiliary requests and token counts to the
+the release's request and error handling. Check recovery against the suspend-aware clock and
+isolate manual accounts from host discovery. Bind auxiliary requests and token counts to the
 turn. Preserve the alias migration at step 58. At step 59, preserve chained voice for existing
 profiles before removing the deprecated voice default. Explicit voice selections survive.
 
@@ -72,7 +75,8 @@ keep original timestamps and preserve archived history. Fold display rows increm
 the same slot rules as a full pass. Distinct message IDs keep distinct slots even when text
 and timestamps match. Keep the bounded reader pool, WAL checks, pruning and indexed lookups.
 Move WAL file checks beside the other holder file helpers. Test edited and historical
-duplicate rows separately.
+duplicate rows separately. Save prepared summaries through the bounded session writer. Reject
+them in archive and prune patches.
 
 - `agent/conversation_compression.py` 1247, 3473
 - `agent/conversation_compression_archive.py` 97, 99–106, 108, 138
@@ -171,7 +175,8 @@ helpers. Respect the parent when a completion competes with an existing reply.
 
 ## Tools, shell hooks and process results
 
-Use the release's shell hook package and ordered batch publication. Keep the executor package,
+Use the release's shell hook package and ordered batch publication. Keep the TTY prompt
+exception scoped to the consent function in its new module. Keep the executor package,
 dispatch checks and result environment for spills. Deliver plugin notices with the next user
 input instead of modifying a tool response. Retain browser entry, embedded computer control
 and remote sessions alongside the released driver diagnostics. Preserve host and container
@@ -186,6 +191,7 @@ path mapping, skill mounts and process handoff routing.
 - `terminal_backends/credential_files.py` 437–438
 - `terminal_backends/docker.py` 747
 - `terminal_backends/process_registry_results.py` 302, 347
+- `tests/agent/test_agent_stdout_privacy_lint.py` 107
 - `tests/agent/test_run_agent_tool_execution.py` 10, 57–68, 75
 - `tests/agent/test_shell_hooks.py` 300, 308–309
 - `tests/agent/test_tool_dispatch_helpers.py` 190
@@ -228,7 +234,8 @@ recheck the sender, route, grouped input and Stop state before resolving a lost 
 the pause for ambiguous input. Keep restart loop prevention and delivery of a recovered answer
 without repeating the task. Track deferred authorization during startup. Carry queue holds,
 automation provenance and cancellation by input ID through the gateway, ACP and terminal
-clients.
+clients. Test the session generation, hold count, ACP session selection and restart counters
+that these paths use.
 
 - `acp_adapter/gateway_server.py` 92, 454, 671, 676–677, 899, 907–908
 - `apps/docs/content/en/developer-guide/gateway-internals.md` 147–155
@@ -274,12 +281,15 @@ clients.
 - `tests/contracts/_reference/authority/admissions_writes.py` 52, 266, 272
 - `tests/gateway/fixtures/shared_authority_recovery.py` 130–133, 136–140
 - `tests/gateway/test_automation_retry.py` 46, 52
+- `tests/gateway/test_drain_silent_recovery.py` 196, 220
 - `tests/gateway/test_exhaustion_replay_order.py` 145
 - `tests/gateway/test_provider_exhausted_automation.py` 466
+- `tests/gateway/test_relay_yields_to_person.py` 432
 - `tests/gateway/test_restart_loop_guard.py` 98
 - `tests/gateway/test_restart_resume_admission_identity.py` 30
 - `tests/gateway/test_restart_resume_policy.py` 149–151, 186
 - `tests/gateway/test_resume_queued_followup.py` 160
+- `tests/gateway/test_run_runtime_hot_serve_cleanup.py` 175, 182
 - `tests/gateway/test_startup_resume_admission.py` 55, 72, 95, 100
 - `tests/gateway/test_unknown_chat_settles.py` 36–39, 41, 89–90, 126–130
 - `tui_gateway/compute_host_bridge.py` 354
@@ -290,7 +300,8 @@ clients.
 Keep receipt timing tied to a confirmed delivery. Respect the original Slack destination and
 avoid replaying an interrupted fragment as a complete answer. Preserve the fork's visible
 progress and delivery controls when using the release's adapter, turn and notification paths.
-Keep the exposure of programmatic methods consistent with the handler inventory.
+Keep the exposure of programmatic methods consistent with the handler inventory. Exercise
+Telegram retirement with the active session generation.
 
 - `apps/docs/content/en/developer-guide/programmatic-integration.md` 103
 - `gateway/delivery_recovery.py` 134
@@ -309,12 +320,14 @@ Keep the exposure of programmatic methods consistent with the handler inventory.
 - `plugins/platforms/telegram/adapter.py` 6173, 6175–6177, 6185
 - `tests/gateway/test_post_turn_delivery_latency.py` 72
 - `tests/gateway/test_reply_latency_consumers.py` 1, 4, 7, 10, 18–30, 41, 63–64, 89–96, 99, 102, 121, 123, 127, 165, 210, 215, 230–231, 233, 236, 248–253
+- `tests/gateway/test_telegram_retire_finalize.py` 727, 750–751, 753–755, 757, 770
 - `tui_gateway/session_notifications.py` 848–849, 864–866
 
 ## Goals and recurring loops
 
 Carry the native wait, reply, loop and turn-origin data through the fork's goal controls.
-Preserve explicit waits, evidence checks, quiet wakes and Stop. Put the prompt constants in
+Preserve explicit waits, evidence checks, quiet wakes and Stop. Check that a user turn
+continues and an automatic recheck without new evidence backs off. Put the prompt constants in
 the prompt module. Compact the generator's scanned commit list while retaining its order,
 formatter rows, names and counts. The tests read the silence marker from its owner.
 

@@ -15,7 +15,7 @@ from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import END_REASON_COMPRESSION, NewSession, SessionLifecycleStatus, SessionLineageKind, TitleSource
 from persistence.core.errors import CompressionClosed, TurnLeaseLost
 from persistence.workers.sessions import RowAnnotation, WorkerActivity, WorkerAppendResult, WorkerBillingRoute, WorkerTitleResult
-from persistence.workers.vocabulary import PREPARED_SUMMARY_MODEL_CONFIG_KEY, SIDECAR_KEYS
+from persistence.workers.vocabulary import PREPARED_SUMMARY_MODEL_CONFIG_KEY, SESSION_SIDECAR_KEYS, SIDECAR_KEYS
 from tests.contracts._reference._authority import InjectedFailure, authority_state
 from tests.contracts._reference.workers.receipt import WRITE_FAILPOINT
 from tests.contracts.conftest import require_failpoints
@@ -449,7 +449,8 @@ def test_prepared_summary_sidecar_key_is_registered_and_lands(backend, scope_a) 
     invalid_params, the refusal stuck in the worker journal, and the turn ended as
     managed_worker_failed. The key must survive the write/read/clear round trip.
     """
-    assert PREPARED_SUMMARY_MODEL_CONFIG_KEY in SIDECAR_KEYS
+    assert PREPARED_SUMMARY_MODEL_CONFIG_KEY in SESSION_SIDECAR_KEYS
+    assert PREPARED_SUMMARY_MODEL_CONFIG_KEY not in SIDECAR_KEYS
     worker = _Worker(backend, scope_a)
     row = {"version": 1, "summary": "prepared", "input_hash": "h", "count": 3, "low_confidence": False}
     worker.patch_session_sidecars(patch={PREPARED_SUMMARY_MODEL_CONFIG_KEY: row})

@@ -429,7 +429,8 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
         if stop in ('before_photo', 'during_claim'):
             assert seen == ['seed']
             assert authority.sessions[ref.session_id].passed_head == ('', 0)
-            assert session_queue_hold.release(authority, ref)
+            stops = authority.sessions[ref.session_id].hold_stops
+            assert session_queue_hold.release(authority, ref, stops=stops)
             await authority._drain(ref)
         assert seen == (['seed', 'look'] if stop == 'cancel_held' else ['seed', 'look', 'first', 'second'])
         assert photos == [('43', route, ['image/png'], data)]
