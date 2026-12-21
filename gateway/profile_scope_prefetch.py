@@ -67,26 +67,27 @@ async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> t
     key = hermes_home_key(profile_home)
     with _LAST_LOCK:
         epoch = _LAST_EPOCH.get(key, 0)
-    retry_until = None
-    while True:
-        prepared = await asyncio.to_thread(
-            prepare_profile_runtime_scope, Path(profile_home), _load_profile_secret_scope, _profile_runtime_scope)
+
+    def read() -> tuple:
+        # Changes before this worker starts are already visible to the read.
+        before = scope_generation()
+        return before, prepare_profile_runtime_scope(
+            Path(profile_home), _load_profile_secret_scope, _profile_runtime_scope)
+
+    # Each profile's first contact can change the process-wide generation. Keep the
+    # immediate retry and at most 1 s of backoff. Count attempts because a busy
+    # event loop can take over a second just to resume a finished read.
+    for attempt in range(2 + 20):
+        if attempt >= 2:
+            await asyncio.sleep(0.05)
+        generation, prepared = await asyncio.to_thread(read)
         with _LAST_LOCK:
             if _LAST_EPOCH.get(key, 0) != epoch:
                 raise _ScopeInvalidatedError(f"profile scope for {profile_home} was invalidated during preparation")
             if scope_generation() == generation:
                 _LAST_PREPARED[key] = prepared
                 return (*prepared, generation)
-        # Generations are process-wide. Each profile's first contact can retire another
-        # profile's read. Retry once immediately, then let overlapping writes settle.
-        now = asyncio.get_running_loop().time()
-        if retry_until is None:
-            retry_until = now + 1.0
-        elif now >= retry_until:
-            raise _ScopeInvalidatedError(f"profile scope generation for {profile_home} changed during preparation")
-        else:
-            await asyncio.sleep(0.05)
-        generation = scope_generation()
+    raise _ScopeInvalidatedError(f"profile scope generation for {profile_home} changed during preparation")
 
 
 def _last_prepared(profile_home: Path) -> Optional[tuple]:

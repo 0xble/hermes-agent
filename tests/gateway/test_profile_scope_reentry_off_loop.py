@@ -90,14 +90,49 @@ async def _async_reenter(home: Path) -> str | None:
 
 
 @pytest.mark.asyncio
+async def test_queued_profile_read_starts_after_pending_writes(profile_home, monkeypatch):
+    """Changes before the worker starts belong to its read, even if every submission queues."""
+    from gateway import profile_scope_prefetch
+
+    submissions = 0
+
+    async def queued(func, *args):
+        nonlocal submissions
+        submissions += 1
+        (profile_home / ".env").write_text(f"PROBE_TOKEN=value-{submissions}\n", encoding="utf-8")
+        invalidate_env_file_cache(profile_home / ".env")
+        return await asyncio.to_thread(func, *args)
+
+    monkeypatch.setattr(profile_scope_prefetch, "asyncio", SimpleNamespace(
+        to_thread=queued, get_running_loop=asyncio.get_running_loop, sleep=asyncio.sleep,
+    ))
+    async with _async_profile_runtime_scope(profile_home):
+        assert get_secret("PROBE_TOKEN") == "value-1"
+    assert submissions == 1
+
+
+@pytest.mark.asyncio
 async def test_first_turn_survives_a_burst_of_profile_writes(profile_home, monkeypatch):
     """Other profiles' first contacts and this home's own changes can each retire a read."""
-    from gateway import run_profile_scope
+    from gateway import profile_scope_prefetch, run_profile_scope
     from hermes_cli.config import atomic_config_write
     from terminal_backends.terminal_scope import terminal_env
 
     prepare = run_profile_scope.prepare_profile_runtime_scope
     updates = iter(("config", "sibling-a", "sibling-b", "sibling-c", "env"))
+    # A busy loop can take over a second to resume after the worker finishes.
+    now = 0.0
+
+    async def slow_handoff(func, *args):
+        nonlocal now
+        result = await asyncio.to_thread(func, *args)
+        now += 1.1
+        return result
+
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(profile_scope_prefetch, "asyncio", SimpleNamespace(
+        to_thread=slow_handoff, get_running_loop=lambda: clock, sleep=asyncio.sleep,
+    ))
 
     def prepare_during_startup(*args):
         result = prepare(*args)
