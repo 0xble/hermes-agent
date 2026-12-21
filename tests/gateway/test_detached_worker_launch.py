@@ -337,7 +337,7 @@ def test_a_stop_without_a_successor_stops_a_detachable_worker(tmp_path):
                                     _managed_reattaching={'r': False})
         assert stop_authority_turns(authority) == 1
         assert child.wait(timeout=10) == 0
-        assert seen.read_bytes() == b'{"type":"stop"}\n'
+        assert seen.read_bytes() == b'{"type":"stop","source":"system"}\n'
         assert not worker.handed_off and not hasattr(live, 'handed_off_generation')
         assert authority._managed_reattaching == {'r': False}
     finally:
@@ -397,7 +397,7 @@ async def test_the_stop_entrypoint_decides_hand_off_or_stop_for_every_detachable
         handed_off = stop == 'whole_runtime'
         for sid, child in children.items():
             assert await asyncio.to_thread(child.wait, 10) == 0
-            assert (tmp_path / sid).read_bytes() == (b'' if handed_off else b'{"type":"stop"}\n'), sid
+            assert (tmp_path / sid).read_bytes() == (b'' if handed_off else b'{"type":"stop","source":"system"}\n'), sid
             assert workers[sid].handed_off is handed_off, sid
             assert getattr(lives[sid], 'handed_off_generation', None) == (3 if handed_off else None), sid
     finally:

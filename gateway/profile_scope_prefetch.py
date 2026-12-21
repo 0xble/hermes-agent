@@ -60,7 +60,9 @@ async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> t
     (#144883) unless the enclosing body already prepared it (and *fresh* is False)."""
     from gateway.run import _load_profile_secret_scope, _prepared_authorization_for, _profile_runtime_scope
     from gateway.run_profile_scope import prepare_profile_runtime_scope
-    for _attempt in range(2):
+    # A first-contact config write and the platform's env refresh can each retire a read.
+    # Allow a fresh read after both, but never serve a moving or explicitly invalidated scope.
+    for _attempt in range(3):
         generation = scope_generation()
         prepared = None if fresh else prepared_for(profile_home) or _prepared_authorization_for(profile_home)
         if prepared is not None:

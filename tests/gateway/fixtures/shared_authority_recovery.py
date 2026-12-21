@@ -118,7 +118,7 @@ async def recover_probe(runner, adapter, source, peer):
         task = authority.sessions[sid].task
         if task is not None:
             await asyncio.wait_for(task, 35)
-    notices = list(getattr(authority, 'pause_announcements', {}).values())
+    notices = list(getattr(authority, 'lost_turn_notices', ()))
     if notices:
         await asyncio.wait_for(asyncio.gather(*notices, return_exceptions=True), 35)
     safe = rows(authority, safe_sid)

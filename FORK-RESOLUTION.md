@@ -19,7 +19,8 @@ in the comparison.
 Use the published tag and its dependency versions, keeping the fork's document extras and
 platform markers. Preserve the Hindsight dependency constraint. The desktop release and
 language pack workflows stay in test fixtures. The fork does not publish those artifacts.
-Carry the source checks, package and launcher adaptations forward. Copy the split test runner
+Carry the source checks, package and launcher adaptations forward. Exclude the generated CI
+interpreter from source walks. Keep explicit path checks intact. Copy the split test runner
 package into the CI scratch checkouts and the shell runner's cache fixture. Model the config
 destination and use a marked scratch home for the macOS removal test. Refresh the reflection
 inventory for the upstream module moves and keep the test guard isolated from real profiles.
@@ -109,7 +110,8 @@ Adopt the upstream reservation, handoff and replay paths and the split detach pa
 macOS peer checks, process birth checks, bounded reattachment and a durable Stop tied to the
 reservation. A handed-off owner refuses further controls. Keep reading the original pipe after
 the finish acknowledgement until the result is durable or a successor takes over. Verify a
-child inherits the Stop reader using a real parent store. Use the release's 64 MiB receipt
+child inherits the Stop reader using a real parent store. Keep the test worker’s private
+socket directory through reattachment to the next daemon. Use the release's 64 MiB receipt
 limit and a bounded journal and transport. Drop the staged writer and the 1,000-row refusal.
 Keep the consumer for older staged receipts. Optional archive refusal must leave mandatory
 writes usable. See [worker handoff](maintenance/managed-worker-restart-survival.md) and
@@ -140,6 +142,7 @@ writes usable. See [worker handoff](maintenance/managed-worker-restart-survival.
 - `tests/agent/test_worker_persist_answer_retry.py` 399–406
 - `tests/agent/test_worker_prune_capacity.py` 16
 - `tests/contracts/_reference/workers/sessions.py` 34
+- `tests/gateway/fixtures/local_recovery_probe.py` 57–59, 68, 111–112
 - `tests/gateway/test_managed_worker_detach_survival.py` 26, 117, 171, 174, 181, 201, 203–204, 219, 222, 224–226, 228–229
 - `tests/persistence_sqlite/core/test_detached_worker_readopt.py` 57, 59, 119–121, 123, 126, 138, 147–150, 154, 163–167, 171, 177, 180–185, 187–190, 192–193, 201–203, 206, 208–209, 211–213, 215, 218–221, 249, 251, 256, 287–291, 293, 295, 301, 306, 309–313, 315–316, 338, 352, 363–364, 392–397, 406–414, 416–425, 430, 437, 439, 447, 460, 463–465, 471–473, 475–492, 495
 - `tests/persistence_sqlite/core/test_runtime_worker_compression_staging.py` 1, 15, 28, 32, 41, 54, 61, 71, 75, 117, 239–241, 244–246, 249, 252–254, 257, 262–264, 285–286, 288–289, 294–309, 311, 315–316, 318, 322–340
@@ -235,10 +238,12 @@ release unstarted manual claims without overwriting a newer job.
 Use native admission recovery and the owner settlement transaction. For opt-in chat recovery,
 recheck the sender, route, grouped input and Stop state before resolving a lost turn. Preserve
 the pause for ambiguous input. Keep restart loop prevention and delivery of a recovered answer
-without repeating the task. Track deferred authorization during startup. Carry queue holds,
-automation provenance and cancellation by input ID through the gateway, ACP and terminal
-clients. Test the session generation, hold count, ACP session selection and restart counters
-that these paths use.
+without repeating the task. Exercise opt-in recovery with one lost-turn notice to the original
+chat and no pause. Track deferred authorization during startup. Allow a fresh profile read
+after consecutive config and environment changes. Reject stale reads and explicit
+invalidations. Carry queue holds, automation provenance and cancellation by input ID through
+the gateway, ACP and terminal clients. Test the session generation, hold count, ACP session
+selection and restart counters that these paths use.
 
 - `acp_adapter/gateway_server.py` 92, 454, 671, 676–677, 899, 907–908
 - `apps/docs/content/en/developer-guide/gateway-internals.md` 147–155
@@ -282,7 +287,8 @@ that these paths use.
 - `persistence/sqlite/authority/admissions.py` 82–83, 88–89, 198, 202–203
 - `tests/contracts/_reference/authority/admissions_admit.py` 76–77
 - `tests/contracts/_reference/authority/admissions_writes.py` 52, 266, 272
-- `tests/gateway/fixtures/shared_authority_recovery.py` 130–133, 136–140
+- `tests/gateway/fixtures/native_ingress_media_peer.py` 149, 170–172
+- `tests/gateway/fixtures/shared_authority_recovery.py` 117, 130–133, 136–140
 - `tests/gateway/test_automation_retry.py` 46, 52
 - `tests/gateway/test_drain_silent_recovery.py` 196, 220
 - `tests/gateway/test_exhaustion_replay_order.py` 145

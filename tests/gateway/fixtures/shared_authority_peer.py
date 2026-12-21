@@ -259,7 +259,8 @@ if __name__ == "__main__":
     Path(os.environ["HERMES_HOME"], "config.yaml").write_text(
         f"model:\n  default: local-wire-stub\n  provider: custom\n  base_url: {base_url}\n"
         f"auxiliary:\n  title_generation:\n    enabled: false\nterminal:\n  cwd: {os.environ['HERMES_HOME']}\n"
-        # The durable-FIFO proof needs queue semantics; interrupt mode redirects the running turn.
+        # Exercise the queue behind a lost turn with automatic chat settlement enabled.
+        "gateway:\n  auto_discard_lost_chat_turns: true\n"
         "display:\n  busy_input_mode: queue\n")
     status = 0
     try:

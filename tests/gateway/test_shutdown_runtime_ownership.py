@@ -23,6 +23,7 @@ def test_exit_state_keeps_runtime_reserved_until_final_cleanup(tmp_path, monkeyp
     runner = SimpleNamespace(
         _restart_requested=False, _exit_reason=None, _restart_command_source=None,
         _restart_via_service=False, _restart_detached=False, _draining=True,
+        _stuck_loop_counts_path=lambda: home / run.GatewayRunner._STUCK_LOOP_FILE,
         _update_runtime_status=lambda *args: states.append(args),
     )
     ctx = SimpleNamespace(timed_out=timed_out, active_agents={}, stuck_strikes={}, elapsed=lambda: 0)

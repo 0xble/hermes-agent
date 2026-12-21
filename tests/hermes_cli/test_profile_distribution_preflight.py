@@ -148,6 +148,8 @@ def test_long_regular_filename_updates(profile_env, tmp_path):
 def test_cron_preserves_live_owner_and_directory_modes(profile_env, tmp_path, monkeypatch):
     from cron import jobs
 
+    # Assert the private directory policy even on a CI container's shared volume.
+    monkeypatch.setenv("HERMES_HOME_MODE", "0700")
     src = _dist_source(tmp_path, [])
     _jobs(src, prompt="old")
     target = dist.install_distribution(str(src)).target_dir

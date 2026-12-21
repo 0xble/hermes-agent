@@ -360,6 +360,16 @@ def test_every_table_a_fresh_store_creates_is_in_the_scanned_set(tmp_path):
     assert missing == set(), f"add {sorted(missing)} to _RUNTIME_TABLES; see {guard._STORAGE_DOC}"
 
 
+def test_ci_interpreter_is_not_project_source(tmp_path):
+    bundled = ".ci/pm-home/tools/python/lib/sqlite3/dump.py"
+    project = "scripts/dump.py"
+    code = "import persistence.sqlite\n" + _SESSIONS_ON_A_PASSED_CONNECTION
+    _write(tmp_path, {bundled: code, project: code})
+    for scan in (guard.find_backend_imports, guard.find_state_db_access):
+        assert {item[0] for item in scan(tmp_path)} == {project}
+        assert {item[0] for item in scan(tmp_path, paths=[bundled])} == {bundled}
+
+
 def test_the_repository_offenders_are_found_and_listed():
     found = {rel for rel, _, _ in guard.find_state_db_access(REPO)}
     listed, errors = guard.load_state_db_allowlist(REPO)

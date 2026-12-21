@@ -1686,3 +1686,15 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   messages, merged and resumed person turns, and a loop tick steered by a person during setup.
 - Upstream-origin: upstream `run_turn_setup_guard.py` (PR #153667) has the same bot-only check
   at `9a8f5e4f4c97`. Retire when upstream gates the notice on human origin.
+
+## First message during concurrent profile startup
+
+The first-contact config write and a platform environment refresh can each
+invalidate a separate read in `gateway/profile_scope_prefetch.py`. Upstream
+at `a6a705983d77` stops after 2 reads, so the first message can lose its reply.
+Allow a third read to pick up both changes. An explicit invalidation still
+aborts immediately, and continuous changes still fail without binding stale data.
+
+Guards are `tests/gateway/test_profile_scope_reentry_off_loop.py` and
+`tests/e2e/core/chaos/test_gateway_multiprofile_loop_io.py`. Retire this
+`release-defects` patch when upstream handles both refreshes on the first turn.

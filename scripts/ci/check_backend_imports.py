@@ -116,6 +116,17 @@ def _scan_backend_import_file(
     return [(rel, line) for line in backend_import_lines(source, tree=tree)]
 
 
+def _source_paths(root: Path) -> Iterable[str]:
+    """Walk project Python files. CI installs a full interpreter under its generated PM home."""
+    tools = root / ".ci" / "pm-home" / "tools"
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(directory)
+        dirnames[:] = sorted(name for name in dirnames if name not in _SKIP_DIRS and base / name != tools)
+        for name in sorted(filenames):
+            if name.endswith(".py"):
+                yield (base / name).relative_to(root).as_posix()
+
+
 def find_backend_imports(
     root: Path, *, paths: Iterable[str] | None = None, read_text=None, parse_ast=None
 ) -> list[tuple[str, int]]:
@@ -134,16 +145,10 @@ def find_backend_imports(
             if path.is_file():
                 offenders.extend(_scan_backend_import_file(raw, path, read_text=read_text, parse_ast=parse_ast))
         return offenders
-    for directory, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(name for name in dirnames if name not in _SKIP_DIRS)
-        for name in sorted(filenames):
-            if not name.endswith(".py"):
-                continue
-            path = Path(directory) / name
-            rel = path.relative_to(root).as_posix()
-            if rel.startswith(_OWNERS) or rel in _ALLOWED:
-                continue
-            offenders.extend(_scan_backend_import_file(rel, path, read_text=read_text, parse_ast=parse_ast))
+    for rel in _source_paths(root):
+        if rel.startswith(_OWNERS) or rel in _ALLOWED:
+            continue
+        offenders.extend(_scan_backend_import_file(rel, root / rel, read_text=read_text, parse_ast=parse_ast))
     return offenders
 
 
@@ -447,10 +452,7 @@ def find_state_db_access(
     if paths is not None:
         rels = sorted({p.replace("\\", "/") for p in paths})
     else:
-        rels = []
-        for directory, dirnames, filenames in os.walk(root, followlinks=False):
-            dirnames[:] = sorted(name for name in dirnames if name not in _SKIP_DIRS)
-            rels.extend((Path(directory) / name).relative_to(root).as_posix() for name in sorted(filenames))
+        rels = _source_paths(root)
     found = []
     for rel in rels:
         path = root / rel

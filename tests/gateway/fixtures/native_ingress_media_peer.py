@@ -152,7 +152,7 @@ async def probe(mode, peer):
         task = authority.sessions[sid].task
         if task:
             await asyncio.wait_for(task, 35)
-        notices = list(getattr(authority, 'pause_announcements', {}).values())
+        notices = list(getattr(authority, 'lost_turn_notices', ()))
         if notices:
             await asyncio.wait_for(asyncio.gather(*notices, return_exceptions=True), 35)
         after = rows(sid)
@@ -173,9 +173,11 @@ async def probe(mode, peer):
             delivery = next(d for d in adapter.deliveries if 'LOCAL_ACK' in d['content'])
             assert delivery['chat_id'] == source.chat_id and delivery['reply_to'] == 'media-1', delivery
             assert delivery['metadata']['thread_id'] == 'topic-7', delivery
-            # The lost turn's chat is told once, by the boot that fenced it (restart-pause-notice).
-            paused = [d['chat_id'] for d in adapter.deliveries if 'This conversation is paused' in d['content']]
-            assert paused == ['unknown-media'], adapter.deliveries
+            # The boot that settled the lost turn tells only its chat, exactly once.
+            from agent.turn_failure_copy import LOST_CHAT_TURN_NOTICE
+            notified = [d['chat_id'] for d in adapter.deliveries if LOST_CHAT_TURN_NOTICE in d['content']]
+            assert notified == ['unknown-media'], adapter.deliveries
+            assert not any('This conversation is paused' in d['content'] for d in adapter.deliveries)
         else:
             assert not peer.requests and not adapter.deliveries
         (state / 'recovered.json').write_text(json.dumps(dict(model_calls=len(peer.requests),
@@ -281,6 +283,7 @@ if __name__ == '__main__':
     os.environ.update(OPENAI_API_KEY='explicit-loopback-fixture', OPENAI_BASE_URL=base_url,
                       TELEGRAM_ALLOWED_USERS='fixture-user')
     Path(os.environ['HERMES_HOME'], 'config.yaml').write_text(
+        'gateway:\n  auto_discard_lost_chat_turns: true\n'
         f'model:\n  default: local-wire-stub\n  provider: custom\n  base_url: {base_url}\n'
         f'auxiliary:\n  title_generation:\n    enabled: false\nterminal:\n  cwd: {os.environ["HERMES_HOME"]}\n')
     status = 0
