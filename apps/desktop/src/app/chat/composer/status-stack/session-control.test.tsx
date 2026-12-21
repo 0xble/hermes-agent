@@ -156,7 +156,12 @@ describe('ComposerStatusStack session-control UI', () => {
   })
 
   it('paints resumed state instead of the historical blocked verdict', () => {
-    const blocked = sampleGoal({ status: 'paused', last_verdict: 'blocked', turns_used: 1 })
+    const blocked = sampleGoal({
+      status: 'paused',
+      last_verdict: 'blocked',
+      paused_reason: 'judged unachievable: needs a key',
+      turns_used: 1
+    })
     $sessionControlBySession.set({ [SID]: mockEntry({ snapshot: sampleSnapshot({ goal: blocked }) }) })
     renderStack()
     expect(screen.getByText(/Goal blocked/)).toBeTruthy()

@@ -67,7 +67,8 @@ export function goalLine(goal: GoalSnapshot | null): GoalLine | null {
     }
 
     // Nothing else restarts this pause: the way out leads, ahead of a long (truncated) judge reason.
-    const reason = pausedReason ? `${pausedReason} · ` : ''
+    // A manual pause already has a label. Repeating its internal reason hides the turn counter on narrow terminals.
+    const reason = pausedReason && pausedReason !== 'user-paused' ? `${pausedReason} · ` : ''
     const hint = pausedReason.startsWith(BUDGET_PAUSE_PREFIX) ? `/goal continue for ${goal.max_turns} more turns` : GOAL_RESUME_HINT
 
     return { detail: `${hint} · ${reason}${turns}`, glyph: '⏸', label: 'goal paused', title: goal.title }
