@@ -159,7 +159,7 @@ describe('ComposerStatusStack session-control UI', () => {
     const blocked = sampleGoal({
       status: 'paused',
       last_verdict: 'blocked',
-      paused_reason: 'judged unachievable: needs a key',
+      paused_reason: 'judge blocked: no viable path',
       turns_used: 1
     })
     $sessionControlBySession.set({ [SID]: mockEntry({ snapshot: sampleSnapshot({ goal: blocked }) }) })
@@ -514,6 +514,12 @@ describe('ComposerStatusStack session-control UI', () => {
     ['done after a block', { last_verdict: 'blocked', status: 'done' }, 'Goal done', 'text-muted-foreground/70'],
     [
       'paused by a blocked verdict',
+      { last_verdict: 'blocked', paused_reason: 'judge blocked: no viable path', status: 'paused' },
+      'Goal blocked',
+      'text-ds-danger'
+    ],
+    [
+      'paused by an older blocked verdict',
       { last_verdict: 'blocked', paused_reason: 'judged unachievable: needs a key', status: 'paused' },
       'Goal blocked',
       'text-ds-danger'

@@ -414,8 +414,9 @@ tests/hermes_cli/test_goals.py, tests/gateway/test_goal_verdict_send.py,
 tests/hermes_cli/test_blocked_goal_turn_admission.py, tests/tui_gateway/test_goal_command.py,
 and tests/tui_gateway/test_tui_gateway_queue_on_busy.py. Also cover the existing
 goal dispatch, wait, restart, budget, notice, and quality-gate regression suites.
-Desktop: the session-control.test.tsx UI suite. Start the resume test with a
-judge's blocked pause. A prior verdict alone can also occur on a manual pause.
+Desktop: the session-control.test.tsx UI suite. Display a blocked goal for the
+same current and legacy pause reasons the goal manager recognizes. A prior
+verdict alone can also occur on a manual pause.
 
 Terminal: goalBar.test.tsx renders the resume command and unlimited turn
 counter together at 58 columns. The manual pause label covers the internal

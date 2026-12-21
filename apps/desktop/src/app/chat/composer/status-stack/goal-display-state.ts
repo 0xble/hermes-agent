@@ -2,8 +2,8 @@ import type { SessionControlGoal } from '@/store/session-control'
 
 export type GoalDisplayState = 'active' | 'blocked' | 'done' | 'needsYou' | 'paused' | 'waiting'
 
-// `hermes_cli/goals/manager.py::UNACHIEVABLE_PAUSE_PREFIX` / `NEEDS_USER_PAUSE_PREFIX`: the judge's own pauses.
-const JUDGE_BLOCKED_PAUSE_PREFIX = 'judged unachievable'
+// Match the current and legacy block reasons that GoalManager.resume accepts.
+const JUDGE_BLOCKED_PAUSE_PREFIXES = ['judge blocked: ', 'judged unachievable: ']
 const NEEDS_USER_PAUSE_PREFIX = 'waiting on you:'
 // `hermes_cli/goals/manager.py::BUDGET_PAUSE_PREFIX`: the goal used every turn of its round.
 const BUDGET_PAUSE_PREFIX = 'turn budget exhausted'
@@ -31,7 +31,8 @@ export function goalDisplayState(goal: SessionControlGoal): GoalDisplayState {
     }
 
     const judgeBlocked =
-      goal.last_verdict === 'blocked' && Boolean(goal.paused_reason?.startsWith(JUDGE_BLOCKED_PAUSE_PREFIX))
+      goal.last_verdict === 'blocked' &&
+      JUDGE_BLOCKED_PAUSE_PREFIXES.some(prefix => goal.paused_reason?.startsWith(prefix))
 
     return judgeBlocked ? 'blocked' : 'paused'
   }

@@ -64,11 +64,7 @@ function leadingGlyph(item: ComposerStatusItem, s: Translations['statusStack'], 
       aria-hidden
       className={cn(
         'size-1.5 rounded-full',
-        item.state === 'unknown'
-          ? 'bg-ds-warning/80'
-          : item.state === 'failed'
-            ? 'bg-destructive/80'
-            : 'bg-ds-success'
+        item.state === 'unknown' ? 'bg-ds-warning/80' : item.state === 'failed' ? 'bg-destructive/80' : 'bg-ds-success'
       )}
     />
   )
