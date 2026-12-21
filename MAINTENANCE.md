@@ -6,10 +6,10 @@ Canonical source: `/Users/brianle/Repos/hermes-agent`, published as
 [`0xble/hermes-agent`](https://github.com/0xble/hermes-agent), branch `main`.
 Upstream is [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent),
 default branch `main`, remote `upstream-live`. Accepted release baseline:
-`v1.0.7`, `364f6582025d4c9c85690e1030924699f175b02d`.
-[The release](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.7)
-was published on 2026-12-18 at 7:05:25 AM UTC and passed the 24-hour wait before selection.
-The previous stable baseline `v1.0.6` (`bfc3c81caa2837c53baa6930c3c9a458b1c0acc0`) remains an ancestor.
+`v1.0.8`, `a6a705983d77be85fa50121eb5f7768f4f6c321d`.
+[The release](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.8)
+was published on 2026-12-20 at 8:07:16 AM UTC and passed the 24-hour wait before selection.
+The previous stable baseline `v1.0.7` (`364f6582025d4c9c85690e1030924699f175b02d`) remains an ancestor.
 The previous matured-main checkpoint
 `5c1abd257d0cc1b531ffee6e50bef0621aa49dc4` contains stable release `v0.23.1`
 (`3b421578588243f920886e6fe79a6faa87ea026e`), which Brian selected explicitly for
@@ -173,7 +173,7 @@ as `0xble/hermes-agent-archived`; its history is not the replacement's baseline.
 | Cron execution history | Preserve a weekly audit window with a high row-count backstop and bounded indexed cleanup | Execution-ledger retention, time ordering, or terminal-transition pruning changes | [Cron execution history](maintenance/cron-execution-history.md) |
 | Kanban card dispatch hardening | Host cap on running cards defaults to 12; an owner restart never charges a card's retry budget; creator wakes carry the full handoff; a merged PR is accepted on its exact landed commit's required checks; a worktree card with no repo anchor is refused at creation | Kanban dispatcher caps, attempt accounting, owner restart recovery, notifier wake text, PR completion acceptance, or task creation workspace rules | [Kanban card dispatch](maintenance/kanban-card-dispatch.md) |
 | Cron restart survival | Keep launchd-managed macOS cron workers alive through gateway process-group termination | Cron external worker dispatch, liveness recovery, or launchd restart changes | [Cron restart survival](maintenance/cron-restart-survival.md) |
-| Managed-worker restart survival | A live detached managed worker is re-adopted by the next owner, so a persist straddling a restart lands once and its admission settles; dead or unverified workers stay fenced | Managed-worker detach/re-adoption, `spare_live_workers`, the cross-epoch `admission-worker:` adopt fence, or socket peer identity | [Managed-worker restart survival](maintenance/managed-worker-restart-survival.md) |
+| Managed-worker restart survival | A live detached managed worker is re-adopted by the next owner, so a persist straddling a restart lands once and its admission settles; dead or unverified workers stay fenced | Detached reservations, hold promotion, Stop across handoff, socket peer identity or receipt replay | [Managed-worker restart survival](maintenance/managed-worker-restart-survival.md) |
 | Cron local delivery hint | Keep local run hints, authored lane fields, and raw fallback output. Default script-only jobs to local delivery and require an explicit reason for chat delivery. | Cron run preamble, `deliver` resolution, script-only delivery validation, authored lane fields or `wrap_response` changes | [Cron local delivery hint](maintenance/cron-local-delivery-hint.md) |
 | Immutable releases S2 | Pin code and venv to immutable releases behind an atomic pointer; preserve migration and rollback receipts | Update, release staging, launchd path resolution, cron worker pins or retention changes | [Immutable releases and activation runbook](maintenance/seamless-restart-s2.md) |
 | Release extras carry | New releases carry the active release's committed extras, at build time and by a PM commit into a ready candidate before activation | Release venv extras selection, PM generation layout, or `release-layout.json` source interpreter changes | [Release extras carry](maintenance/release-extras-carry.md) |
@@ -620,8 +620,8 @@ Fork-Patch-Backfill: 0f3af0ef0c43ad57eeedc58dd375566f83698699; gateway-transport
 
 - **Patch identity:** `lost-chat-turn-settlement`.
 - **Behavior:** With `gateway.auto_discard_lost_chat_turns: true`, a lost ordinary chat turn settles without replay once the current route and sender are validated. Preserve a captured answer from the current owner when available. Otherwise record the interruption, attempt a short chat notice, and continue with the queued inputs.
-- **Source surfaces:** `gateway/session_lost_chat.py`, `gateway/session_authority.py`, `gateway/session_settlement_recovery.py`, `gateway/config.py`, `gateway/config_loader.py`, `persistence/sqlite/authority/_admission_store.py`, and `hermes_cli/config_defaults.py`.
-- **Upstream status:** Open [NousResearch/hermes-agent#158620](https://github.com/NousResearch/hermes-agent/pull/158620) shares the owner-loss approach. No equivalent on upstream main.
+- **Source surfaces:** `gateway/session_lost_chat.py`, `gateway/session_unattended_unknown.py`, `gateway/session_authority.py`, `gateway/session_settlement_recovery.py`, `gateway/config.py`, `gateway/config_loader.py`, `persistence/sqlite/authority/_admission_store.py`, and `hermes_cli/config_defaults.py`.
+- **Upstream status:** The release includes native settlement and notice handling through [#164405](https://github.com/NousResearch/hermes-agent/pull/164405) and [#166028](https://github.com/NousResearch/hermes-agent/pull/166028). Keep the profile opt-in, original sender and route checks, Stop handling and captured-answer recovery.
 - **Focused regression:** `scripts/run_tests.sh tests/gateway/test_unknown_chat_settles.py`.
 - **Retirement:** Remove when upstream settles the same verified chat routes without replay and drains queued work on both restart and worker loss.
 - **Rollback:** Disable `gateway.auto_discard_lost_chat_turns`, or revert the commit carrying `Fork-Patch: lost-chat-turn-settlement`.

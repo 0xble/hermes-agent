@@ -114,6 +114,34 @@ def test_gateway_proxy_pierces_only_waits_predating_turn(cli, monkeypatch, turn_
         assert mgr.state.waiting_since == since
 
 
+def test_cli_queue_answers_only_the_question_that_was_already_pending(cli, monkeypatch):
+    import queue
+    from hermes_cli.goals import manager as goals
+
+    viewer = cli.cli
+    viewer._pending_input, viewer._agent_running = queue.Queue(), False
+    viewer._expand_paste_references = str
+    viewer._last_turn_started = True
+    viewer._last_turn_result = {"completed": True, "final_response": "OK"}
+    mgr = viewer._get_goal_manager()
+    mgr.set("publish")
+    viewer._queue_enqueue("yes")
+    old = viewer._pending_input.get_nowait()
+    # The CLI mirror can still say active: a different viewer paused the goal.
+    goals.GoalManager(viewer.session_id)._pause_state(goals.NEEDS_USER_PAUSE_PREFIX + "publish?")
+    evidence = []
+
+    def judge(goal, reply):
+        evidence.append(reply)
+        return "continue", "wait", False, None, False
+
+    monkeypatch.setattr(goals, "judge_goal", judge)
+    viewer._maybe_continue_goal_after_turn(user_message=old)
+    viewer._queue_enqueue("not yet")
+    viewer._maybe_continue_goal_after_turn(user_message=viewer._pending_input.get_nowait())
+    assert evidence == ["User's reply:\nnot yet"]
+
+
 def test_cli_queued_goal_respects_pause_and_does_not_swallow_matching_user_text(cli, monkeypatch):
     import queue
     from hermes_cli.goals import manager as goals
@@ -121,14 +149,14 @@ def test_cli_queued_goal_respects_pause_and_does_not_swallow_matching_user_text(
 
     viewer = cli.cli
     viewer._pending_input = queue.Queue()
-    viewer._last_assistant_response_text = lambda: "not finished"
+    viewer._last_turn_started = True
     viewer._last_turn_result = {"final_response": "not finished", "completed": True}
     mgr = viewer._get_goal_manager()
     mgr.set("finish the report")
     other = goals.GoalManager(viewer.session_id)
     monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "next", False, None, False))
     viewer._pending_input.put("/goal pause")
-    viewer._maybe_continue_goal_after_turn()
+    viewer._maybe_continue_goal_after_turn(user_message="finish the report")
     assert viewer._pending_input.get_nowait() == "/goal pause"
     other.pause()
     reminder = viewer._pending_input.get_nowait()

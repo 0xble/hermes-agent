@@ -33,12 +33,17 @@ async def test_lost_chat_turn_recovers_in_place(tmp_path, monkeypatch, loss, pol
     route = store._generate_session_key(source)
     trace = []
 
-    class Adapter:
-        async def send(self, chat, text, *, metadata):
-            assert (chat, metadata['thread_id']) == ('chat', 'topic')
-            trace.append(('notice', text))
+    from gateway.config import PlatformConfig
+    from tests.gateway.test_command_bypass_active_session import _StubAdapter
+    from gateway.platforms.base import SendResult
 
-    adapter = Adapter()
+    class Adapter(_StubAdapter):
+        async def send(self, chat_id, content, *, metadata, **kwargs):
+            assert (chat_id, metadata['thread_id']) == ('chat', 'topic')
+            trace.append(('notice', content))
+            return SendResult(success=True, message_id='notice')
+
+    adapter = Adapter(PlatformConfig(enabled=True, token='fixture', typing_indicator=False), Platform.TELEGRAM)
     runner._adapter_for_source = runner._delivery_adapter_for = lambda source: adapter
     runner._thread_metadata_for_source = lambda source: {'thread_id': source.thread_id}
     # Deny just the sender of the lost input, not its queued followers. Change authorization
@@ -86,8 +91,8 @@ async def test_lost_chat_turn_recovers_in_place(tmp_path, monkeypatch, loss, pol
             authority = await initialize_session_authority(runner, profile_id='p', instance_id='owner-2')
             denied = policy == 'route-denied'
             verdict = await authority.recover_native_sessions([('s', source, adapter)])
-            # Startup schedules the verified route. The drain rechecks the lost sender before settlement.
-            assert verdict == {'s': 'unknown_execution' if policy == 'disabled' else 'ready'}
+            # Recovery now checks the lost sender before it schedules the follower.
+            assert verdict == {'s': 'ready' if enabled else 'unknown_execution'}
         else:
             if loss == 'settlement':
                 from gateway.session_settlement_recovery import settle_with_retry
@@ -123,11 +128,59 @@ async def test_lost_chat_turn_recovers_in_place(tmp_path, monkeypatch, loss, pol
             assert captured is not None and captured['result']['final_response'] == 'ACK LOST'
             assert not notices
         else:
-            assert len(notices) == 1 and 'was not re-run' in notices[0]
-            assert trace.count(('notice', notices[0])) == 1
-            follower_run = next(i for i, item in enumerate(trace)
-                                if item[0] == 'run' and item[1].startswith('ONE'))
-            assert trace.index(('notice', notices[0])) < follower_run
+            from agent.turn_failure_copy import LOST_CHAT_TURN_NOTICE
+            import asyncio
+            await asyncio.gather(*list(getattr(authority, 'lost_turn_notices', ())))
+            assert notices == [LOST_CHAT_TURN_NOTICE]
+            assert [text for kind, text in trace if kind == 'notice'] == [f'⚠️ {LOST_CHAT_TURN_NOTICE}']
         print(f'{loss}: {statuses[lost]}, followers completed in order, trace={trace!r}')
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["none", "principal", "sender", "route", "stop", "automation"])
+async def test_recovery_checks_every_member_of_the_lost_execution(tmp_path, monkeypatch, changed):
+    from copy import deepcopy
+
+    from gateway.session_lost_chat import verified_chat
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="chat", chat_type="group",
+                           thread_id="topic", user_id="user")
+    config = GatewayConfig.from_dict({"gateway": {"auto_discard_lost_chat_turns": True}})
+    store = SessionStore(tmp_path / "sessions", config)
+    runner = SimpleNamespace(config=config, session_store=store, _adapter_for_source=lambda src: adapter,
+                             _is_user_authorized_for_source=lambda src, **kwargs: True,
+                             _adapter_flag=lambda *args: False, _adapter_profile_for_source=lambda src: None,
+                             _authorization_home_for_source=lambda src: None)
+    adapter = object()
+    route = store._generate_session_key(source)
+    live = LiveSession(source, route)
+    ref = SessionRef('p', 's')
+    authority = SimpleNamespace(runner=runner, _drain_stopping=lambda ref, live: False,
+                                route_epoch=lambda route: int(changed == "stop"), physical_target=lambda ref: "s")
+
+    async def verify(runner, payload, target, source, adapter):
+        return source, route
+
+    monkeypatch.setattr("gateway.session_envelope.check_native_route", verify)
+    try:
+        event = MessageEvent(text="first", source=source, message_id="first")
+        row = {"principal_id": "messaging:test", "payload": snapshot_native(runner, event)}
+        other = deepcopy(row)
+        native = other["payload"]["native_text_v1"]
+        other["payload"]["text"] = "second"
+        native["event"]["message_id"] = "second"
+        mutations = {
+            "principal": (other, "principal_id", "messaging:other"),
+            "sender": (native["source"], "user_id", "other"),
+            "route": (native, "route", "foreign"),
+            "automation": (native, "automation", {}),
+        }
+        if changed in mutations:
+            target, field, value = mutations[changed]
+            target[field] = value
+        assert await verified_chat(authority, ref, [row, other], live, 0) == (changed == "none")
     finally:
         store.close_all_db_handles()

@@ -797,7 +797,8 @@ class TestTickLifecycle:
             decision = mgr.complete_tick("3 tests still failing")
         assert decision["stopped"] is False
 
-    def test_until_judge_blocked_backoffs_but_stays_active(self, hermes_home):
+    @pytest.mark.parametrize("verdict", ["blocked", "needs_user", "needs_external"])
+    def test_until_judge_blocked_backoffs_but_stays_active(self, hermes_home, verdict):
         """An unachievable stop condition backs off instead of pausing the loop."""
         from hermes_cli.loops import LoopManager, _NO_PROGRESS_BACKOFF_S
 
@@ -805,14 +806,14 @@ class TestTickLifecycle:
         state = mgr.set("poll", interval_seconds=300, until="the deleted repo's CI is green")
         state.next_due_at = time.time() - 1
         mgr.fire_tick()
-        with patch("hermes_cli.goals.judge_goal", return_value=("blocked", "repo no longer exists", False, None, False)):
+        with patch("hermes_cli.goals.judge_goal", return_value=(verdict, "repo no longer exists", False, None, False)):
             decision = mgr.complete_tick("The repository was deleted; there is no CI to watch.")
         assert decision["stopped"] is False
         assert decision["status"] == "active"
         assert mgr.state is not None
         assert mgr.state.status == "active"
         assert mgr.state.next_due_at >= time.time() + max(300, _NO_PROGRESS_BACKOFF_S[0]) - 1
-        assert "unachievable" in decision["message"]
+        assert ("needs user action" if verdict == "needs_user" else "unachievable") in decision["message"]
 
     def test_until_judge_blocked_honors_times_cap(self, hermes_home):
         from hermes_cli.loops import LoopManager

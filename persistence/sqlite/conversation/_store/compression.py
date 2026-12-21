@@ -11,8 +11,10 @@ from persistence.sqlite._state.common import _BOUNDARY_END_REASONS, _ended_by_co
 from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _non_continuation_child_sql, _sql_json_extract
 from persistence.sqlite.conversation._store.compaction_display import carried_text
 from persistence.sqlite.conversation._store.core import _session_row_dict
-from persistence.sqlite.conversation._store.identity import _compaction_messages, _newest_message_uid_rows
-from persistence.sqlite.conversation._store.messages import _carry_parent_timestamps, _execute_transcript_write, _insert_message_rows, _is_explicit_fork_child_row, _tail_rows_after_watermark, clone_tail_survivors
+from persistence.sqlite.conversation._store.identity import _compaction_messages
+from persistence.sqlite.conversation._store.messages_sql import _min_timestamp, _stamp_compaction_summary_timestamps
+from persistence.sqlite.conversation._store.uid_carry import _carry_parent_timestamps
+from persistence.sqlite.conversation._store.messages import _execute_transcript_write, _insert_message_rows, _is_explicit_fork_child_row, _tail_rows_after_watermark, clone_tail_survivors
 from persistence.sqlite.conversation._store.sql_common import (
     _COMPRESSION_LOCK_ROW_SQL as _LOCK_ROW_SQL, _ENDED_ROW_SQL, _PUBLISHED_CONTINUATION_SQL,
     _SUBAGENT_CHILD_CLAUSE, _sql_session_last_active,
@@ -386,7 +388,8 @@ def publish_compression_child(
         lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling), messages,
         session_id=child_session_id, skip_result=DEFERRED)
     # The caller adopts the committed handoff in memory: one dict per message_uid, as stored.
-    messages[:] = _newest_message_uid_rows(messages)
+    from session_rules.turns import newest_handoff_messages
+    messages[:] = newest_handoff_messages(messages)
     return result
 
 
@@ -444,9 +447,9 @@ def _publish_compression_child_on_conn(
     # `now`, breaking their _display_dedupe_key identity with the parent's durable originals
     # and duplicating them in the lineage display read (#59661).
     _carry_parent_timestamps(holder, conn, parent_session_id, messages)
-    total_messages, total_tool_calls = _insert_message_rows(
-        holder, conn, child_session_id, _compaction_messages(messages),
-        originals=carried_text(conn, parent_session_id, messages))
+    # Clone the parent's concurrent tail into the child after the handoff;
+    # originals stay in the closed parent for lineage recovery.
+    tail_ids: list[int] = []
     if watermark is not None:
         # Clone the parent's concurrent tail into the child after the handoff (its newest generation per
         # message_uid the handoff did not already carry); originals stay in the closed parent for lineage recovery.
@@ -456,10 +459,15 @@ def _publish_compression_child_on_conn(
             "WHERE session_id = ? AND active = 1 AND id > ?"
             f"{' AND id <= ?' if bounded else ''} ORDER BY id",
             [parent_session_id, int(watermark), *([int(watermark_ceiling)] if bounded else [])])
-        if tail_ids:
-            cloned, cloned_tools = clone_tail_survivors(holder, conn, tail_ids, session_id=child_session_id)
-            total_messages += cloned
-            total_tool_calls += cloned_tools
+    # The child's summary sorts with the tail it precedes, cloned tail included, not at rotation time (#156992).
+    _stamp_compaction_summary_timestamps(messages, cloned_after_ts=_min_timestamp(conn, tail_ids))
+    total_messages, total_tool_calls = _insert_message_rows(
+        holder, conn, child_session_id, _compaction_messages(messages),
+        originals=carried_text(conn, parent_session_id, messages))
+    if tail_ids:
+        cloned, cloned_tools = clone_tail_survivors(holder, conn, tail_ids, session_id=child_session_id)
+        total_messages += cloned
+        total_tool_calls += cloned_tools
     conn.execute(
         "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
         (total_messages, total_tool_calls, child_session_id))

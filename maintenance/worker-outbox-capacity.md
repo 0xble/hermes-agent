@@ -2,58 +2,32 @@
 
 Patch identity: `worker-outbox-capacity`.
 
-## Independent hypothesis (2026-11-04)
+## Journal and receipt limits
 
-The synchronous worker store admits only one outstanding operation. A successful
-receipt removes that entry before another write starts. The failed cron's retained
-`pending.json` is 350 bytes with an empty pending list and next sequence 1622;
-it is not a backlog. Proactive prune failed at 02:51:28 with `outbox_full`.
-`compression.archive` repeats compacted/held/CAS history in one operation, so a
-legitimate snapshot can exceed the 4 MiB raw JSON bound. The exact rejected
-payload was not retained; the operation is inferred from the prune call path.
+A worker keeps 1 outstanding operation until the owner acknowledges the exact
+execution, sequence and digest. The journal records the full operation so a
+restart can replay it without truncating the conversation or its comparison
+snapshot.
 
-The narrow fix is a lossless compressed representation for oversized journals,
-retaining the existing 4 MiB disk bound, single outstanding operation, atomic
-private writes, scope verification and identical receipt replay. Decode must be
-bounded too. A definitely-unsent capacity rejection of an explicitly best-effort
-archive must leave the prior journal and sequence usable rather than poisoning
-subsequent usage/lease/finalization. Mandatory writes must latch `outbox_full`,
-so a swallowed append error still fails the turn at its flush/finish barrier.
-Unknown outcomes and filesystem failures must remain sticky. Raising the disk
-cap alone or dropping transcript/CAS fields would not solve the contract.
+The owner accepts a canonical UTF-8 payload up to 64 MiB. The worker also
+checks the encoded RPC frame against 384 MiB before journaling. JSON escaping
+and the request envelope can make a wire frame larger than its payload.
 
-Native worker persistence is core behavior; configuration, plugins and hooks do
-not own its atomic journal/receipt boundary. Source-only delivery is selected:
-no runtime installation, restart, cron mutation or merge is authorized.
+The default journal allows 193 MiB on disk. The worker uses gzip only when
+the JSON representation exceeds that budget. Both encoding and decoding bound
+the expanded representation to the smaller of twice the disk budget and
+384 MiB. Malformed and truncated streams report `outbox_corrupt`.
+Existing plain JSON and compressed journals remain readable. Replay pending
+operations with compatible readers before rolling back.
 
 ## Verification and lifecycle
 
-Regression: `scripts/run_tests.sh tests/agent/test_worker_outbox_capacity.py
- tests/agent/test_runtime_session_store.py tests/agent/test_worker_outbox_reopen.py
- tests/agent/test_worker_outbox_adoption.py`.
+Verify with `scripts/run_tests.sh tests/agent/test_worker_outbox_capacity.py
+tests/agent/test_runtime_session_store.py tests/agent/test_worker_outbox_reopen.py
+tests/agent/test_worker_outbox_adoption.py tests/agent/test_worker_prune_capacity.py`.
 
-Retire when the maintained baseline implements bounded lossless large-operation
-journaling and safe pre-send rejection without changing receipt identity. Roll
-back by reverting the commit with this patch identity; a compressed pending
-journal must first be replayed by a compatible worker. Existing small JSON
-journals remain readable and are not migrated proactively.
-
-The first real-owner regression also exposed its separate 4 MiB UTF-8 payload
-limit (`hermes_state_runtime.apply_worker_receipt`). Lossless journaling is only
-useful for operations that owner accepts: JSON ASCII escaping/envelope overhead
-can cross the disk bound before canonical UTF-8 does. Worker admission now checks
-both the existing owner payload bound and the 8 MiB RPC frame bound before
-journaling. Ineligible compaction retains its original transcript through the
-existing best-effort caller; it does not advance sequence or poison the store.
-No owner behavior, schema, payload identity or bound is changed.
-
-Compressed decode is limited to min(2 * disk budget, 8 MiB), matching the existing
-frame budget and preventing gzip bombs. Disk budget remains exactly 4 MiB by
-default. Only journals whose raw representation does not fit are compressed.
-Unknown outcomes, write/rename failures and ack-save failures remain fatal until
-explicit identical receipt replay, as before. Oversized mandatory writes still
-raise and latch honestly; this is not an assertion of canonical persistence.
-Malformed gzip headers/trailers and truncated streams report `outbox_corrupt`.
+Keep the bounded codec and the distinction between optional and mandatory
+writes until upstream handles both without changing receipt identity.
 
 ## Capacity policy by call site
 
@@ -159,32 +133,20 @@ streak with its own local deadline rather than changing summary backoff. Exact
 The selected fix preserves upstream summary behavior and introduces no service,
 configuration, or public API.
 
-## Staged compaction handoffs
+## Compaction handoffs
 
-The 4 MiB owner payload limit also applies to a mandatory compaction. A session of about
-1M tokens hands over about 5 MB of compacted rows in one `compression.archive` or
-`compression.publish` receipt. The worker refused it with `outbox_full` before sending,
-and the new session was left unindexed. Gzip does not help, because the limit is on the
-canonical payload, not the journal bytes.
+New workers send `compression.archive` or `compression.publish` as a single
+receipt under the native byte limit. A large transcript can contain more than
+1,000 rows. A mandatory write that exceeds the limit fails before publication
+and latches the failure. A refused best-effort prune keeps the original history.
 
-Above 2 MiB the row lists (`messages`, `held_messages`, `held_for_cas`, `carried_messages`,
-`unresolved_held`) travel as `compression.stage` receipts packed to about 1 MiB or 500 rows (rows are never split, so a row larger than that travels alone, bounded by the 4 MiB entry cap). The
-archive or publish receipt carries a `staged` reference and empty lists. The owner rejoins
-the chunks and deletes them inside that receipt's transaction, so the compaction stays one
-atomic write. Every chunk names the owners its consuming receipt will touch (a publish's child
-and `model_config` provenance). The worker refuses a plan over 128 chunks or 32 MiB before sending the first chunk (`outbox_full`). The first chunk binds its token to the consuming operation, the assigned session and the owner set, which must include that session, and a receipt from a different operation, assigned session or owner set is `invalid_params`. The assigned session is bound explicitly because after a rotation the child inherits the execution's token namespace and may name the same owner set through provenance. An earlier failure or unanswered receipt takes precedence over `outbox_full`. A missing chunk or an over-budget reference is also `invalid_params`, checked by length before any chunk is decoded, and consumes nothing. Chunks
-are `state_meta` rows keyed by the percent-encoded execution id and are dropped when the execution ends. A single
-row over the limit is still refused with `outbox_full` before anything is published, and
-latches the store like any mandatory capacity rejection. Optional prunes (`best_effort`) are not staged, so they keep their
-keep-the-original refusal.
+Older workers can have `compression.stage` operations pending in their journals.
+The owner still accepts these receipts for recovery. The stage token binds the
+execution, assigned session, consuming operation and owner set. The reader
+rejects missing chunks and checks the limits of 128 chunks and 32 MiB before
+decoding their bodies. It rejoins and removes the chunks inside the consuming
+transaction. Finishing the execution removes its unconsumed chunks.
 
-Contract tests: `tests/persistence_sqlite/core/test_runtime_worker_compression_staging.py`. RED on the
-unchanged baseline: 4 of 5 failed. GREEN: 267 tests across the worker, privacy, compression
-and worker-capacity suites passed. Retire this section with the patch when the baseline
-chunks or references oversized compaction handoffs. Before rolling back, let in-flight
-compactions finish (or end their executions): the baseline has no `compression.stage` handler and
-cannot replay a pending stage or a staged publish. A stage row left behind is inert, holds a copy of
-the transcript in `state_meta`, and is removed only by the patched code when its execution ends.
-After a rollback, find leftovers read-only with
-`sqlite3 -readonly state.db "SELECT key, length(value) FROM state_meta WHERE key LIKE 'worker.stage.v1.%'"`
-and delete them once their execution is terminal.
+Keep this reader until no supported rollback or pending worker can require
+staged replay. Verify both paths with
+`tests/persistence_sqlite/core/test_runtime_worker_compression_staging.py`.

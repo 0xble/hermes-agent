@@ -122,6 +122,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "api_max_retries": 3,
         "codex_request_compression": True,  # zstd to official Codex; a bare-400 frame resends as JSON
         **AGENT_RECOVERY_DEFAULTS,  # outage auto-recovery and the attended quota-reset wait
+        "offline_wait_minutes": 360,  # this machine can't reach the provider: wait, then continue. 0 = off
         # Seconds the Codex/Responses stream may keep reading after its terminal frame so the relay
         # finalizer can run. Relays that never close the SSE socket after response.completed would
         # otherwise wedge the turn until the idle watchdog discards the already-billed response
@@ -660,11 +661,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # compression request timeout (300s when unset): the host never judges
         # silence before the summary request itself would time out.
         "context_timeout_seconds": 120,
-        # Absolute cap on the *pre-commit* compress_context wait (summary/stream phase) even while
-        # tokens move. Clamped >= context_timeout_seconds when that is > 0. A started SessionDB
-        # commit is never abandoned: past the ceiling it is logged (WARNING, then ERROR) and
-        # surfaced on the warning channel while the host keeps waiting.
+        # The pre-commit ceiling is at least context_timeout_seconds. A commit already in progress
+        # logs a warning, then an error, and runs to completion. Prompt reading cannot extend the hard cap.
         "context_total_ceiling_seconds": 600,
+        "context_hard_ceiling_seconds": 0,  # 0 disables the hard cap.
         # Non-system head messages always kept verbatim, in ADDITION to the (always protected)
         # system prompt. 0 = pin nothing but system prompt + summary + tail.
         "protect_first_n": 3,
@@ -2378,7 +2378,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # write_file/patch. Runs only when the cwd or edited file is inside a git worktree; otherwise
     # dormant and the in-process syntax check is the only tier.
     "lsp": {
-        "enabled": True,  # False disables the whole subsystem: no servers, no event loop, no cost.
+        "enabled": False,  # Opt in before starting language servers, even when already installed.
         # document = wait up to wait_timeout seconds for the current file's diagnostics; full = also
         # request workspace-wide diagnostics (slower).
         "wait_mode": "document",
@@ -2404,9 +2404,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # project code start, pinned to Hermes-side tools, and the npx tsc / rustfmt lint fallbacks
         # are skipped.
         "trusted_workspaces": [],
-        # Missing server binaries: auto = install via npm/go/pip into <HERMES_HOME>/lsp/bin/ on
-        # first use; manual = only binaries on PATH; off = alias for manual.
-        "install_strategy": "auto",
+        # manual = use servers already in <HERMES_HOME>/lsp/bin/, Hermes tool envs or on PATH, download
+        # nothing; auto = also npm/go/pip-install a missing one there on first use; off = manual.
+        "install_strategy": "manual",
         # Node package manager for the npm-recipe servers: npm | pnpm | yarn. Installs still land in
         # <HERMES_HOME>/lsp/node_modules; a configured manager that is not installed, or an unknown
         # value, skips the install (no silent fallback to npm) so a pnpm/yarn supply-chain policy is
@@ -2695,7 +2695,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Extra ports detection probes for an external llama-server (besides 8080).
         "detect_ports": [],
     },
-    "_config_version": 59,  # Config schema version - bump this when adding new required fields
+    "_config_version": 60,  # Config schema version - bump this when adding new required fields
 }
 
 from hermes_cli.config_defaults_env import OptionalEnvVars, _base_url, _env, _msg, _prov, _setting, _skill, _tool

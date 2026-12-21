@@ -38,6 +38,10 @@ _MAX_UNIX_PATH = 100  # sun_path limit is 104 on macOS/BSD, 108 on Linux; margin
 _MAX_REQUEST_BYTES = 64 * 1024
 _MAX_RESPONSE_BYTES = 512 * 1024
 _DEFAULT_CLIENT_TIMEOUT = 2.0
+# Store allows the handler's loop wait plus a round trip. Other updaters have shorter
+# whole-helper deadlines for their sequential calls and retain the usual client timeout.
+UPDATE_PAUSE_HANDLER_WAIT_SECONDS = 5.0
+UPDATE_PAUSE_CLIENT_TIMEOUT = UPDATE_PAUSE_HANDLER_WAIT_SECONDS + _DEFAULT_CLIENT_TIMEOUT
 # What a filesystem that cannot host a private AF_UNIX node answers: a Docker Desktop (virtiofs) bind mount
 # refuses the socket, and an inode a previous container left there can be neither stat'ed nor
 # removed from inside (#123761). ``_bind_posix`` also raises EOPNOTSUPP itself when the bound socket
@@ -550,24 +554,30 @@ def query_gateway_control_checked(
     params: Optional[dict[str, Any]] = None,
     timeout: float = _DEFAULT_CLIENT_TIMEOUT,
     payload: Optional[dict[str, Any]] = None,
+    require_absent_pipe: bool = False,
+    server_matches: Callable[[int], bool] | None = None,
 ) -> tuple[Optional[dict[str, Any]], bool]:
     """Like :func:`query_gateway_control`, returning ``(result, reached)``.
 
-    ``reached`` is ``False`` only when the transport never connected to a listener (absent or
-    refused socket/pipe — zero request bytes sent), so non-idempotent callers such as
+    ``reached`` is ``False`` only for non-delivery (absent or refused socket/pipe, including a
+    Windows ``server_matches`` refusal before writing any bytes), so non-idempotent callers such as
     ``cron-run-now`` know it is safe to ensure/start a gateway and retry. Once a connection is
     established, any send error, timeout, malformed reply, or ``ok: false`` response returns
     ``(None, True)`` so callers do not send a second copy of a request the gateway may already run.
-    Never raises."""
+    With ``require_absent_pipe``, a Windows access refusal is inconclusive, not proof that a
+    legacy gateway has no listener. Never raises."""
     request_data: dict[str, Any] = {"verb": verb, "id": 1, "protocol": CONTROL_PROTOCOL_VERSION}
     if payload is not None:
         request_data["payload"] = payload
     if params:
         request_data["params"] = params
     request = json.dumps(request_data).encode("utf-8") + b"\n"
-    query = _query_windows_pipe_with_status if _IS_WINDOWS else _query_unix_socket_with_status
     try:
-        raw, reached = query(Path(home), request, timeout)
+        if _IS_WINDOWS:
+            raw, reached = _query_windows_pipe_with_status(
+                Path(home), request, timeout, require_absent_pipe=require_absent_pipe, server_matches=server_matches)
+        else:
+            raw, reached = _query_unix_socket_with_status(Path(home), request, timeout)
     except (OSError, RuntimeError, ValueError):
         return None, True
     if not raw:
@@ -629,21 +639,28 @@ def _query_unix_socket(home: Path, request: bytes, timeout: float) -> Optional[b
 
 
 def _query_windows_pipe_with_status(
-    home: Path, request: bytes, timeout: float,
+    home: Path, request: bytes, timeout: float, *, require_absent_pipe: bool = False,
+    server_matches: Callable[[int], bool] | None = None,
 ) -> tuple[Optional[bytes], bool]:
     """The native overlapped client checks its deadline per I/O step, but SID verification and the
     connect/peer handshake are still synchronous calls into the pipe. Run the exchange on an
     abandoned-at-deadline worker so a peer that never answers costs ``timeout``, never forever —
     the bound ``_query_unix_socket`` already gets from ``sock.settimeout`` (#132547).
 
-    Returns ``(raw, reached)`` where ``reached=False`` only when ``CreateFile`` failed with
-    ``FileNotFoundError`` or ``PermissionError`` before any bytes were written."""
+    Returns ``(raw, reached)`` with ``reached=False`` for a missing pipe, or for an access or
+    peer refusal before writing unless the caller requires proof of absence."""
     from agent.deadline import run_bounded_sync
+    from gateway.runtime_bootstrap_windows import query_runtime_control
+
     def _exchange() -> tuple[Optional[bytes], bool]:
         try:
-            return _windows_pipe_exchange(home, request, timeout), True
-        except (FileNotFoundError, PermissionError):
+            if server_matches is not None:
+                return query_runtime_control(home, request, timeout, server_matches=server_matches), True
+            return query_runtime_control(home, request, timeout), True
+        except FileNotFoundError:
             return None, False
+        except PermissionError:
+            return None, require_absent_pipe
         except OSError:
             return None, True
 
@@ -653,13 +670,6 @@ def _query_windows_pipe_with_status(
 
 def _query_windows_pipe(home: Path, request: bytes, timeout: float) -> Optional[bytes]:
     return _query_windows_pipe_with_status(home, request, timeout)[0]
-
-
-def _windows_pipe_exchange(home: Path, request: bytes, timeout: float) -> Optional[bytes]:  # pragma: no cover - wine2e lane
-    # The native overlapped client verifies the server SID and speaks the same framing;
-    # a plain open() does not receive an answer in the live Windows pipe path.
-    from gateway.runtime_bootstrap_windows import query_runtime_control
-    return query_runtime_control(Path(home), request, timeout)
 
 
 def identify_gateway(home: Path, *, timeout: float = _DEFAULT_CLIENT_TIMEOUT) -> Optional[dict[str, Any]]:

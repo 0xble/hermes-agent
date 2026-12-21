@@ -266,12 +266,14 @@ def _drain_background_delegations(budget):
         time.sleep(0.2)
 
 
-def _die_with_owner(delay=ORPHAN_GRACE_SECONDS):
+def _die_with_owner(delay=ORPHAN_GRACE_SECONDS, before=None):
     """Then end this worker and, on POSIX, every descendant still in its process group: the owner
     spawns it as a group leader (``start_new_session``). Tools that open their own session (the
     terminal tool, background processes meant to outlive the turn) are not in it. Never a group
-    this process does not lead."""
+    this process does not lead. ``before`` runs first: it removes what the SIGKILL would otherwise leave on disk."""
     def kill():
+        if before is not None:
+            before()
         if os.name != 'nt' and os.getpgrp() == os.getpid():
             import signal
             os.killpg(os.getpid(), signal.SIGKILL)  # windows-footgun: ok — POSIX only
@@ -290,6 +292,7 @@ class WorkerControls:
         self.stop_source = None
         self.owner_stop = False  # the owner's own Stop control, never a lost or malformed channel
         self.finish = threading.Event()
+        self.finish_persisted = threading.Event()
         self.clarifications = {}
         self.lock = threading.Lock()
         self.reader = threading.Thread(target=self.read, name='managed-controls', daemon=True)
@@ -309,24 +312,34 @@ class WorkerControls:
 
     def read(self):
         stream = self.stream
+        await_owner = getattr(self.channel, 'await_owner', None)
         while True:
             try:
-                self._read_controls(stream)
-                return
+                if not self.finish.is_set():
+                    self._read_controls(stream)
+                if await_owner is None:
+                    return
+                # Acknowledgment ends controls, not owner liveness: finish still needs its RPC.
+                # Raw reads avoid holding Python's stdin buffer lock during interpreter exit.
+                while os.read(stream.fileno(), 4096):
+                    pass
             except ValueError:
                 self.stop(interrupt_source="system")
                 self.finish.set()
                 return
             except (EOFError, OSError):
-                # A detachable channel (gateway.detached_workers) outlives its owner: the turn keeps
-                # running and the controls continue on the next owner's socket (managed_worker_detach).
-                await_owner = getattr(self.channel, 'await_owner', None)
-                stream = await_owner() if await_owner is not None else None
-                if stream is None:
-                    break
+                pass
+            if self.finish_persisted.is_set():
+                return
+            # The turn still needs an owner: continue on its successor's socket.
+            stream = await_owner(stream) if await_owner is not None else None
+            if stream is None:
+                break
         self.stop(interrupt_source="system")
         # The owner is gone (EOF/OSError) — before the hard-exit SIGKILLs this process group, give
-        # in-flight background subagents a bounded chance to finish + persist a real result.
+        # in-flight background subagents a bounded chance to finish + persist a real result (an orphaned
+        # detached worker reaches this at its grace, when the timer is already ending the group, so it
+        # gets no drain).
         _drain_background_delegations(DELEGATION_DRAIN_SECONDS)
         self.finish.set()
         _die_with_owner()
@@ -359,18 +372,17 @@ class WorkerControls:
                         state['event'].set()
 
     def approval(self, data):
-        from approval.gate import ack_gateway_approval, observe_gateway_settle
+        from approval.gate import observe_gateway_settle
         fields = {'request_id', 'command', 'description', 'allow_session', 'allow_permanent', 'smart_denied', 'edit'}
-        self.channel.send('approval', data={k: v for k, v in data.items() if k in fields})
-        ack_gateway_approval(self.route, data['request_id'])
-        # The settle observer fires when the wait ends by any path (answer, timeout, interrupt),
-        # mirroring clarify's prompt_settled: the owner drops the pending prompt, and a detached
-        # channel stops carrying it for replay to the next owner. An entry already gone settled
-        # before the observer could attach, so say so at once.
         prompt_id = data['request_id']
-        if not observe_gateway_settle(self.route, prompt_id,
-                                       lambda _reason: self.channel.send('prompt_settled', prompt_id=prompt_id)):
+        self.channel.send('approval', data={k: v for k, v in data.items() if k in fields})
+
+        def settled(_reason):
             self.channel.send('prompt_settled', prompt_id=prompt_id)
+
+        # Register after sending, so even an immediate answer cannot withdraw a not-yet-sent card.
+        if not observe_gateway_settle(self.route, prompt_id, settled):
+            settled(None)
 
     def clarify(self, questions):
         """clarify_tool's batch contract: ``callback(questions) -> {answers, outcome, notice?}``.
@@ -524,6 +536,31 @@ def adopt_execution(rpc, scope):
         raise
 
 
+def _adopt_worker(rpc, scope, channel):
+    """``worker.adopt`` for this turn's reservation. A detachable worker's owner can change while
+    adoption is in flight: the successor's newer epoch is accepted only once that successor has
+    reattached the control channel with it, and the turn's fence then follows it."""
+    from agent.runtime_session_store import WorkerOwnerUnavailable
+    try:
+        adopted = adopt_execution(rpc, scope)
+    except WorkerOwnerUnavailable:
+        # Discovery failed before anything was sent: retry once, only with a confirmed successor.
+        if channel is None or not channel.await_reattach(0):
+            raise
+        with channel.lock:
+            if channel.orphaned or channel.epoch is None or channel.epoch <= scope['epoch']:
+                raise
+        adopted = adopt_execution(rpc, scope)
+    if adopted['owner_epoch'] != scope['epoch']:
+        if channel is None or adopted['owner_epoch'] < scope['epoch'] or not channel.await_reattach(0):
+            raise RuntimeError('stale_epoch')
+        with channel.lock:
+            if channel.orphaned or channel.epoch != adopted['owner_epoch']:
+                raise RuntimeError('stale_epoch')
+            scope['epoch'] = channel.epoch
+    return adopted
+
+
 def execute(frame, channel, controls_in=None):
     # The owner RPC below imports gateway/config modules (hermes_cli.config, providers,
     # hermes_cli.plugins) transitively; the policy must already be frozen when they load.
@@ -536,13 +573,20 @@ def execute(frame, channel, controls_in=None):
     push_state(scope=Scope(LOCAL_TENANT, frame['home'], LOCAL_OWNER).for_turn(
         scope['session_id'], scope['execution_id'], Fence(scope['epoch'], scope['generation'])))
     rpc = WorkerRPC(frame['home'])
-    if 'detach_v1' in frame:
-        from agent.managed_worker_detach import DetachedRPC
+    detachable = 'detach_v1' in frame
+    # A detachable worker must notice owner EOF from adoption on (and while MCP discovery blocks):
+    # that EOF is what lets a successor reattach a worker whose owner stopped mid-adoption.
+    controls = WorkerControls(channel, frame['route'], controls_in) if detachable else None
+    if detachable:
+        from agent.managed_worker_detach.channel import DetachedRPC
         rpc = DetachedRPC(rpc, channel)
-    adopted = adopt_execution(rpc, scope)
-    if adopted['owner_epoch'] != scope['epoch']:
-        raise RuntimeError('stale_epoch')
+    adopted = _adopt_worker(rpc, scope, channel if detachable else None)
+    if scope['epoch'] != frame['scope']['epoch']:
+        push_state(scope=Scope(LOCAL_TENANT, frame['home'], LOCAL_OWNER).for_turn(
+            scope['session_id'], scope['execution_id'], Fence(scope['epoch'], scope['generation'])))
     store = RuntimeSessionStore(rpc, scope, outbox_dir(frame['home'], scope['execution_id']), adopted)
+    from agent.tool_dispatch_evidence import owner_requests_tool_dispatch
+    store.records_tool_dispatch = owner_requests_tool_dispatch(frame)
     from gateway.session_kanban import bind_worker_context
     bind_worker_context(frame)
     # Background processes a previous admission of this session started outlive that worker
@@ -563,11 +607,12 @@ def execute(frame, channel, controls_in=None):
     construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
     kanban = json.loads(policy.kanban_json) if policy.kanban_json else {}
     construct.update(chain_ownership(kanban))
-    controls = WorkerControls(channel, frame['route'], controls_in)
+    if controls is None:
+        controls = WorkerControls(channel, frame['route'], controls_in)
     # From here until the owner's finish, a persist that got no answer is resent, and the
     # owner's Stop, which this reader sees, ends the resends and any redial.
     store.stop_watch = controls
-    rpc.stopped = controls.stopped
+    (rpc.rpc if detachable else rpc).stopped = controls.stopped
     register_gateway_notify(frame['route'], controls.approval)
     agent = None
     turn_done = threading.Event()  # ends forward_activity
@@ -633,6 +678,8 @@ def execute(frame, channel, controls_in=None):
             if not _await_finish(controls, channel):
                 raise ValueError('managed_finish_timeout')
             store.finish()
+            if detachable:
+                controls.finish_persisted.set()
             channel.send('finished')
     finally:
         turn_done.set()
@@ -737,7 +784,7 @@ def main():
         controls_in = _claim_stdin_control()
         frame = validate_bootstrap(read_frame(controls_in))
         if 'detach_v1' in frame:
-            from agent.managed_worker_detach import DetachableChannel, detach_spec, identity
+            from agent.managed_worker_detach.channel import DetachableChannel, detach_spec, identity
             channel = DetachableChannel(channel.stream, detach_spec(frame), identity(frame['scope']))
         execute(frame, channel, controls_in)
     except Exception as exc:

@@ -7,6 +7,7 @@ import json
 import threading
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
+from tools.results import spill_session_text
 from agent.subagents import config as delegate_tool_config
 from agent.subagents.redaction import (
     parent_copy, redact_child_result, redact_child_text, redact_child_value, redact_summary,
@@ -172,10 +173,12 @@ _SUMMARY_HEADROOM_FRACTION = 0.5
 _MIN_SUMMARY_CHARS = 2000
 
 def _spill_summary_to_file(task_index: int, summary: str) -> Optional[str]:
-    """Write the full summary under ``cache/delegation`` (mounted read-only into remote backends via
-    ``credential_files._CACHE_DIRS``, so the parent's terminal/``read_file`` can page it on any backend). Absolute
-    path, or None on failure — the trimmed head+tail is still returned regardless."""
+    """Save the summary in the session container or cache/delegation, returning None on failure."""
     try:
+        from tools.terminal_tool import _docker_session_isolation_enabled
+        content = getattr(summary, "forced", summary)
+        if _docker_session_isolation_enabled():
+            return spill_session_text(content)
         from hermes_constants import get_hermes_dir
         import datetime as _dt
         cache_dir = get_hermes_dir("cache/delegation", "delegation_cache")
@@ -186,8 +189,11 @@ def _spill_summary_to_file(task_index: int, summary: str) -> Optional[str]:
         # remote backends whose container UID must be able to read it.
         # ``summary`` is already the forced, structure-preserving projection (_trim_summary_with_footer); a
         # second whole-text pass here would eat JSON delimiters and corrupt a valid structured answer.
-        write_text_exclusive(path, getattr(summary, "forced", summary), private=False)
-        return str(path)
+        write_text_exclusive(path, content, private=False)
+        # Session spills above already name the copy in the container. Only
+        # the host cache needs mapping to the agent's read_file environment.
+        from terminal_backends.credential_files import to_agent_visible_cache_path
+        return to_agent_visible_cache_path(str(path), fallback_to_host=False)
     except Exception as exc:
         logger.debug("Failed to spill subagent summary to file: %s", exc)
         return None
@@ -202,10 +208,6 @@ def _trim_summary_with_footer(summary: str, cap: int, task_index: int) -> tuple[
     # key body behind. Direct callers pass plain text: project it here (idempotent on already-forced text).
     forced = redact_child_text(summary) if hasattr(summary, "forced") else redact_summary(summary, True, True)
     spill_path = _spill_summary_to_file(task_index, forced)
-    if spill_path:
-        # Agent-visible path: the parent's read_file runs inside the active backend (#81984, #77015).
-        from terminal_backends.credential_files import to_agent_visible_cache_path
-        spill_path = to_agent_visible_cache_path(spill_path, fallback_to_host=False)
     model_text = _head_tail_with_footer(str(summary), cap, spill_path)
     return parent_copy(model_text, _head_tail_with_footer(forced, cap, spill_path)), spill_path
 

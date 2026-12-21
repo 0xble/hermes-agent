@@ -38,6 +38,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger("gateway.run")
 
 
+def _clear_followup_interrupt(adapter, session_key) -> None:
+    """The interrupted turn must not immediately interrupt its successor."""
+    active = getattr(adapter, "_active_sessions", None) if adapter else None
+    if active and session_key and session_key in active:
+        active[session_key].clear()
+
+
 def _reset_followup_tts(adapter, session_key, run_generation) -> None:
     # Clear the prior turn's streaming-TTS completion marker so the recursive turn isn't suppressed (#60671).
     _completed_turns = getattr(adapter, "_streaming_tts_completed_turns", None)
@@ -905,10 +912,7 @@ class GatewayTurnExecutionMixin:
         )
         logger.debug("Processing pending message: '%s...'", (pending or "")[:40])
 
-        # Clear the interrupt event so the recursive _run_agent isn't re-interrupted (infinite loop).
-        _active = getattr(adapter, "_active_sessions", None) if adapter else None
-        if _active and session_key and session_key in _active:
-            _active[session_key].clear()
+        _clear_followup_interrupt(adapter, session_key)
 
         # Cap recursion depth (user keeps sending while the agent keeps failing).
         # (#816)
@@ -957,6 +961,8 @@ class GatewayTurnExecutionMixin:
                     _clear_adapter, source.chat_id, next_message_id, _status_thread_metadata))
 
         _hook_adapter, _turn_event = prepared["hook_adapter"], prepared["turn_event"]
+        if self._followup_superseded(session_key, run_generation, source, pending_event, pending):
+            return result
         _private = self._reply_is_private(_turn_event)
         if not await self._rotate_durable_active_turn(session_key, _private, source, _turn_event, pending):
             return result
@@ -973,12 +979,14 @@ class GatewayTurnExecutionMixin:
         # place a queued/interrupting message ever runs, so base.py's hook site is never entered for it.
         # Resolve the adapter from the follow-up's OWN source — a multiplexed gateway can route it to a
         # different profile's adapter, and only that instance holds the per-message reaction state.
-        from gateway.run_turn_followup_ack import _followup_cancel_outcome, _run_followup_processing_hook
+        from gateway.run_turn_followup_ack import _close_superseded_followup, _followup_cancel_outcome, _run_followup_processing_hook
         await _run_followup_processing_hook(_hook_adapter, _turn_event, "on_processing_start")
         # The re-baseline sits inside the try: a /stop landing on its DB await must still close the marker
         # (the helper's own ``except Exception`` does not catch cancellation).
         try:
             await self._refresh_agent_cache_message_count(session_key, session_id)
+            if self._followup_superseded(session_key, run_generation, source, pending_event, pending):
+                return await _close_superseded_followup(_hook_adapter, _turn_event, result)
             from gateway.run_turn import GatewayTurnMixin
             if pending_event is not None and GatewayTurnMixin._is_gateway_wake(cast(Any, pending_event)):
                 next_message = await GatewayTurnMixin._internal_wake_input_at_execution(

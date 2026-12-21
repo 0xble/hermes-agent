@@ -1,33 +1,16 @@
-"""Exercise the installed readers against real gateway observations."""
+"""Check local delivery reports and the gateway JSONL evidence they consume."""
 
 import asyncio
-import importlib.util
 import json
 import os
-import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
 from gateway import reply_latency as latency
+from gateway.reply_latency_report import read_records
 from tests.gateway.test_reply_latency_logs import Adapter, event, records
-
-
-def reader(name):
-    root = Path.home() / 'Repos' / 'scripts'
-    if not root.is_dir():
-        pytest.skip('consumer integration requires ~/Repos/scripts checkout')
-    path = root / 'src' / 'hermes' / f'{name}.py'
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    # Match the script entrypoint's sibling imports without leaking them to other tests.
-    with (patch.object(sys, 'dont_write_bytecode', True),
-          patch.object(sys, 'path', [str(path.parent), *sys.path]),
-          patch.dict(sys.modules)):
-        spec.loader.exec_module(module)
-    return module
 
 
 def sink_rows(home=None):
@@ -38,8 +21,6 @@ def sink_rows(home=None):
 
 @pytest.mark.asyncio
 async def test_progress_is_visible_before_a_confirmed_text_reply(caplog):
-    from gateway.reply_latency_report import read_records
-
     caplog.set_level('INFO', logger='gateway.reply_latency')
     adapter = Adapter()
     incoming = event(adapter, 'inbound')
@@ -60,8 +41,7 @@ async def test_progress_is_visible_before_a_confirmed_text_reply(caplog):
 
 
 @pytest.mark.asyncio
-async def test_factory_reader_accepts_writer_and_proves_window_coverage(monkeypatch):
-    consumer = reader('factory_kpis')
+async def test_report_keeps_the_original_receipt_and_evidence_covers_the_window(monkeypatch):
     clock = [1800000000.0]
     monkeypatch.setattr(latency, 'time', SimpleNamespace(time=lambda: clock[0]))
     adapter = Adapter()
@@ -86,20 +66,20 @@ async def test_factory_reader_accepts_writer_and_proves_window_coverage(monkeypa
     # An idle checkpoint extends coverage without inventing a reply.
     clock[0] += 60
     latency.record_coverage()
-    evidence = consumer.reply_evidence(Path(os.environ['HERMES_HOME']) / 'logs',
-                                       1800000000, clock[0], clock[0])
-    assert evidence['errors'] == []
-    assert evidence['coverage'] is True
-    assert list(evidence['replies'].values()) == [{
-        'received': 1800000000.0, 'admitted': 1800000000.0, 'agent_start': 1800000000.0,
-        'first_visible': 1800000002.0, 'first_reply': 1800000005.0,
-    }]
+    checkpoints = [r for r in sink_rows() if r['event'] == 'coverage']
+    assert checkpoints[-1]['timestamp'] == clock[0]
+    assert [r['coverage_start'] for r in checkpoints] == [1800000000.0] + [
+        r['timestamp'] for r in checkpoints[:-1]]
+    cohort, = read_records()
+    assert cohort['received'] == cohort['admitted'] == cohort['agent_start'] == 1800000000.0
+    assert cohort['first_visible'] == 1800000002.0
+    assert cohort['final_delivery'] == 1800000005.0
+    assert [r['timestamp'] for r in sink_rows() if r['event'] == 'first_reply'] == [1800000005.0]
 
 
-def test_idless_receipts_are_unique_and_factory_can_pair_each_reply():
+def test_idless_receipts_are_unique_and_pair_each_reply():
     from gateway.session_envelope import snapshot_native, restore_native
 
-    consumer = reader('factory_kpis')
     adapter = Adapter()
     codec = SimpleNamespace(
         config=SimpleNamespace(multiplex_profiles=False),
@@ -118,14 +98,13 @@ def test_idless_receipts_are_unique_and_factory_can_pair_each_reply():
         assert receipt.identity['receipt_id'] == original.identity['receipt_id']
         latency.record_final_reply(receipt, 'Answer', SimpleNamespace(success=True))
     for row in sink_rows():
-        consumer.merge_reply(replies, row)
+        if row['event'] in {'received', 'first_reply'}:
+            replies.setdefault(row['receipt_id'], []).append(row['event'])
     assert len(replies) == 2
-    assert all({'received', 'first_reply'} <= row.keys() for row in replies.values())
+    assert all(events[0] == 'received' and events.count('first_reply') == 1 for events in replies.values())
 
 
 def test_process_sequence_spans_profiles_without_merging_their_inputs():
-    from gateway.reply_latency_report import read_records
-
     for profile in ('default', 'secondary'):
         incoming = event(Adapter(), 'same-message')
         incoming.source.profile = profile
@@ -162,8 +141,6 @@ async def test_failed_native_finalize_rolls_back_without_final_observation():
 
 
 def test_report_skips_bad_utf8_and_unreadable_files_with_counts(tmp_path, caplog, monkeypatch):
-    from gateway.reply_latency_report import read_records
-
     row = dict(platform='telegram', chat_id='c', thread_id=None, message_id='m',
                event='received', timestamp=100)
     good = json.dumps(row).encode() + b'\n'
@@ -230,7 +207,7 @@ def test_receipt_sink_uses_isolated_home_even_inside_foreign_profile_scope(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_intentional_human_silence_is_recorded_for_factory_reader(monkeypatch, tmp_path):
+async def test_intentional_human_silence_is_recorded_without_a_reply(monkeypatch, tmp_path):
     from unittest.mock import AsyncMock
     from tests.gateway.test_gateway_silence_tokens import _event, _runner
 
@@ -245,9 +222,7 @@ async def test_intentional_human_silence_is_recorded_for_factory_reader(monkeypa
     rows = [r for r in sink_rows() if r['event'] == 'no_reply']
     assert len(rows) == 1
     assert rows[0]['message_id'] == receipt.identity['message_id']
-    consumer = reader('factory_kpis')
-    replies = {}
-    for row in sink_rows():
-        consumer.merge_reply(replies, row)
-    assert len(replies) == 1
-    assert 'no_reply' in next(iter(replies.values()))
+    assert rows[0]['receipt_id'] == receipt.identity['receipt_id']
+    assert not any(r['event'] in {'first_reply', 'final_delivery'} for r in sink_rows())
+    cohort, = read_records()
+    assert cohort['message_id'] == receipt.identity['message_id'] and 'final_delivery' not in cohort

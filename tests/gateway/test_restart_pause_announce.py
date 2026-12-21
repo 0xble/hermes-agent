@@ -287,7 +287,11 @@ async def test_no_notice_when_no_person_is_waiting(tmp_path, monkeypatch, boot):
     from gateway.session_envelope import snapshot_native
     runner, _adapter, source, sent = _gateway(tmp_path, monkeypatch)
     if boot == 'left-unknown':
+        from unittest.mock import AsyncMock
+
+        # Both boot and the live drain now attempt resolution. Simulate a refusal in both.
         monkeypatch.setattr('gateway.session_unattended_unknown.settle_recovered_unattended', lambda db, epoch: 0)
+        monkeypatch.setattr('gateway.session_unattended_unknown.settle_unattended_unknown', AsyncMock(return_value=False))
     try:
         first = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='old')
         first._schedule = lambda ref: None

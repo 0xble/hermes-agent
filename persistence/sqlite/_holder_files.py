@@ -9,6 +9,7 @@ import errno
 import os
 import sqlite3
 import stat
+import struct
 
 
 # Live-DB guard knobs live HERE (not in ``_state.guard``): the hermetic conftest monkeypatches
@@ -18,6 +19,39 @@ _STATE_DB_GUARD_BYPASS = False
 
 
 _STATE_DB_GUARD_EXTRA_DENY_ROOTS: tuple[Path, ...] = ()
+
+
+def _wal_header_damage(db_path: Path) -> str | None:
+    """Why the -wal header is not one SQLite wrote, or None (absent or empty WAL is fine).
+
+    A handle that never read the damage still trusts its -shm index, so a checkpoint copies whatever
+    now sits at those -wal offsets over the main file (#146297 scenario B). O(1): magic, version,
+    page size and header checksum. SQLite holds no POSIX locks on -wal (they live on the main file
+    and -shm), so this plain open/close cancels none of the process's locks."""
+    wal_path = os.fspath(db_path) + "-wal"
+    try:
+        with open(wal_path, "rb") as fh:
+            head = fh.read(32)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"an unreadable WAL header ({exc})"
+    if not head:
+        return None
+    if len(head) < 32:
+        return f"a truncated WAL header ({len(head)} bytes)"
+    magic, version, page_size = struct.unpack(">III", head[:12])
+    if (magic not in (0x377F0682, 0x377F0683) or version != 3007000
+            or page_size & (page_size - 1) or not 512 <= page_size <= 65536):
+        return "a WAL header SQLite did not write"
+    words = struct.unpack(("<", ">")[magic & 1] + "6I", head[:24])
+    s0 = s1 = 0
+    for i in range(0, 6, 2):
+        s0 = (s0 + words[i] + s1) & 0xFFFFFFFF
+        s1 = (s1 + words[i + 1] + s0) & 0xFFFFFFFF
+    if (s0, s1) != struct.unpack(">II", head[24:32]):
+        return "a WAL header with a bad checksum"
+    return None
 
 
 def _ensure_test_isolation(db_path: Path) -> None:

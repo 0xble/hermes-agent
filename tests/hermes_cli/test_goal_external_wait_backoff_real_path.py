@@ -658,7 +658,7 @@ def test_real_cli_tui_input_provenance_reaches_goal_evaluator_as_automatic(herme
     # CLIChatTurnMixin's program status and resume reporters, not composed here.
     tui._sync_program_status = lambda: None
     tui._sync_program_resume = lambda **_kwargs: None
-    tui._tui_after_turn = lambda: tui._maybe_continue_goal_after_turn()
+    tui._tui_after_turn = tui._maybe_continue_goal_after_turn
     def chat(*_args, **_kwargs):
         tui.conversation_history = [{"role": "assistant", "content": "automatic result"}]
         tui._last_turn_started = True

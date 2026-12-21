@@ -41,10 +41,10 @@ def record_stall(*, session_key: str, session_id: str, section: str, message: st
     key, now = _key(session_id, section, message), time.time()
 
     def write(conn):
-        row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
-        if row is not None:
+        raw = conn.get(key)
+        if raw is not None:
             try:
-                existing = json.loads(row[0])
+                existing = json.loads(raw)
             except (TypeError, ValueError):
                 existing = {}
             if now - float(existing.get("created_at") or 0) < REWAKE_AFTER_SECONDS:
@@ -76,8 +76,11 @@ def pending() -> list[dict[str, Any]]:
             continue
         out.append(record)
     if stale:
-        db.state_meta.transaction(lambda conn: conn.executemany(
-            "DELETE FROM state_meta WHERE key = ?", [(key,) for key in stale]))
+        def remove(conn):
+            for key in stale:
+                conn.delete(key)
+
+        db.state_meta.transaction(remove)
     return out
 
 
@@ -88,10 +91,10 @@ def settle(key: str, outcome: str) -> Optional[dict[str, Any]]:
         return None
 
     def write(conn):
-        row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
-        if row is None:
+        raw = conn.get(key)
+        if raw is None:
             return None
-        record = json.loads(row[0])
+        record = json.loads(raw)
         record["settled"] = outcome
         conn.set(key, json.dumps(record, ensure_ascii=False))
         return record

@@ -1,4 +1,4 @@
-"""Process-owned JSONL evidence for the local factory KPI reader."""
+"""Process-owned JSONL evidence for local gateway delivery reports."""
 
 from __future__ import annotations
 

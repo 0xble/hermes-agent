@@ -141,6 +141,7 @@ async def test_queued_followup_runs_with_its_own_origin_and_restores_head(head, 
     runner._refresh_agent_cache_message_count = AsyncMock()
     runner._persist_prompt_pins = AsyncMock()
     runner._pinned_channel_inputs = lambda key, prompt, source, internal=False: (prompt, source)
+    assert runner._begin_session_run_generation(runner._session_key_for_source(None)) == 1
     pending_event = _event(**pending)
     turn_ctx = SimpleNamespace(
         source=pending_event.source, session_id="sid", session_key="agent:main:local:dm:chat",

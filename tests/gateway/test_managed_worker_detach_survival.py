@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import shutil
 import time
 
@@ -23,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKER = textwrap.dedent('''
     import os, sys, threading, time
     import agent.managed_worker as mw
-    from agent.managed_worker_detach import DetachableChannel
+    from agent.managed_worker_detach.channel import DetachableChannel
     pipe = os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0)
     channel = DetachableChannel(pipe, sys.argv[1], {'pid': os.getpid(), 'birth': 1.5,
                                                     'execution_id': 'admission-worker:x', 'generation': 3})
@@ -114,7 +115,7 @@ def test_detached_worker_outlives_its_owner_and_reattaches_to_the_next_one():
 
 def _channel():
     import io
-    from agent.managed_worker_detach import DetachableChannel
+    from agent.managed_worker_detach.channel import DetachableChannel
     stream = io.BytesIO()
     channel = DetachableChannel(stream, '/tmp/hmw-test.sock', {'pid': 1, 'birth': 1.0,
                                                                'execution_id': 'admission-worker:x', 'generation': 1})
@@ -156,6 +157,8 @@ def test_an_orphaned_prompt_that_settles_is_scrubbed_from_the_buffer():
 
 class _FakeChannel:
     def __init__(self):
+        self.lock = threading.RLock()
+        self.orphaned, self.reattached_at = False, None
         self.attachments, self.epoch, self.reattaches = 0, None, 0
 
     def await_reattach(self, seen):
@@ -163,22 +166,24 @@ class _FakeChannel:
         if self.reattaches > 1:
             return False
         self.attachments, self.epoch = seen + 1, 2
+        self.reattached_at = time.monotonic()
         return True
 
 
 def _detached_rpc(monkeypatch, outcomes):
     import types as _types
-    import agent.managed_worker_detach as detach
+    import agent.managed_worker_detach.channel as detach
     calls = []
 
-    def rpc(method, **params):
+    def rpc(method, *, _attachment, **params):
+        assert _attachment == int(bool(calls))
         calls.append(params.get('epoch'))
         outcome = outcomes[min(len(calls) - 1, len(outcomes) - 1)]
         if isinstance(outcome, BaseException):
             raise outcome
         return outcome
 
-    monkeypatch.setattr(detach, 'REATTACH_SERVE_SECONDS', 0.2)
+    monkeypatch.setattr(detach, 'REATTACH_SERVE_SECONDS', 5)
     monkeypatch.setattr(detach, 'time', _types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda _s: None))
     return detach.DetachedRPC(rpc, _FakeChannel()), calls
 
@@ -198,10 +203,10 @@ def test_a_definitive_refusal_after_reattach_fails_at_once(monkeypatch):
 
 @pytest.mark.platforms("linux", "macos")
 def test_a_link_still_coming_up_after_reattach_keeps_retrying(monkeypatch):
-    from agent.runtime_session_store import WorkerOwnerLinkLost
+    from agent.runtime_session_store import WorkerOwnerLinkLost, WorkerOwnerUnreachable
     rpc, calls = _detached_rpc(monkeypatch, [WorkerOwnerLinkLost('owner_link_lost'),
-                                             WorkerOwnerLinkLost('owner_unavailable'),
-                                             WorkerOwnerLinkLost('owner_unavailable'), {'ok': True}])
+                                             WorkerOwnerUnreachable('owner_unavailable'),
+                                             WorkerOwnerUnreachable('owner_unavailable'), {'ok': True}])
     assert rpc('worker.persist', epoch=1) == {'ok': True}
     assert calls == [1, 2, 2, 2]
 
@@ -216,16 +221,28 @@ def test_the_pre_spawn_gates_never_settle_a_resumed_claim(monkeypatch, with_resu
     from types import SimpleNamespace
     import gateway.session_managed_worker as managed
 
-    async def resumed(_authority, _ref, _row, _policy):
+    from unittest.mock import AsyncMock
+    from gateway.session_authority import LiveSession, SessionAuthority
+
+    record = {'execution_id': 'admission-worker:x'} if with_resume else None
+
+    async def resumed(_authority, _ref, _row, actual):
+        assert actual is record and actual is not None
         return 'reattached'
 
-    monkeypatch.setattr(managed, 'execute_managed', resumed)
+    async def fresh(authority, ref, row):
+        return await managed.admit_managed(authority, ref, row, SimpleNamespace(cwd='/nope-hmw'))
+
+    monkeypatch.setattr(managed, 'resume_managed', resumed)
+    monkeypatch.setattr('gateway.session_finite.execute_finite_admission', fresh)
+    monkeypatch.setattr('gateway.session_open.settled', AsyncMock())
     monkeypatch.setattr('gateway.session_policy.workspace_ready', lambda _policy: False)
-    authority = SimpleNamespace(
-        detached_resumes={'a1': {'execution_id': 'admission-worker:x'}} if with_resume else {},
-        pending_results={})
+    monkeypatch.setattr('gateway.session_policy.recover_workspace', lambda *_: None)
+    authority = SimpleNamespace(pending_results={}, executing={'s': {}})
+    live = LiveSession(SimpleNamespace(platform=None), 'route')
     row = {'admission_id': 'a1', 'payload': {}}
-    result = asyncio.run(managed.admit_managed(
-        authority, SimpleNamespace(session_id='s'), row, SimpleNamespace(cwd='/nope-hmw')))
+    result, outcome = asyncio.run(SessionAuthority._execute_claimed(
+        authority, SimpleNamespace(session_id='s'), live, row, resume=record))
+    assert outcome == 'completed' and not authority.executing
     assert (result == 'reattached') is with_resume
     assert ('a1' in authority.pending_results) is not with_resume

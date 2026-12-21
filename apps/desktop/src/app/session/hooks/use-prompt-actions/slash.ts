@@ -89,6 +89,7 @@ import { resolveTargetSessionId } from './resolve-target-session'
 import { desktopReadCommandHandlers } from './slash-desktop-commands'
 import { createSlashMessage, type SlashAttachmentSync } from './slash-message'
 import { sessionCommandHandlers } from './slash-session-commands'
+import { stopInterruptParams } from './stop-turn'
 import { captureSubmissionDestination } from './submission-destination'
 import {
   type GatewayRequest,
@@ -608,6 +609,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           const queued = options?.fromQueue
             ? 'idle'
             : queueKickoffIfSessionBusy({
+                goalResume: dispatch.type === 'send' ? dispatch.goalResume : undefined,
                 ...(dispatch.type === 'send' && dispatch.moaToken ? { moaToken: dispatch.moaToken } : {}),
                 displayText,
                 foregroundBusy: busyRef.current,
@@ -710,6 +712,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           // invocation the gateway projected, or one read from the payload
           // when the backend is older than this app.
           const displayText = dispatchDisplayText(dispatch, message)
+          const goalResume = dispatch.type === 'send' ? dispatch.goalResume : undefined
 
           if (parkKickoff(dispatch, message, displayText)) {
             return
@@ -732,6 +735,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             sessionId,
             storedSessionId,
             displayText,
+            goalResume,
             submission_id: submissionId,
             destination
           })
@@ -931,7 +935,8 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             ;({ sessionId: stopSessionId } = await withSessionNotFoundResume(
               initialSessionId,
               storedSessionId,
-              liveId => requestGateway('session.interrupt', { session_id: liveId }),
+              liveId =>
+                requestGateway('session.interrupt', stopInterruptParams(liveId, [storedSessionId, initialSessionId], 'slash')),
               {
                 requestGateway,
                 onRecovered: recoveredId => {

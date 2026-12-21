@@ -129,9 +129,9 @@ def test_handoff_survives_child_cleanup_and_transfers_completion(
     assert child.closed and not proc.exited
     assert entry["handed_off_processes"][0]["session_id"] == proc.id
     from agent.completion_notices.rendering import _process_accounting_lines
-    from gateway.run import _parse_session_key
+    from gateway.session import parse_session_key
     assert "Handed off to you:" in "\n".join(_process_accounting_lines(entry))
-    parsed_route = _parse_session_key(proc.session_key)
+    parsed_route = parse_session_key(proc.session_key)
     assert parsed_route is not None and parsed_route["chat_type"] == "group"
     assert reg.running_owned_by(child._subagent_id) == []
     assert proc.owner_task_id == parent._current_task_id

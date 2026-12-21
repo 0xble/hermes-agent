@@ -484,8 +484,7 @@ def load_loop(session_id: str, *, cursor=None) -> Optional[LoopState]:
     if db is None:
         return None
     if cursor is not None:
-        row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
-        raw = row[0] if row else None
+        raw = cursor.get(_meta_key(session_id))
     else:
         raw = _db_op("get_meta", lambda: db.state_meta.get(_meta_key(session_id)))
     state = _parse_state(raw, session_id) if raw else None
@@ -537,8 +536,8 @@ def save_loop(session_id: str, state: Optional[LoopState] = None, *, cursor=None
     key = _meta_key(session_id)
 
     def write(conn):
-        row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
-        stored = _parse_state(row[0]) if row and row[0] else None
+        raw = conn.get(key)
+        stored = _parse_state(raw) if raw else None
         original = stored.to_json() if stored is not None else None
         live = _parse_state(original) if original is not None else None
         result = apply(live) if apply is not None else None
@@ -635,8 +634,7 @@ def migrate_loop_to_session(old_session_id: str, new_session_id: str, *, reason:
             # the child or clear a newer parent. Both writes share this stored-row transaction.
             current = load_loop(old_session_id, cursor=conn)
             if (current is None or current.to_json() != expected
-                    or conn.execute("SELECT value FROM state_meta WHERE key = ?",
-                                    (_meta_key(new_session_id),)).fetchone() is not None):
+                    or conn.get(_meta_key(new_session_id)) is not None):
                 return False
             save_loop(new_session_id, current, cursor=conn)
             retired = LoopState.from_json(expected)
@@ -1384,7 +1382,7 @@ class LoopManager(LoopRevisionsMixin):
             if verdict == "done":
                 return self._stop("done", f"stop condition met: {reason}",
                                   f"✓ Loop finished after {ticks} — {reason}", **judged)
-            if verdict in ("blocked", "needs_user"):
+            if verdict in ("blocked", "needs_user", "needs_external"):
                 # An unachievable stop condition is no-progress evidence, not a terminal loop
                 # failure. Keep the loop active and use the shared quiet ladder before retrying.
                 why = (f"stop condition needs user action: {reason}" if verdict == "needs_user"

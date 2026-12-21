@@ -463,7 +463,7 @@ async def test_a_turn_a_person_steered_into_is_not_re_offered(tmp_path, monkeypa
         if kind == 'queued':
             authority.steer_transfers[ref.session_id] = (row['generation'], {'steered-admission': True})
         else:
-            authority.pending_steers[ref.session_id] = (row['generation'], [('latched text', None)])
+            authority.pending_steers[ref.session_id] = (row['generation'], [('latched text', None, None, True)])
             if kind == 'adopted':
                 from tests.gateway.test_prompt_queued_controls import Agent
                 agent = Agent()
