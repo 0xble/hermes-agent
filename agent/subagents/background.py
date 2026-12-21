@@ -17,7 +17,6 @@ import hashlib
 import json
 import logging
 import os
-import sqlite3
 import threading
 import time
 import uuid
@@ -272,27 +271,6 @@ def _ledger():
         raise WorkerPersistenceError("worker_delegation_ledger_unavailable")
     from persistence_assembly import open_persistence  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     return open_persistence(_scope())
-
-
-def open_state_db(path: Path, db_label: str) -> sqlite3.Connection:
-    """A short-lived writer connection to a profile's ``state.db`` that never resurrects a removed named profile
-    (#123265) and keeps the file and its sidecars owner-only (0600, as ``hermes_state.SessionDB`` does)."""
-    from hermes_cli.sqlite_util import open_db
-    from hermes_constants import mkdir_under_hermes_home
-    from hermes_state import _secure_state_db_files
-    mkdir_under_hermes_home(path.parent)
-    _secure_state_db_files(path, create_main=True)
-    identity = _db_identity(path)
-    # wal=False: SessionDB owns state.db's journal mode (_initialize_schema applies the barriers).
-    conn = open_db(path, db_label=db_label, busy_timeout_ms=10_000,
-                   wal=False, row_factory=None,
-                   initialize=lambda conn: _initialize_schema(conn, identity=identity))
-    try:
-        _secure_state_db_files(path)
-    except BaseException:
-        conn.close()
-        raise
-    return conn
 
 
 def active_count(*, home: Optional[Path] = None) -> int:
@@ -1972,7 +1950,7 @@ def _reset_for_tests() -> None:
 
 
 from tools.async_delegation_ledger import (
-    _SCHEMA_READY, _SCHEMA_READY_LOCK, _db_identity,
+    _SCHEMA_READY, _SCHEMA_READY_LOCK,
     _db_path, _connect, _initialize_schema, _transaction, _capture_routing_origin, _persist_dispatch,
     _persist_transition, _persist_transition_group, _durable_state, _log_pruned_ids,
     _prune_durable_records, _persist_completion, _attach_retry_note, _stamp_resume_availability,

@@ -14,7 +14,6 @@ from pathlib import Path
 from agent.subagents import worker_ledger as worker_store
 from gateway import status as gateway_status
 from persistence import AuthorityRefusal
-from persistence.sqlite.authority import coordination, subagents
 from tools import delegation_resume
 
 
@@ -159,11 +158,12 @@ def _persist_dispatch(record: dict[str, Any], *siblings: dict[str, Any]) -> None
     if remote := worker_ledger():
         return remote.dispatch(record, siblings)
 
+    from persistence.sqlite.authority.coordination import reserve_report_slot  # health: allow PLC0415 -- remote dispatch skips loading the local SQLite backend (43 ms cold)
     now = time.time()
     owner_started_at = gateway_status.get_process_start_time(os.getpid())
     units = [(item, _dispatch_task(item, now, _ROUTING_KEYS)) for item in (record, *siblings)]
     with _DB_LOCK, _transaction(immediate=True) as conn:
-        coordination.reserve_report_slot(conn, [item["delegation_id"] for item, _ in units])
+        reserve_report_slot(conn, [item["delegation_id"] for item, _ in units])
         # Reject the whole split before inserting any sibling. Expiring the previous
         # retry claim is itself a durable outcome and must commit on refusal.
         admission_error = next((error for item, payload in units if (
@@ -283,7 +283,7 @@ def _prune_durable_records() -> None:
     require_ledger_owner()
     # The row a waiting child reports on is neither deleted nor counted against a cap: a silent unit is
     # 'delivered', the first kind the caps delete, and its one give-up failure is routed through that row.
-    keep = subagents.KEEP_PROTECTED_ROUTES_SQL
+    from persistence.sqlite.authority.subagents import KEEP_PROTECTED_ROUTES_SQL as keep  # health: allow PLC0415 -- only the local ledger owner loads the SQLite backend (43 ms cold)
     cutoff = time.time() - _DURABLE_RETENTION_SECONDS
     from tools.delegation_resume import classify_armed
     classify_armed()

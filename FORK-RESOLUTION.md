@@ -6,7 +6,8 @@ The [previous reconciliation](https://github.com/0xble/hermes-agent/blob/cefa664
 remains with that base.
 
 For each path, compare added lines in `git diff --no-renames -U0` from v1.0.7 to the fork
-base with added lines from v1.0.8 to the merge. Match exact text in the same path,
+base with added lines from v1.0.8 to the integration, including its follow-up
+commits. Match exact text in the same path,
 consuming each occurrence once in source order. The ranges identify unmatched lines
 in the fork base, including blank lines. This record replaces its predecessor and
 excludes itself. The explanations describe what happened to the behavior behind
@@ -18,8 +19,9 @@ in the comparison.
 Use the published tag and its dependency versions, keeping the fork's document extras and
 platform markers. Preserve the Hindsight dependency constraint. The desktop release and
 language pack workflows stay in test fixtures. The fork does not publish those artifacts.
-Carry the source checks, package and launcher adaptations forward. Refresh the reflection
-inventory for the upstream module moves and keep the test guard isolated from real profiles.
+Carry the source checks, package and launcher adaptations forward. Copy the split test runner
+package into both CI fixtures. Refresh the reflection inventory for the upstream module moves
+and keep the test guard isolated from real profiles.
 
 - `MAINTENANCE.md` 9–12, 176, 623–624
 - `hermes_cli/inventory.py` 160
@@ -28,6 +30,7 @@ inventory for the upstream module moves and keep the test guard isolated from re
 - `pm/packages.py` 875
 - `pyproject.toml` 242–243, 251
 - `scripts/boundary_lint_baseline.json` 709, 721, 723, 728
+- `scripts/ci/tests/test_python_scratch.py` 106–110, 145–149
 - `tests/_fixtures/live_system_guard.py` 942
 - `tests/fixtures/upstream_release_workflows/README.md` 1, 3
 - `tests/fixtures/upstream_release_workflows/desktop-release-linux.yml` 160, 176
@@ -97,13 +100,15 @@ duplicate rows separately.
 
 Adopt the upstream reservation, handoff and replay paths and the split detach package. Keep
 macOS peer checks, process birth checks, bounded reattachment and a durable Stop tied to the
-reservation. A handed-off owner refuses further controls. Use the release's 64 MiB receipt
-limit and a bounded journal and transport. Drop the staged writer and the 1,000-row refusal.
-Keep the consumer for older staged receipts. Optional archive refusal must leave mandatory
-writes usable. See [worker handoff](maintenance/managed-worker-restart-survival.md) and
-[outbox capacity](maintenance/worker-outbox-capacity.md).
+reservation. A handed-off owner refuses further controls. Keep reading the original pipe after
+the finish acknowledgement until the result is durable or a successor takes over. Use the
+release's 64 MiB receipt limit and a bounded journal and transport. Drop the staged writer and
+the 1,000-row refusal. Keep the consumer for older staged receipts. Optional archive refusal
+must leave mandatory writes usable. See [worker
+handoff](maintenance/managed-worker-restart-survival.md) and [outbox
+capacity](maintenance/worker-outbox-capacity.md).
 
-- `agent/managed_worker.py` 150, 269, 279–281, 311–312, 314–316, 318–326, 328–332, 334, 336–337, 342–351, 353–359, 362, 366–373, 445, 539–542, 570, 633, 649–655, 682, 692–693, 739–741, 751–753
+- `agent/managed_worker.py` 120–122, 135, 150, 269, 279–281, 311–312, 314–316, 318–326, 328–332, 334, 336–337, 342–351, 353–359, 362, 366–373, 445, 539–542, 570, 633, 649–655, 692–693, 739–741, 751–753
 - `agent/managed_worker_detach.py` 1–254
 - `agent/runtime_session_child.py` 65–68
 - `agent/runtime_session_compression.py` 38–45, 48–50, 53–65, 74, 77, 80–99, 101–147, 229–234, 241–242, 251, 255, 260, 278, 284, 289, 292–293
@@ -115,7 +120,7 @@ writes usable. See [worker handoff](maintenance/managed-worker-restart-survival.
 - `gateway/session_worker.py` 112
 - `gateway/session_worker_reservation.py` 63–64, 75–77, 84
 - `maintenance/managed-worker-restart-survival.md` 6, 10–15, 19, 21, 23
-- `maintenance/worker-outbox-capacity.md` 5, 7–13, 15–23, 25–27, 31–33, 35–39, 41–48, 50–56, 162, 164–190
+- `maintenance/worker-outbox-capacity.md` 5, 7–13, 15–23, 25–27, 31–33, 35–39, 41–48, 50–56, 60–65, 162, 164–168, 170–190
 - `persistence/sqlite/workers/_compression.py` 21, 261, 324–325
 - `persistence/sqlite/workers/_gateway.py` 19, 50, 92–94
 - `persistence/sqlite/workers/_receipt.py` 221–224, 226, 228, 230
@@ -135,12 +140,13 @@ writes usable. See [worker handoff](maintenance/managed-worker-restart-survival.
 
 Reserve report capacity for every unit in one transaction before starting a split call. Use
 the native registration and withdrawal sequence with the fork's retry lineage, origin routing
-and delivery claims. Keep worker dispatch on owner receipts. Share retry cancellation and move
-registration tests alongside their helpers. Respect the parent when a completion competes with
-an existing reply.
+and delivery claims. Keep worker dispatch on owner receipts. Load the SQLite report limit and
+protected route rules only for the local ledger. Remove the unused background database opener
+and its access exception. Share retry cancellation and move registration tests alongside their
+helpers. Respect the parent when a completion competes with an existing reply.
 
 - `agent/subagent_lifecycle.py` 296, 299–300
-- `agent/subagents/background.py` 420–421, 827, 829–831, 846, 862, 864, 868–871, 873, 875–882, 884–891, 893–895, 897–898, 901–904, 906–909, 911–917, 919–928, 930–933, 935–944, 965, 969, 1022, 1121, 1308, 1323, 1391, 1583, 1722, 1802–1807, 1809–1812, 1829, 1841, 1861
+- `agent/subagents/background.py` 20, 258–270, 272–276, 420–421, 827, 829–831, 846, 862, 864, 868–871, 873, 875–882, 884–891, 893–895, 897–898, 901–904, 906–909, 911–917, 919–928, 930–933, 935–944, 965, 969, 1022, 1121, 1308, 1323, 1391, 1583, 1722, 1802–1812, 1829, 1841, 1861, 1906, 1914–1915
 - `agent/subagents/batch.py` 19, 433, 500, 542, 548, 611, 634–637, 650–653, 655–659, 662–704, 706, 709–715
 - `agent/subagents/child_run.py` 740, 742–747, 749–751, 756–764, 774
 - `agent/subagents/config.py` 568

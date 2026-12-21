@@ -9,16 +9,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent.managed_worker import WorkerControls, encode_frame, read_frame
+from agent.managed_worker import RawLines, WorkerControls, encode_frame, read_frame
 from agent.managed_worker_detach.channel import DetachableChannel
 from gateway.session_managed_worker import _prompt_frame
 from approval import gate as approval
 from approval.gateway_wait import _await_gateway_decision
 
 
-@pytest.mark.platforms('linux')
+@pytest.mark.platforms('posix')
+@pytest.mark.parametrize('raw', [True, False], ids=['first-owner', 'buffered'])
 @pytest.mark.parametrize('persisted', [False, True])
-def test_detachable_controls_observe_owner_eof_until_finish_persisted(monkeypatch, persisted):
+def test_detachable_controls_observe_owner_eof_until_finish_persisted(monkeypatch, persisted, raw):
     """Acknowledgment is not persistence; a completed finish needs no owner."""
     import agent.managed_worker as worker
 
@@ -33,7 +34,8 @@ def test_detachable_controls_observe_owner_eof_until_finish_persisted(monkeypatc
     monkeypatch.setattr(worker, '_die_with_owner', lambda: None)
     with os.fdopen(read_fd, 'rb') as reader, os.fdopen(write_fd, 'wb', buffering=0) as writer:
         monkeypatch.setattr(sys, 'stdin', SimpleNamespace(buffer=reader))
-        controls = WorkerControls(Channel(), 'fixture')
+        stream = RawLines(reader.fileno()) if raw else None
+        controls = WorkerControls(Channel(), 'fixture', stream)
         try:
             writer.write(encode_frame({'type': 'finish'}))
             assert controls.finish.wait(3)

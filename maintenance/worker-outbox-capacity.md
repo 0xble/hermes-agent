@@ -31,12 +31,18 @@ writes until upstream handles both without changing receipt identity.
 
 ## Capacity policy by call site
 
-One mechanism owns the policy: `_apply(..., best_effort=False)` latches capacity
-failures by default, including when a caller catches the exception. Only the
-worker's `archive_and_compact_best_effort` capability opts in to non-sticky
-admission. Non-worker stores keep their existing `archive_and_compact` call.
-Neither opt-in bypasses existing pending/fatal failures, filesystem errors or
-uncertain RPC outcomes. No mandatory call site needs a separate return-value rule.
+By default, `_apply(..., best_effort=False)` remembers a capacity failure
+even if the caller catches it. A worker can keep the original transcript
+after a refused prune. Both `archive_and_compact_best_effort` and
+`rewrite_pruned_rows` request that behavior explicitly.
+
+The native worker also recognizes a prune when `archive_and_compact` receives
+`held_for_cas` without a lock holder. Reserve that combination for optional
+work. A mandatory handoff must supply the holder or omit the comparison rows.
+[The long transcript test](../tests/persistence_sqlite/workers/test_runtime_worker_long_prune.py)
+checks that refusing such a prune leaves the journal and transcript unchanged.
+These exceptions apply only to capacity refusals before sending. Pending writes,
+filesystem failures and uncertain RPC outcomes still block later writes.
 
 | Call site | Class | Capacity behavior |
 | --- | --- | --- |

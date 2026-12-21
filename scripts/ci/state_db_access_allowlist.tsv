@@ -3,7 +3,6 @@
 hermes_cli/backup_sqlite.py	integrity check of the emergency snapshot copy; stdlib-only so Desktop runs it without app imports
 
 # Existing personal fork access carried from v1.0.7. Remove each path as its operations move into persistence.
-agent/subagents/background.py	opens the profile delegation ledger under the startup lock for short-lived worker transactions
 gateway/lifecycle_ledger.py	runs the startup integrity probe with a bounded deadline and lease renewal
 gateway/run_goals.py	checks admission of a continuation under the same lock that hands it to the watcher
 gateway/shutdown_goal_wakes.py	checks successor admissions while preserving pending goal wakes at shutdown
