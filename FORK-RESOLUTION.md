@@ -6,8 +6,8 @@ The [previous reconciliation](https://github.com/0xble/hermes-agent/blob/cefa664
 remains with that base.
 
 For each path, compare added lines in `git diff --no-renames -U0` from v1.0.7 to the fork
-base with added lines from v1.0.8 to the integration, including its follow-up
-commits. Match exact text in the same path,
+base with added lines from v1.0.8 to the integration. Include follow-up commits.
+Match exact text in the same path,
 consuming each occurrence once in source order. The ranges identify unmatched lines
 in the fork base, including blank lines. This record replaces its predecessor and
 excludes itself. The explanations describe what happened to the behavior behind
@@ -101,14 +101,14 @@ duplicate rows separately.
 Adopt the upstream reservation, handoff and replay paths and the split detach package. Keep
 macOS peer checks, process birth checks, bounded reattachment and a durable Stop tied to the
 reservation. A handed-off owner refuses further controls. Keep reading the original pipe after
-the finish acknowledgement until the result is durable or a successor takes over. Use the
-release's 64 MiB receipt limit and a bounded journal and transport. Drop the staged writer and
-the 1,000-row refusal. Keep the consumer for older staged receipts. Optional archive refusal
-must leave mandatory writes usable. See [worker
-handoff](maintenance/managed-worker-restart-survival.md) and [outbox
-capacity](maintenance/worker-outbox-capacity.md).
+the finish acknowledgement until the result is durable or a successor takes over. Verify a
+child inherits the Stop reader using a real parent store. Use the release's 64 MiB receipt
+limit and a bounded journal and transport. Drop the staged writer and the 1,000-row refusal.
+Keep the consumer for older staged receipts. Optional archive refusal must leave mandatory
+writes usable. See [worker handoff](maintenance/managed-worker-restart-survival.md) and
+[outbox capacity](maintenance/worker-outbox-capacity.md).
 
-- `agent/managed_worker.py` 120–122, 135, 150, 269, 279–281, 311–312, 314–316, 318–326, 328–332, 334, 336–337, 342–351, 353–359, 362, 366–373, 445, 539–542, 570, 633, 649–655, 692–693, 739–741, 751–753
+- `agent/managed_worker.py` 150, 269, 279–281, 311–312, 314–316, 318–326, 328–332, 334, 336–337, 342–351, 353–359, 362, 366–373, 445, 539–542, 570, 633, 649–655, 682, 692–693, 739–741, 751–753
 - `agent/managed_worker_detach.py` 1–254
 - `agent/runtime_session_child.py` 65–68
 - `agent/runtime_session_compression.py` 38–45, 48–50, 53–65, 74, 77, 80–99, 101–147, 229–234, 241–242, 251, 255, 260, 278, 284, 289, 292–293
@@ -130,6 +130,7 @@ capacity](maintenance/worker-outbox-capacity.md).
 - `persistence/workers/vocabulary.py` 17, 20, 42–44, 87–88
 - `tests/agent/test_worker_archive_followups.py` 44
 - `tests/agent/test_worker_outbox_capacity.py` 30–31, 74
+- `tests/agent/test_worker_persist_answer_retry.py` 399–406
 - `tests/agent/test_worker_prune_capacity.py` 16
 - `tests/contracts/_reference/workers/sessions.py` 34
 - `tests/gateway/test_managed_worker_detach_survival.py` 26, 117, 171, 174, 181, 201, 203–204, 219, 222, 224–226, 228–229

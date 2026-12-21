@@ -6,6 +6,7 @@ answer is resent, and only while the worker's Stop reader is watching: a Stop, t
 reader, the budget, or an owner replacement ends the resends with the last answer timeout, which
 the worker reports as the owner link's loss exactly as one unanswered persist.
 """
+from contextlib import closing
 import threading
 import time
 from types import SimpleNamespace
@@ -396,11 +397,12 @@ def test_a_child_store_resends_under_the_workers_stop_reader(tmp_path):
     from agent.runtime_session_child import reserve_child_store
     watch = SimpleNamespace(stopped=threading.Event(), finish=threading.Event())
     child_scope = {'session_id': 'child', 'execution_id': 'admission-worker:child-1', 'generation': 0}
-    parent = SimpleNamespace(scope={'session_id': 's', 'execution_id': 'admission-worker:p', 'generation': 0},
-                             rpc=lambda method, **params: {}, path=tmp_path / 'parent' / 'pending.json',
-                             stop_watch=watch, _apply=lambda operation, payload: {'child': child_scope})
-    child = reserve_child_store(parent)
-    try:
-        assert child.stop_watch is watch
-    finally:
-        child._outbox_owner.close()
+    scope = {'session_id': 's', 'execution_id': 'admission-worker:p', 'generation': 0, 'epoch': 1}
+
+    def owner(method, **params):
+        return {'child': child_scope} if params['operation'] == 'child.reserve' else {}
+
+    with closing(RuntimeSessionStore(owner, scope, tmp_path / 'parent')) as parent:
+        parent.stop_watch = watch
+        with closing(reserve_child_store(parent)) as child:
+            assert child.stop_watch is watch

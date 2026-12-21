@@ -117,12 +117,10 @@ class RawLines:
     and the owner sees an EOF instead of the worker's real exit. ``os.read`` takes no lock.
     """
 
-    def __init__(self, fd: int):
-        self._fd = fd
+    def __init__(self, fd, recv=None):
+        # ``recv`` reads a socket (a reattached owner's), which os.read cannot on a timeout socket.
+        self.read = recv or (lambda size: os.read(fd, size))
         self.pending = b''
-
-    def fileno(self) -> int:
-        return self._fd
 
     def readline(self, limit=-1):
         while True:
@@ -134,7 +132,7 @@ class RawLines:
             if end >= 0:
                 line, self.pending = self.pending[:end], self.pending[end:]
                 return line
-            block = os.read(self._fd, 65536)
+            block = self.read(65536)
             if not block:
                 line, self.pending = self.pending, b''
                 return line
@@ -323,7 +321,8 @@ class WorkerControls:
                     return
                 # Acknowledgment ends controls, not owner liveness: finish still needs its RPC.
                 # Raw reads avoid holding Python's stdin buffer lock during interpreter exit.
-                while os.read(stream.fileno(), 4096):
+                raw = stream if isinstance(stream, RawLines) else RawLines(stream.fileno())
+                while raw.read(4096):
                     pass
             except ValueError:
                 self.stop(interrupt_source="system")
