@@ -20,9 +20,9 @@ Use the published tag and its dependency versions, keeping the fork's document e
 platform markers. Preserve the Hindsight dependency constraint. The desktop release and
 language pack workflows stay in test fixtures. The fork does not publish those artifacts.
 Carry the source checks, package and launcher adaptations forward. Copy the split test runner
-package into both CI fixtures. Model the config destination and use a marked scratch home for
-the macOS removal test. Refresh the reflection inventory for the upstream module moves and
-keep the test guard isolated from real profiles.
+package into the CI scratch checkouts and the shell runner's cache fixture. Model the config
+destination and use a marked scratch home for the macOS removal test. Refresh the reflection
+inventory for the upstream module moves and keep the test guard isolated from real profiles.
 
 - `MAINTENANCE.md` 9–12, 176, 623–624
 - `hermes_cli/inventory.py` 160
@@ -39,6 +39,7 @@ keep the test guard isolated from real profiles.
 - `tests/hermes_cli/test_gateway_migrate_backends_host_writes.py` 518
 - `tests/hermes_cli/test_immutable_releases.py` 1580
 - `tests/hermes_cli/test_update_client_owned_fleet.py` 116, 118, 120, 123–125, 141
+- `tests/scripts/test_run_tests_shell.py` 23
 - `uv.lock` 72, 77, 79, 328, 330, 453, 459, 461, 690, 692, 694, 699, 701, 703–729, 999, 1007, 1009–1013, 1054, 1066, 1068, 1404, 1412, 1414, 2036, 2050, 2052, 2216, 2221, 2223, 2228, 2233, 2239, 2241, 2340–2341, 2347, 2349, 2733–2735, 2789–2790, 3403, 3424, 3442, 3560, 3642, 3648, 3650, 3811–3812, 4142, 4147, 4149, 4367, 4383, 4385, 4434, 4440, 4452, 4454, 4484, 4491, 4507, 4509–4515, 5048, 5054–5101, 5124, 5127–5130, 5437, 5439, 5441, 5902, 5909, 5911, 5947, 5956, 5958, 5963, 5972, 5974, 6410, 6412, 6414, 6552, 6554, 8100, 8109, 8111–8140, 8292, 8298, 8300, 8510, 8512, 8514, 8955–8956, 9200, 9202, 9204, 9236, 9238, 9240–9281, 10061, 10065, 10127
 
 ## Model routing, request context and retries
@@ -76,7 +77,8 @@ the same slot rules as a full pass. Distinct message IDs keep distinct slots eve
 and timestamps match. Keep the bounded reader pool, WAL checks, pruning and indexed lookups.
 Move WAL file checks beside the other holder file helpers. Test edited and historical
 duplicate rows separately. Save prepared summaries through the bounded session writer. Reject
-them in archive and prune patches.
+them in archive and prune patches. Inject stale-index read failures into the actual fallback
+query during interrupted deletion tests.
 
 - `agent/conversation_compression.py` 1247, 3473
 - `agent/conversation_compression_archive.py` 97, 99–106, 108, 138
@@ -98,6 +100,7 @@ them in archive and prune patches.
 - `tests/persistence_sqlite/conversation/test_compaction_carried_tail.py` 129–131
 - `tests/persistence_sqlite/conversation_store/test_compaction_carried_tail_not_cloned.py` 219–220, 225–227, 292
 - `tests/persistence_sqlite/core/test_display_fold_incremental.py` 13, 111, 145
+- `tests/persistence_sqlite/core/test_session_delete_batches.py` 288–290
 - `tests/test_state_meta_prefix_index.py` 8, 10–19, 21–25, 27–28, 32
 
 ## Managed workers and durable writes
@@ -362,7 +365,9 @@ formatter rows, names and counts. The tests read the silence marker from its own
 
 Preserve the one-shot token when queuing or resubmitting a prompt. Combine it with the
 release's attachment, reply and goal metadata. Only eligible plain text can steer an active
-turn. Carry forward the gateway submit states in the shared contract.
+turn. Carry forward the gateway submit states in the shared contract. Keep the terminal
+auth-error test’s inline thread local to its surface so the macOS file scan still uses a real
+worker.
 
 - `apps/desktop/src/app/chat/session-tile-actions.ts` 347
 - `apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts` 801, 811–816
