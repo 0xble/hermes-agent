@@ -65,7 +65,7 @@ function leadingGlyph(item: ComposerStatusItem, s: Translations['statusStack'], 
       className={cn(
         'size-1.5 rounded-full',
         item.state === 'unknown'
-          ? 'bg-amber-500/80'
+          ? 'bg-ds-warning/80'
           : item.state === 'failed'
             ? 'bg-destructive/80'
             : 'bg-ds-success'
