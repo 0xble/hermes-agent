@@ -71,25 +71,27 @@ def _publish(root, request):
         tmp.unlink(missing_ok=True)
 
 
-DRAIN_THREAD = "plugin:session-relay:drain"  # the plugin's Drainer thread name
-
-
 def consumer_problem(home):
-    """Why nothing drains `home`'s mailbox, or None: the session-relay plugin must be loaded and
-    enabled for that profile, with its tool registered, and its drain thread alive in this process.
-    A note queued without one would wait silently forever."""
+    """A live drainer for another profile cannot deliver a note in this mailbox."""
     import threading
+    from pathlib import Path
     from gateway.run import _profile_runtime_scope
     from hermes_cli.plugins import get_plugin_manager
     with _profile_runtime_scope(home):
-        plugins = get_plugin_manager().list_plugins()
+        manager = get_plugin_manager()
+        plugins = manager.list_plugins()
     plugin = next((p for p in plugins if p["name"] == "session-relay"), None)
     if plugin is None:
         return "the session-relay plugin is not installed"
-    if not plugin["enabled"] or plugin["error"] or not plugin["tools"]:
+    if not plugin["enabled"] or plugin["error"]:
         return f"the session-relay plugin is not loaded: {plugin['error'] or 'disabled'}"
-    if not any(t.name == DRAIN_THREAD and t.is_alive() for t in threading.enumerate()):
-        return "the session-relay mailbox drainer is not running"
+    if not plugin["tools"]:
+        return "the session-relay plugin registered no tools"
+    if not manager.has_gateway_message_injector:
+        return "the profile has no live gateway message injector"
+    name = f"plugin:session-relay:drain:{(Path(home) / 'session-relay').resolve()}"
+    if not any(t.name == name and t.is_alive() for t in threading.enumerate()):
+        return "the session-relay mailbox drainer is not running for this profile"
     return None
 
 
@@ -273,6 +275,7 @@ async def confirm_receipt(runner, source, state, handoff, dest):
     # pending: the gateway delivers at the target's next turn. unconfirmed: injected but not
     # read back, so it is never resent and stays for a later pass to reconcile.
     if status in {"pending", "unconfirmed"}:
+        await require_consumer(runner, source)
         raise HandoffPending(f"Handoff receipt {receipt_id} is not confirmed at {target}: {status}")
     if status == "refused" and readback.get("reason") == "expired":
         # The note waited past the plugin's age limit (the gateway was down or busy) and

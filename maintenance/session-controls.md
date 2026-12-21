@@ -141,6 +141,12 @@ edits and readback share the scheduler lock. The gateway recognizes a completed
 move on retry, including after a crash before the move was recorded. An
 unresolved legacy assignment requires reconciliation before the topic can close.
 
+Before publication and while awaiting confirmation, the gateway checks the
+profile's plugin, live message injector and drainer for its resolved mailbox.
+Install the plugin that identifies each drain thread by its mailbox before
+rolling out the gateway. A missing consumer stops retirement with the original
+owner intact. Restore that profile's consumer and retry the same handoff.
+
 The stable key and note text determine the mailbox ID. The gateway saves the ID
 before polling for up to 60 seconds. Housekeeping or an explicit retry reads the
 same receipt if it is missing, pending or unconfirmed. Only a delivered receipt

@@ -829,19 +829,27 @@ async def test_an_expired_note_is_queued_again_as_the_same_note(runtime, monkeyp
     assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == rid
 
 
-@pytest.mark.parametrize("plugins, thread, problem", [
-    ([], True, "not installed"),
-    ([{"name": "session-relay", "enabled": False, "error": None, "tools": 0}], True, "not loaded: disabled"),
-    ([{"name": "session-relay", "enabled": True, "error": "boom", "tools": 0}], True, "not loaded: boom"),
-    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], False, "drainer is not running"),
-    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], True, None),
+@pytest.mark.parametrize("plugins, live, thread, problem", [
+    ([], True, "own", "not installed"),
+    ([{"name": "session-relay", "enabled": False, "error": None, "tools": 0}], True, "own", "not loaded: disabled"),
+    ([{"name": "session-relay", "enabled": True, "error": "boom", "tools": 0}], True, "own", "not loaded: boom"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 0}], True, "own", "no tools"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], False, "own", "injector"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], True, "other", "drainer is not running"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], True, "legacy", "drainer is not running"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], True, "own", None),
 ])
-def test_consumer_problem_reads_the_profile_plugin_and_its_drain_thread(monkeypatch, tmp_path, plugins, thread, problem):
+def test_consumer_problem_reads_the_profile_plugin_and_its_drain_thread(monkeypatch, tmp_path, plugins, live, thread, problem):
     import threading
     import hermes_cli.plugins as plugin_module
-    monkeypatch.setattr(plugin_module, "get_plugin_manager", lambda: SimpleNamespace(list_plugins=lambda: plugins))
+    manager = SimpleNamespace(list_plugins=lambda: plugins, has_gateway_message_injector=live)
+    monkeypatch.setattr(plugin_module, "get_plugin_manager", lambda: manager)
     stop = threading.Event()
-    drain = threading.Thread(target=stop.wait, name=work.DRAIN_THREAD if thread else "other", daemon=True)
+    home = tmp_path if thread == "own" else tmp_path / "other"
+    name = "plugin:session-relay:drain"
+    if thread != "legacy":
+        name += f":{(home / 'session-relay').resolve()}"
+    drain = threading.Thread(target=stop.wait, name=name, daemon=True)
     drain.start()
     try:
         found = work.consumer_problem(tmp_path)
@@ -852,7 +860,8 @@ def test_consumer_problem_reads_the_profile_plugin_and_its_drain_thread(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_a_handoff_fails_loudly_when_nothing_drains_the_mailbox(runtime, monkeypatch, tmp_path):
+@pytest.mark.parametrize("status", [None, "pending", "unconfirmed"])
+async def test_a_handoff_fails_loudly_when_nothing_drains_the_mailbox(runtime, monkeypatch, tmp_path, status):
     """Without a live consumer a queued note would wait forever, so nothing is queued or awaited."""
     r = runtime
     root = tmp_path / "session-relay"
@@ -864,6 +873,8 @@ async def test_a_handoff_fails_loudly_when_nothing_drains_the_mailbox(runtime, m
         await work.publish_note(r.runner, r.source, request)
     assert not (root / "inbox").exists()
     handoff = {"receipt_id": request["id"], "address": "hermes:default/next"}
+    if status:
+        monkeypatch.setattr(work, "read_receipt", AsyncMock(return_value={**request, "status": status}))
     with pytest.raises(RuntimeError, match="cannot be delivered") as raised:
         await work.confirm_receipt(r.runner, r.source, r.state, handoff, {"session_id": "next"})
     assert not isinstance(raised.value, work.HandoffPending)
