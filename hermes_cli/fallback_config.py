@@ -267,6 +267,26 @@ def get_cron_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any
         "fallback_providers": declared,
     })
 
+def review_fallback_chain(
+    chain: list[dict[str, Any]] | None, primary_provider: str | None,
+) -> list[dict[str, Any]] | None:
+    """Filter a normalized chain. MoA advisor spend can be lost when the aggregator fails over.
+
+    This runtime has no fallback alias expansion: an alias-only entry never reaches this filter
+    (:func:`scoped_fallback_chain` drops it with a warning), so only explicit ``provider: moa``
+    entries are filtered here.
+    """
+    if not chain:
+        return None
+    if (primary_provider or "").strip().lower() == "moa":
+        logger.warning("Review fallback_chain ignored: a MoA review primary does not fail over")
+        return None
+    kept = [entry for entry in chain if str(entry.get("provider") or "").strip().lower() != "moa"]
+    if len(kept) != len(chain):
+        logger.warning("Review fallback_chain: MoA entries are not review spares and were dropped")
+    return kept or None
+
+
 def scoped_fallback_chain(
     inherited: list[dict[str, Any]] | None, declared: Any, *, pinned: bool, owner: str,
 ) -> list[dict[str, Any]] | None:
@@ -285,6 +305,13 @@ def scoped_fallback_chain(
     if declared == []:
         return None
     normalized = get_fallback_chain({"fallback_providers": declared})
+    written = [declared] if isinstance(declared, dict) else declared if isinstance(declared, list) else []
+    if len(normalized) < len(written):
+        # This runtime does not expand model aliases in fallback chains, so an alias-only entry
+        # (no provider) is dropped here like any other entry missing a provider or model.
+        logger.warning("%s fallback_providers: dropped %d entries without a provider and model "
+                       "(model aliases are not expanded in fallback chains) or duplicating an earlier route",
+                       owner, len(written) - len(normalized))
     if not normalized:
         logger.warning("%s fallback_providers has no usable routes; using the %s default",
                        owner, "pinned" if pinned else "inherited")

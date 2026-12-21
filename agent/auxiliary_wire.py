@@ -4,9 +4,23 @@ from openai import AsyncOpenAI, OpenAI
 
 from agent.proxy_request_class import apply_aux_request_class
 from agent.transports.chat_completions import ChatCompletionsTransport
+from hermes_constants import parse_reasoning_effort
+
+
+def native_reasoning_config(kwargs: dict) -> dict | None:
+    """Native adapters also receive named custom profiles' Chat Completions projection."""
+    extra = kwargs.get("extra_body")
+    if isinstance(extra, dict) and isinstance(extra.get("reasoning"), dict):
+        return extra["reasoning"]
+    return parse_reasoning_effort(kwargs.get("reasoning_effort"))
 
 
 def prepare_aux_request(client, kwargs: dict, *, provider: str, api_mode: str | None, task: str | None) -> dict:
+    # The SDK client can be shared by several named routes. Keep the profile request-local.
+    from agent.auxiliary_client import AsyncCodexAuxiliaryClient, CodexAuxiliaryClient
+
+    if isinstance(client, (CodexAuxiliaryClient, AsyncCodexAuxiliaryClient)) and provider:
+        kwargs = {**kwargs, "_aux_provider": provider}
     return apply_aux_request_class(client, prepare_chat_messages(client, kwargs), provider, api_mode, task)
 
 
