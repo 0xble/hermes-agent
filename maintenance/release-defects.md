@@ -1689,12 +1689,13 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
 
 ## First message during concurrent profile startup
 
-The first-contact config write and a platform environment refresh can each
-invalidate a separate read in `gateway/profile_scope_prefetch.py`. Upstream
-at `a6a705983d77` stops after 2 reads, so the first message can lose its reply.
-Allow a third read to pick up both changes. An explicit invalidation still
-aborts immediately, and continuous changes still fail without binding stale data.
+Config and environment generations cover the entire process. Each profile's
+first contact can invalidate another profile's read. Upstream at `a6a705983d77`
+stops after 2 reads. Even 3 reads can lose the first reply under concurrent
+startup. In `gateway/profile_scope_prefetch.py`, keep the immediate retry, then
+space further reads by 50 ms for a 1-second retry window. Discard every stale
+read. An explicit profile invalidation still aborts preparation.
 
 Guards are `tests/gateway/test_profile_scope_reentry_off_loop.py` and
 `tests/e2e/core/chaos/test_gateway_multiprofile_loop_io.py`. Retire this
-`release-defects` patch when upstream handles both refreshes on the first turn.
+`release-defects` patch when upstream handles concurrent first contacts.

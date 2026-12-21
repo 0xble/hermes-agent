@@ -20,10 +20,12 @@ Use the published tag and its dependency versions, keeping the fork's document e
 platform markers. Preserve the Hindsight dependency constraint. The desktop release and
 language pack workflows stay in test fixtures. The fork does not publish those artifacts.
 Carry the source checks, package and launcher adaptations forward. Exclude the generated CI
-interpreter from source walks. Keep explicit path checks intact. Copy the split test runner
-package into the CI scratch checkouts and the shell runner's cache fixture. Model the config
-destination and use a marked scratch home for the macOS removal test. Refresh the reflection
-inventory for the upstream module moves and keep the test guard isolated from real profiles.
+interpreter from source walks. Keep explicit path checks intact. Cache both metadata and parse
+results for immutable bundled manifests in the plugin identity test. Read every generated user
+tree afresh. Copy the split test runner package into the CI scratch checkouts and the shell
+runner's cache fixture. Model the config destination and use a marked scratch home for the
+macOS removal test. Refresh the reflection inventory for the upstream module moves and keep
+the test guard isolated from real profiles.
 
 - `MAINTENANCE.md` 9–12, 176, 623–624
 - `hermes_cli/inventory.py` 160
@@ -39,6 +41,7 @@ inventory for the upstream module moves and keep the test guard isolated from re
 - `tests/hermes_cli/serve_handler_ledger.json` 10
 - `tests/hermes_cli/test_gateway_migrate_backends_host_writes.py` 518
 - `tests/hermes_cli/test_immutable_releases.py` 1580
+- `tests/hermes_cli/test_plugin_identity_property.py` 201–202, 204–206, 208
 - `tests/hermes_cli/test_update_client_owned_fleet.py` 116, 118, 120, 123–125, 141
 - `tests/scripts/test_run_tests_shell.py` 23
 - `uv.lock` 72, 77, 79, 328, 330, 453, 459, 461, 690, 692, 694, 699, 701, 703–729, 999, 1007, 1009–1013, 1054, 1066, 1068, 1404, 1412, 1414, 2036, 2050, 2052, 2216, 2221, 2223, 2228, 2233, 2239, 2241, 2340–2341, 2347, 2349, 2733–2735, 2789–2790, 3403, 3424, 3442, 3560, 3642, 3648, 3650, 3811–3812, 4142, 4147, 4149, 4367, 4383, 4385, 4434, 4440, 4452, 4454, 4484, 4491, 4507, 4509–4515, 5048, 5054–5101, 5124, 5127–5130, 5437, 5439, 5441, 5902, 5909, 5911, 5947, 5956, 5958, 5963, 5972, 5974, 6410, 6412, 6414, 6552, 6554, 8100, 8109, 8111–8140, 8292, 8298, 8300, 8510, 8512, 8514, 8955–8956, 9200, 9202, 9204, 9236, 9238, 9240–9281, 10061, 10065, 10127
@@ -239,16 +242,15 @@ Use native admission recovery and the owner settlement transaction. For opt-in c
 recheck the sender, route, grouped input and Stop state before resolving a lost turn. Preserve
 the pause for ambiguous input. Keep restart loop prevention and delivery of a recovered answer
 without repeating the task. Exercise opt-in recovery with one lost-turn notice to the original
-chat and no pause. Track deferred authorization during startup. Allow a fresh profile read
-after consecutive config and environment changes. Reject stale reads and explicit
-invalidations. Carry queue holds, automation provenance and cancellation by input ID through
+chat and no pause. Track deferred authorization during startup. Give overlapping first
+contacts a bounded retry window. Discard each stale read and stop on explicit profile
+invalidation. Carry queue holds, automation provenance and cancellation by input ID through
 the gateway, ACP and terminal clients. Test the session generation, hold count, ACP session
 selection and restart counters that these paths use.
 
 - `acp_adapter/gateway_server.py` 92, 454, 671, 676–677, 899, 907–908
 - `apps/docs/content/en/developer-guide/gateway-internals.md` 147–155
 - `gateway/control_socket.py` 631–633, 659–660
-- `gateway/profile_scope_prefetch.py` 31
 - `gateway/run.py` 45, 1089, 1143, 1149, 1163, 2972–2973
 - `gateway/run_adapters.py` 1951
 - `gateway/run_adapters_auth.py` 9, 33, 58–63, 70

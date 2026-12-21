@@ -90,14 +90,14 @@ async def _async_reenter(home: Path) -> str | None:
 
 
 @pytest.mark.asyncio
-async def test_first_turn_survives_config_then_env_refresh(profile_home, monkeypatch):
-    """First-contact config writes and a platform refresh can race consecutive worker reads."""
+async def test_first_turn_survives_a_burst_of_profile_writes(profile_home, monkeypatch):
+    """Other profiles' first contacts and this home's own changes can each retire a read."""
     from gateway import run_profile_scope
     from hermes_cli.config import atomic_config_write
     from terminal_backends.terminal_scope import terminal_env
 
     prepare = run_profile_scope.prepare_profile_runtime_scope
-    updates = iter(("config", "env"))
+    updates = iter(("config", "sibling-a", "sibling-b", "sibling-c", "env"))
 
     def prepare_during_startup(*args):
         result = prepare(*args)
@@ -107,12 +107,39 @@ async def test_first_turn_survives_config_then_env_refresh(profile_home, monkeyp
         elif update == "env":
             (profile_home / ".env").write_text("PROBE_TOKEN=latest\n", encoding="utf-8")
             invalidate_env_file_cache(profile_home / ".env")
+        elif update:
+            sibling = profile_home.parent / update
+            sibling.mkdir()
+            atomic_config_write(sibling / "config.yaml", {"onboarding": {"seen": {"intro": True}}})
         return result
 
     monkeypatch.setattr(run_profile_scope, "prepare_profile_runtime_scope", prepare_during_startup)
     async with _async_profile_runtime_scope(profile_home):
         assert terminal_env("TERMINAL_ENV") == "docker"
         assert get_secret("PROBE_TOKEN") == "latest"
+
+
+@pytest.mark.asyncio
+async def test_explicit_invalidation_during_a_refresh_cannot_be_retried(profile_home, monkeypatch):
+    from gateway import profile_scope_prefetch, run_profile_scope
+
+    prepare = run_profile_scope.prepare_profile_runtime_scope
+    reads = 0
+
+    def invalidate_once(*args):
+        nonlocal reads
+        result = prepare(*args)
+        reads += 1
+        if reads == 1:
+            invalidate_env_file_cache(profile_home / ".env")
+            profile_scope_prefetch._clear_last_prepared(profile_home)
+        return result
+
+    monkeypatch.setattr(run_profile_scope, "prepare_profile_runtime_scope", invalidate_once)
+    with pytest.raises(profile_scope_prefetch._ScopeInvalidatedError):
+        await profile_scope_prefetch.prepare_profile_scope(profile_home)
+    assert reads == 1
+    assert profile_scope_prefetch._last_prepared(profile_home) is None
 
 
 @pytest.mark.asyncio

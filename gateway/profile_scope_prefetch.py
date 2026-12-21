@@ -60,16 +60,15 @@ async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> t
     (#144883) unless the enclosing body already prepared it (and *fresh* is False)."""
     from gateway.run import _load_profile_secret_scope, _prepared_authorization_for, _profile_runtime_scope
     from gateway.run_profile_scope import prepare_profile_runtime_scope
-    # A first-contact config write and the platform's env refresh can each retire a read.
-    # Allow a fresh read after both, but never serve a moving or explicitly invalidated scope.
-    for _attempt in range(3):
-        generation = scope_generation()
-        prepared = None if fresh else prepared_for(profile_home) or _prepared_authorization_for(profile_home)
-        if prepared is not None:
-            return (*prepared, generation)
-        key = hermes_home_key(profile_home)
-        with _LAST_LOCK:
-            epoch = _LAST_EPOCH.get(key, 0)
+    generation = scope_generation()
+    prepared = None if fresh else prepared_for(profile_home) or _prepared_authorization_for(profile_home)
+    if prepared is not None:
+        return (*prepared, generation)
+    key = hermes_home_key(profile_home)
+    with _LAST_LOCK:
+        epoch = _LAST_EPOCH.get(key, 0)
+    retry_until = None
+    while True:
         prepared = await asyncio.to_thread(
             prepare_profile_runtime_scope, Path(profile_home), _load_profile_secret_scope, _profile_runtime_scope)
         with _LAST_LOCK:
@@ -78,7 +77,16 @@ async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> t
             if scope_generation() == generation:
                 _LAST_PREPARED[key] = prepared
                 return (*prepared, generation)
-    raise _ScopeInvalidatedError(f"profile scope generation for {profile_home} changed during preparation")
+        # Generations are process-wide. Each profile's first contact can retire another
+        # profile's read. Retry once immediately, then let overlapping writes settle.
+        now = asyncio.get_running_loop().time()
+        if retry_until is None:
+            retry_until = now + 1.0
+        elif now >= retry_until:
+            raise _ScopeInvalidatedError(f"profile scope generation for {profile_home} changed during preparation")
+        else:
+            await asyncio.sleep(0.05)
+        generation = scope_generation()
 
 
 def _last_prepared(profile_home: Path) -> Optional[tuple]:
