@@ -25,7 +25,9 @@ from hermes_dir_acl import make_user_dir
 from hermes_constants import get_hermes_home_override
 
 from agent.image_eviction_policy import image_dimensions_from_bytes
+from agent.redact_enrollment import redact_enrollment
 from tools.computer_use.backend import ActionResult, CaptureResult, ComputerUseBackend, UIElement
+from tools.computer_use.vault_guard import VaultWindowError, check_rows, guard_desktop, vault_app
 from tools.nodes import Node
 from tools.computer_use.cua_backend_parse import _positive_int
 from tools.computer_use.node_routing import cache_key, current_node, handle_on_node, owns_remote_key
@@ -436,8 +438,24 @@ def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
         if args.get("node") is not None or current_node() is not None:
             return json.dumps({"ok": False, "code": "conflicting_targets",
                                "error": 'Choose either device="user" or a named node.'})
-        return _handle_computer_use(args, device_task=device_task, **kwargs)
-    return handle_on_node(args, _handle_computer_use, device_task=None, **kwargs)
+        return _scrub_output(_handle_computer_use(args, device_task=device_task, **kwargs))
+    return _scrub_output(handle_on_node(args, _handle_computer_use, device_task=None, **kwargs))
+
+
+def _scrub_output(value: Any) -> Any:
+    """Mask enrollment URIs in every text surface of a result (JSON text, multimodal text parts and summaries,
+    action payloads, error text) without touching image data."""
+    if isinstance(value, str):
+        return redact_enrollment(value)
+    if isinstance(value, list):
+        return [_scrub_output(item) for item in value]
+    if isinstance(value, dict):
+        return {k: v if k == "image_url" else _scrub_output(v) for k, v in value.items()}
+    return value
+
+
+def _vault_refusal(e: VaultWindowError) -> str:
+    return json.dumps({"ok": False, "code": "vault_window", "error": str(e)})
 
 
 def _handle_computer_use(args: dict[str, Any], *, device_task: Optional[str], **kwargs) -> Any:
@@ -445,6 +463,8 @@ def _handle_computer_use(args: dict[str, Any], *, device_task: Optional[str], **
     blocks (_reject_unsafe) -> approval scopes (destructive action, then 'bring_to_front' — persistent focus is a
     separate visible side effect with its own scope) -> backend -> dispatch under the session call lock."""
     action = (args.get("action") or "").strip().lower()
+    if vault_app(args.get("app")):
+        return _vault_refusal(VaultWindowError())
     if not action:
         return json.dumps({"error": "missing `action`"})
     session_id = str(kwargs.get("session_id") or "")  # approval-state / daemon-mode isolation key
@@ -506,9 +526,17 @@ def _handle_computer_use(args: dict[str, Any], *, device_task: Optional[str], **
                         "A human took over this desktop while the action ran; its result was discarded. "
                         "Tell the user what you need and re-capture once they hand back.")
             _fence()  # input actions never receive fence=; refuse before the device op starts
+            # Input is never retargeted by pid/window_id, so ids naming another window get the actionable
+            # mismatch refusal rather than the vault guard's inventory refusal for that unrelated pair.
+            if action in _INPUT_ACTIONS and (refusal := _input_target_id_refusal(backend, action, args)) is not None:
+                return refusal
+            guard_desktop(backend, args, sticky=action in _INPUT_ACTIONS)
+            _fence()
             result = _dispatch(backend, action, args, fence=_fence, session_id=session_id or None)
             _fence()
             return result
+    except VaultWindowError as e:
+        return _vault_refusal(e)
     except _bd_lease.HumanHasControl as e:
         return _refused(e)
     except Exception as e:
@@ -583,7 +611,10 @@ def _do_capture(backend, action, args, fence=lambda: None, session_id=None, **_)
     return _capture_response(cap, session_id=session_id)
 
 def _do_listing(backend, action, args, key, **_):
-    return json.dumps({key: (items := getattr(backend, action)()), "count": len(items)})
+    items = getattr(backend, action)()
+    if key == "windows":  # the inventory returned, not the one guard_desktop read earlier, is what gets serialized
+        check_rows(items)
+    return json.dumps({key: items, "count": len(items)})
 
 def _summarize_click(action: str, args: dict[str, Any], fg: str) -> str:
     where = (f" element #{args['element']}" if args.get("element") is not None
@@ -606,7 +637,7 @@ _ACTIONS: dict[str, _ActionSpec] = {
                                                              f"{args.get('to_element') or args.get('to_coordinate')}{fg}")),
     "scroll": _input(_do_scroll, summarize=lambda a, args, fg: f"scroll {args.get('direction', '?')} x{args.get('amount', 3)}{fg}"),
     "type": _input(lambda backend, action, args, **delivery: backend.type_text(args.get("text", ""), **delivery),
-                   summarize=lambda a, args, fg: f"type {args.get('text', '')[:60]!r}" + ("..." if len(args.get("text", "")) > 60 else "") + fg),
+                   summarize=lambda a, args, fg: f"type {len(args.get('text') or '')} characters{fg}"),
     "key": _input(lambda backend, action, args, **delivery: backend.key(args.get("keys", ""), **delivery),
                   summarize=lambda a, args, fg: f"key {args.get('keys', '')!r}{fg}"),
     "set_value": _input(lambda backend, action, args, **_: (
@@ -837,6 +868,10 @@ def _capture_digest(cap: CaptureResult) -> str:
 
 def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEMENTS,
                       session_id: Optional[str] = None) -> Any:
+    # Every backend crosses this boundary: a frame owned by 1Password, as the capture or any returned element
+    # reports it, is refused before any spill, deduplication or vision call.
+    if vault_app(cap.app) or any(vault_app(e.app) for e in cap.elements):
+        raise VaultWindowError()
     v = _capture_view(cap, max_elements)
     lines = _capture_summary_lines(v)
     summary, extra = "\n".join(lines), None  # multimodal/aux paths use this; text paths append notes and rebuild
@@ -880,6 +915,10 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
         lines.append(f"  (response truncated to {len(v.visible)} of {v.total} elements; {hint}pass app= to narrow scope)")
     return _text_capture_payload(v, "\n".join(lines), extra)
 
+def _vault_follow_up(res: ActionResult, e: VaultWindowError) -> str:
+    # The action already completed; only its follow-up frame is refused. Do not repeat the action.
+    return json.dumps({**_action_payload(res), "capture_after": json.loads(_vault_refusal(e))})
+
 def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_capture: bool,
                           fence: Callable[[], None] = lambda: None, session_id: Optional[str] = None) -> Any:
     # No follow-up capture after a failed action: a normal-looking screenshot would suggest success.
@@ -889,13 +928,20 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
         # Recapture the exact window when known: on Linux several unrelated windows may share an app name, so
         # app-only recapture can switch targets.
         exact = {k: (getattr(backend, "_last_target", None) or {}).get(k) for k in ("pid", "window_id")}
-        cap = backend.capture(mode=_capture_after_mode(), **(exact if None not in exact.values()
-                                                            else {"app": getattr(backend, "_last_app", None)}))
+        target = exact if None not in exact.values() else {"app": getattr(backend, "_last_app", None)}
+        guard_desktop(backend, target, sticky=True)  # the target capture uses (full-screen included) and the sticky input pair
+        fence()
+        cap = backend.capture(mode=_capture_after_mode(), **target)
+    except VaultWindowError as e:
+        return _vault_follow_up(res, e)
     except Exception as e:
         logger.warning("follow-up capture failed: %s", e)
         return _text_response(res)
     fence()  # a frame taken after a takeover never reaches the dedup cache nor the model
-    resp, payload = _capture_response(cap, session_id=session_id), _action_payload(res)
+    try:
+        resp, payload = _capture_response(cap, session_id=session_id), _action_payload(res)
+    except VaultWindowError as e:
+        return _vault_follow_up(res, e)
     if isinstance(resp, dict) and resp.get("_multimodal"):
         # Keep the evidence/verdict contract visible alongside the image — it governs whether input may repeat.
         resp["content"][0]["text"] = resp["text_summary"] = json.dumps(payload) + "\n\n" + resp["text_summary"]
