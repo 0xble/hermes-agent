@@ -63,9 +63,8 @@ async def fences(runner, authority, adapter, guild, event, peer, mode):
             runner.adapters[Platform.DISCORD] = adapter
         # Nor one installed while validation re-reads its profile scopes after the check returned,
         # whether the old connector is dropped or stays registered in another profile's slot.
-        import gateway.run_profile_scope as scope_reads
-        read_scope, slots = scope_reads.prepare_profile_runtime_scope, runner._profile_adapters
-        loop = asyncio.get_running_loop()
+        import gateway.profile_scope_prefetch as prefetch
+        prepare, slots = prefetch.prepare_profile_scope, runner._profile_adapters
 
         def replace():
             runner.adapters[Platform.DISCORD] = other
@@ -75,15 +74,19 @@ async def fences(runner, authority, adapter, guild, event, peer, mode):
             runner._profile_adapters = {**slots, 'elsewhere': {Platform.DISCORD: adapter}}
 
         async def install_on_refresh(install):
-            fetched, installed = [], []
+            admission, calls = asyncio.current_task(), guild.calls
+            installed = False
 
-            def read(*args):
-                if fetched and not installed:  # the first scope read after the fetch is validation's
-                    installed.append(True)
-                    loop.call_soon_threadsafe(install)
-                return read_scope(*args)
-            scope_reads.prepare_profile_runtime_scope = read
-            guild.hook = lambda: fetched.append(True)
+            async def read(home, *, fresh=False):
+                nonlocal installed
+                result = await prepare(home, fresh=fresh)
+                # Other lookups share the guild and the worker pool. Swap on this admission's
+                # fresh read, after membership was checked and before validation rebinds.
+                if fresh and asyncio.current_task() is admission and guild.calls > calls and not installed:
+                    install()
+                    installed = True
+                return result
+            prefetch.prepare_profile_scope = read
             try:
                 await accept(event('connector-' + install.__name__))
             except AuthorityRefusal as exc:
@@ -92,8 +95,7 @@ async def fences(runner, authority, adapter, guild, event, peer, mode):
                 raise AssertionError(f'{install.__name__}: connector replaced after the role check was accepted'
                                      if installed else 'validation never re-read its scopes after the role check')
             finally:
-                scope_reads.prepare_profile_runtime_scope = read_scope
-                guild.hook = None
+                prefetch.prepare_profile_scope = prepare
                 runner.adapters[Platform.DISCORD] = adapter
                 runner._profile_adapters = slots
             assert installed, 'validation never re-read its scopes after the role check'
@@ -119,6 +121,8 @@ async def fences(runner, authority, adapter, guild, event, peer, mode):
         assert len(rows(second.ref.session_id)) == 2
         # A direct grant asks no connector: validation follows its check with no await, so a grant
         # revoked on a profile scope read in between can never pass on the unchecked role flag.
+        import gateway.run_profile_scope as scope_reads
+        read_scope = scope_reads.prepare_profile_runtime_scope
         authorize, granted, revoked = runner._is_user_authorized_for_source, [], []
 
         def watch_grant(source, **kwargs):
