@@ -82,8 +82,16 @@ The local logging must stay independent of the shared-telemetry opt-in. Stamp
 arrival before buffering, but emit `received` only after authorization. Diagnostic
 identity or log failures must not interrupt intake. Recursive queued follow-ups
 bind their own receipt and restore the head's context on exit. Their terminal
-receipt, including an explicit absence for event-less input, owns the outer final
-send without replacing the head's original receipt.
+receipt owns the outer final send without replacing the head's original receipt.
+A machine opener or event-less input binds a silent carrier receipt that logs
+nothing, never the head's receipt. The session's turn keeps the receipt bound for
+the execution running now. A human input steered or redirected into that execution
+joins it when the agent absorbs the input: it logs `agent_start` with
+`start_kind: joined_turn`, then shares that receipt's later transport
+confirmations as its own `first_visible`, `first_reply` and `final_delivery`. A
+confirmation stamped before the join never answers it. A steer accepted but never
+absorbed runs as an event-less follow-up and stays unpaired, as does a joined input
+whose answer only reaches the chat through outbox recovery.
 
 ## Proof And Retirement
 
@@ -95,7 +103,8 @@ including streaming, final-send attribution, failure and cancellation. It also
 covers unauthorized DMs and diagnostic failures during admission. The delivery
 tests also cover progress/status sends and edits, admission rehydration, skipped
 and deferred sends, split Telegram confirmations, fresh streamed finals and
-fallback continuation chunks. Run these
+fallback continuation chunks. [`test_reply_latency_joined_turn.py`](../tests/gateway/test_reply_latency_joined_turn.py)
+drives steers and redirects into machine, human and drained follow-up executions. Run these
 alongside [`test_reply_latency_attribution.py`](../tests/gateway/test_reply_latency_attribution.py),
 which covers copied worker context, unrelated destinations, inherited outbox
 sweeps and matching scoped replies across Telegram send and overflow paths. Run them
@@ -109,6 +118,6 @@ queued messages and simultaneous threads. Remove the log wiring together with
 its helper if rolling back, leaving native receipt provenance and shared telemetry intact.
 
 
-Contract tests: `tests/gateway/test_reply_latency_attribution.py`, `tests/gateway/test_reply_latency_consumers.py`, `tests/gateway/test_reply_latency_delivery.py`, `tests/gateway/test_reply_latency_logs.py`, `tests/gateway/test_reply_latency_report.py`.
+Contract tests: `tests/gateway/test_reply_latency_attribution.py`, `tests/gateway/test_reply_latency_consumers.py`, `tests/gateway/test_reply_latency_delivery.py`, `tests/gateway/test_reply_latency_joined_turn.py`, `tests/gateway/test_reply_latency_logs.py`, `tests/gateway/test_reply_latency_report.py`.
 
 Contract tests: `tests/gateway/test_attended_busy_activity.py`, `tests/gateway/test_attended_shared_busy_activity.py`.

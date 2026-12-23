@@ -185,7 +185,9 @@ async def test_eventless_interrupt_does_not_borrow_head_receipt(monkeypatch, tmp
         result = await runner._run_agent(message=head.text, context_prompt="", history=[], source=_source(),
                                          session_id="latency-eventless", session_key=SESSION_KEY)
     assert EventlessAgent.calls == ["head", "eventless follow-up"]
-    assert EventlessAgent.receipts == [receipt, None]
-    assert result["queued_terminal_reply_receipt"] is None
+    # The event-less execution gets its own silent carrier, never the head's receipt.
+    head_seen, carrier = EventlessAgent.receipts
+    assert head_seen is receipt and carrier is not receipt and carrier.carrier
+    assert result["queued_terminal_reply_receipt"] is carrier
     assert current_receipt() is receipt
     assert not [record for record in _records(caplog) if record["event"] == "first_reply"]

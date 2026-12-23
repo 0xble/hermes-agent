@@ -1026,8 +1026,9 @@ class GatewayTurnExecutionMixin:
             from gateway.reply_latency import bind_agent_start, current_receipt, restore_receipt
             _head_receipt = current_receipt()
             try:
-                bind_agent_start(pending_event)
-                _followup_receipt = current_receipt()
+                # Kept on the turn after this returns: the chain's outer send answers this receipt.
+                _followup_receipt = bind_agent_start(pending_event, source=next_source)
+                self._session_state(next_session_key).turn.reply_receipt = _followup_receipt
                 # The follow-up runs under its own event, or a carry-over event for event-less
                 # steer/interrupt text: its own sender and producer, never the chain head's.
                 with self._follow_up_turn_scope(next_session_key, source, _turn_event, pending or "", private=_private):
@@ -1079,11 +1080,14 @@ class GatewayTurnExecutionMixin:
         # control) has its outstanding row replaced and marked delivered by an identical-text
         # terminal reply, and is never redelivered. A deeper recursion has already set its own id,
         # so only fill the key while it is still absent: the innermost turn wins.
+        if isinstance(merged, dict) and "queued_terminal_reply_receipt" not in merged:
+            # Filled apart from the inbound id: a folded input sets that id on the result, and
+            # the outer send must still answer this execution's receipt and its joined inputs.
+            merged = {**merged, "queued_terminal_reply_receipt": _followup_receipt}
         if isinstance(merged, dict) and "queued_terminal_inbound_id" not in merged:
             merged = {
                 **merged,
                 "queued_terminal_inbound_id": next_inbound_id,
-                "queued_terminal_reply_receipt": _followup_receipt,
                 "queued_terminal_display_kind": next_display_kind,
                 "queued_terminal_reply_expected": next_reply_expected,
                 "queued_terminal_source": next_source, "queued_terminal_reply_private": _private,

@@ -1078,7 +1078,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         turn = self._session_state(session_key).turn
         if turn.agent is not running_agent:
             return None
-        running = turn.running_event()  # a drained queued follow-up's event, else the opener's
+        receipt, running = turn.reply_receipt, turn.running_event()  # a drained follow-up's event, else the opener's
         if running is not None:
             running.clear_turn_origin()  # a person's input joined it: no longer only a Hermes wake's
         if running is not None and running is not event:
@@ -1103,6 +1103,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             # its final-response recovery too, or a contentless stop resolves to silence.
             if hasattr(running_agent, "_turn_reply_expected"):
                 running_agent._turn_reply_expected = turn.event.reply_expected
+        from gateway.reply_latency import join_running_turn
+        join_running_turn(receipt, event)  # last: its log write follows every turn mutation
         return turn
 
     async def _interrupt_running_agent_for_busy_event(self, event: MessageEvent, adapter, running_agent) -> None:
