@@ -654,14 +654,14 @@ def public_pre_transform(agent, pre_transform: Optional[Any]) -> Optional[Any]:
 
 
 def _mirror_turn_to_memory(
-    agent, *, original_user_message, final_response, interrupted, messages, review_memory, review_skills, vetoed,
+    agent, *, original_user_message, final_response, has_reply, interrupted, messages, review_memory, review_skills, vetoed,
 ) -> None:
     """External-memory sync (+ next prefetch), then the background memory/skill review. A prompt a
     ``pre_llm_call`` hook vetoed never leaves the host, so neither runs for that turn."""
     if vetoed:
         return
     agent._sync_external_memory_for_turn(
-        original_user_message=original_user_message, final_response=final_response,
+        original_user_message=original_user_message, final_response=final_response if has_reply else "",
         interrupted=interrupted, messages=messages,
     )
     # Background memory/skill review runs AFTER delivery so it never competes with the
@@ -755,7 +755,6 @@ def finalize_turn(
     # left alone: ``_recover_final_from_stream`` owns that recovery (#95514).
     if (
         not final_response
-        and _turn_exit_reason != "session_persistence_failed"
         and not interrupted
         # A known storage failure keeps its cause and warning; a synthetic tail result must not relabel it.
         and _turn_exit_reason != "session_persistence_failed"
@@ -860,6 +859,13 @@ def finalize_turn(
         agent._session_messages = messages
 
     _log_turn_exit(agent, messages, final_response, api_call_count, _turn_exit_reason, interrupted, logger)
+
+    # Check after stream recovery, before a localized explanation can become the
+    # whole reply. Tool and storage failures already rendered theirs for the transcript.
+    has_reply = (
+        _turn_exit_reason not in ("pending_tool_result", "session_persistence_failed")
+        and str(final_response or "").strip() not in ("", "(empty)")
+    )
 
     # Response transforms apply only to real, uninterrupted responses.
     if final_response and not interrupted:
@@ -973,7 +979,7 @@ def finalize_turn(
         consume_skill_review_if_due(agent)
 
     _mirror_turn_to_memory(
-        agent, original_user_message=original_user_message, final_response=final_response,
+        agent, original_user_message=original_user_message, final_response=final_response, has_reply=has_reply,
         interrupted=interrupted, messages=messages, review_memory=_should_review_memory,
         review_skills=_should_review_skills, vetoed=vetoed,
     )

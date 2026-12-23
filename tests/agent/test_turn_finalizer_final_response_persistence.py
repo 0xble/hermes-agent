@@ -1,5 +1,8 @@
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
+
+import pytest
 
 from agent.turn_finalizer import finalize_turn
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
@@ -298,6 +301,7 @@ def test_empty_final_response_recovers_stream_buffer_into_blank_assistant_row(
     seed_session(db, "sess-test", "cli")
     agent = FakeAgent()
     agent._current_streamed_assistant_text = "Already streamed to the user."
+    agent._sync_external_memory_for_turn = Mock()
 
     def persist_to_sqlite(messages, _conversation_history):
         db.messages.replace_transcript(
@@ -336,6 +340,7 @@ def test_empty_final_response_recovers_stream_buffer_into_blank_assistant_row(
     )
 
     assert result["final_response"] == "Already streamed to the user."
+    assert agent._sync_external_memory_for_turn.call_args.kwargs["final_response"] == result["final_response"]
     assistants = [m for m in agent.persisted_messages if m.get("role") == "assistant"]
     assert assistants[-1]["content"] == "Already streamed to the user."
     assert assistants[0].get("tool_calls")
@@ -464,6 +469,43 @@ def _finalize(agent, *, exit_reason, final_response, failed=False, api_calls=3):
         conversation_history=[], effective_task_id="task", turn_id="turn", user_message="q",
         original_user_message="q", _should_review_memory=False, _turn_exit_reason=exit_reason,
     )
+
+
+@pytest.mark.parametrize("tool_tail", [False, True], ids=["route-limit", "pending-tool"])
+def test_exit_notice_is_visible_but_is_not_an_answer_for_memory(monkeypatch, tool_tail):
+    from run_agent import AIAgent
+
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
+    agent = FakeAgent()
+    agent._memory_manager = Mock()
+    agent._sync_external_memory_for_turn = AIAgent._sync_external_memory_for_turn.__get__(agent)
+    agent._turn_completion_explainer_enabled = lambda: True
+    notice = "No response. Try again later."
+    agent._format_turn_completion_explanation = lambda *a, **kw: notice
+    messages = [{"role": "user", "content": "Check the result."}]
+    if tool_tail:
+        messages.extend([
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call-1", "function": {"name": "terminal", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call-1", "name": "terminal", "content": "ok"},
+        ])
+    result = finalize_turn(
+        agent, final_response=None, api_call_count=2, interrupted=False, failed=False,
+        messages=messages, conversation_history=[], effective_task_id="check", turn_id="turn",
+        user_message="Check the result.", original_user_message="Check the result.",
+        _should_review_memory=False, _turn_exit_reason="rebuilt_restart_limit_exceeded",
+    )
+    assert result["final_response"] == notice
+    assert result["failed"] is tool_tail
+    if tool_tail:
+        assert agent.persisted_messages[-1]["content"] == notice
+    agent._memory_manager.sync_all.assert_not_called()
+    agent._memory_manager.queue_prefetch_all.assert_not_called()
+
+    # The same words can be a genuine model answer. Do not filter by text.
+    _finalize(agent, exit_reason="text_response(finished)", final_response=notice)
+    assert agent._memory_manager.sync_all.call_args.args[1] == notice
 
 
 def test_advisory_exit_reasons_keep_failed_false_but_carry_a_failure_code(monkeypatch):

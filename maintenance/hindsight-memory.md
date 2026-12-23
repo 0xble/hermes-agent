@@ -21,6 +21,23 @@ until upstream includes equivalent regressions.
 Contract tests: `tests/plugins/memory/test_hindsight_shutdown_budget.py`,
   `tests/gateway/test_writer_census.py`.
 
+## Replies eligible for memory
+
+**Patch identity:** `memory-reply-origin`.
+
+In `agent/turn_finalizer.py`, check for a reply after recovering streamed text
+and before adding an exit explanation. A tool or storage error can already
+have its explanation at this point. Keep those notices visible and preserve
+transcript behavior. When the notice is the entire response, the existing
+empty-response rule skips automatic retention and prefetch. Keep the final
+transformed text for a genuine reply, even if it quotes an error.
+
+Contract tests: `tests/agent/test_turn_finalizer_final_response_persistence.py`,
+  `tests/agent/test_memory_sync_interrupted.py`, `tests/agent/test_skip_background_review.py`.
+
+See the [patch register](../references/maintenance/operations/patch.md#memory-reply-origin)
+for the reproduction, upstream comparison and removal criteria.
+
 ## Read-Only Writer Census
 
 The gateway control verb `writer-census` independently enumerates live
