@@ -280,6 +280,10 @@ time and each surviving group member's independent proof. Foreign, mixed,
 recycled and unverifiable identities remain refused. Deterministic regressions
 force sibling reparenting between delivery calls, and the real POSIX grace-kill
 regression must pass without guard bypasses or longer timeouts.
+After a tenancy command exits, its last child can still be exiting. Probe the
+group for up to 2 seconds after reaping the leader. An empty group needs no
+signal. Keep immediate signals for live leaders and the same ownership checks
+for any survivors. Retire this change when upstream handles that teardown.
 The reset-cleanup liveness regression rendezvous with the actual worker via
 `call_soon_threadsafe` and an asyncio event, then holds cleanup until the loop
 releases it. Reset setup and executor admission have no separate one-second

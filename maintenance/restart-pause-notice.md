@@ -18,6 +18,11 @@ Fork patch identity: `restart-pause-notice`.
 
 ## Contract
 
+Startup can inspect a lost turn just before another recovery pass settles it.
+When settlement finds nothing to do, check current admissions before pausing.
+A settled chat needs 1 interruption notice and its queue must resume. An
+unresolved execution with desktop input still needs an explicit decision.
+
 An `unknown_execution` pause schedules one unprompted notice per pause episode, the same
 generic `pause_notice` text, through the chat's normal delivery adapter, marked interim.
 `LiveSession.pause_notified` is shared with the reply path, so whichever reaches it first sends
@@ -46,9 +51,13 @@ paused session remains.
 
 ## Upstream relationship
 
+The startup check and its regression test come from
+[upstream recovery work](https://github.com/NousResearch/hermes-agent/pull/173715).
+Drop the local backport when the upstream check and both test cases are present.
+
 Upstream has the same reply-path-only notice (GW-10, #141357). Remove this patch once
 upstream announces recovery pauses to the chat and the contract test passes on it.
 
-Contract tests: `tests/gateway/test_restart_pause_announce.py`, `tests/gateway/test_native_pause_notice.py`,
+Contract tests: `tests/gateway/test_lost_chat_turn_settles.py`, `tests/gateway/test_restart_pause_announce.py`, `tests/gateway/test_native_pause_notice.py`,
   `tests/gateway/test_session_authority.py::test_native_queue_survives_owner_kill_without_replaying_unknown`,
   `tests/gateway/test_native_ingress_media.py::test_accepted_media_survives_mutation_cleanup_and_owner_kill`.

@@ -1,12 +1,53 @@
 """Ownership must be re-proved before signalling a process during teardown."""
 from __future__ import annotations
 
-from unittest.mock import Mock
+import os
+import signal
+from unittest.mock import Mock, call
 
 import psutil
 import pytest
 
 from . import _routing_processes as cleanup
+
+
+@pytest.mark.platforms("posix")
+def test_reaped_command_does_not_signal_a_draining_group(monkeypatch):
+    from . import _helpers as tenancy
+
+    proc = Mock(pid=12345, returncode=0)
+    # The CLI has exited. Its last child disappears between two existence probes.
+    probe = Mock(side_effect=[None, ProcessLookupError()])
+    monkeypatch.setattr(os, "killpg", probe)
+    tenancy.kill_group(proc)
+    assert probe.call_args_list == [call(proc.pid, 0), call(proc.pid, 0)]
+
+
+@pytest.mark.platforms("posix")
+def test_live_command_cleanup_preserves_signal_refusal(monkeypatch):
+    from . import _helpers as tenancy
+
+    proc = Mock(pid=12345, returncode=None)
+    guarded = Mock(side_effect=RuntimeError("foreign group"))
+    monkeypatch.setattr(os, "killpg", guarded)
+    with pytest.raises(RuntimeError, match="foreign group"):
+        tenancy.kill_group(proc, signal.SIGTERM)
+    guarded.assert_called_once_with(proc.pid, signal.SIGTERM)
+
+
+@pytest.mark.platforms("posix")
+def test_surviving_group_still_needs_ownership(monkeypatch):
+    from terminal_backends import local
+
+    from . import _helpers as tenancy
+
+    proc = Mock(pid=12345, returncode=0)
+    monkeypatch.setattr(local, "_wait_for_group_exit", lambda *a, **kw: False)
+    guarded = Mock(side_effect=RuntimeError("foreign group"))
+    monkeypatch.setattr(os, "killpg", guarded)
+    with pytest.raises(RuntimeError, match="foreign group"):
+        tenancy.kill_group(proc)
+    guarded.assert_called_once_with(proc.pid, signal.SIGKILL)
 
 
 @pytest.fixture
