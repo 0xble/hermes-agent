@@ -23,7 +23,9 @@ JOBS = GATE["jobs"]
 def test_queue_checks_two_dynamic_batches_of_up_to_five_and_qualifies_each_batch():
     rule, = MERGIFY["queue_rules"]
     assert rule["batch_size"] == {"min": 1, "max": 5}
-    assert MERGIFY["merge_queue"] == {"mode": "serial", "max_parallel_checks": 2}
+    # Without scopes, Mergify processes batches in order.
+    assert "scopes" not in MERGIFY
+    assert MERGIFY["merge_queue"] == {"max_parallel_checks": 2}
     assert rule["merge_method"] == "fast-forward"
     assert rule["merge_conditions"] == ["check-success = qualification"]
     assert rule["max_checks_retries"] == 0

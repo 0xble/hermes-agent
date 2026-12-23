@@ -38,7 +38,6 @@ queue_rules:
       - check-success = qualification
 
 merge_queue:
-  mode: serial
   # Fast-forward allows speculative checks in serial mode while
   # max_checks_retries stays 0. Main still moves only to a qualified batch head.
   max_parallel_checks: 2
