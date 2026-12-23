@@ -221,6 +221,10 @@ Fork patch identity: `terminal-background-survival`.
 
 ## Verification
 
+Desktop uses the theme warning role for an unknown exit. Run the
+`status-roles.test.ts` suite in the desktop `ui-node` project to check that
+the status colour follows the selected theme.
+
 Contract tests: `tests/tools/test_process_registry_exit_marker_semantics.py` `tests/tools/test_process_registry_login_rc.py` `tests/tools/test_process_registry_shutdown_drain.py` `tests/tools/test_process_registry_survivor_boundaries.py` `tests/tools/test_unknown_process_exit_notifications.py` `tests/gateway/test_background_process_notifications.py`
 
 Unknown-status renderer regressions also live in `tests/hermes_cli/test_process_dock.py`,

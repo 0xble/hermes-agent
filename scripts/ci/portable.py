@@ -1275,16 +1275,22 @@ def docs(env: dict[str, str]) -> None:
             if source.is_file() or source.is_symlink():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target, follow_symlinks=False)
-        # Generators and Next.js write only into the disposable source snapshot.
-        (snapshot / 'apps/docs/node_modules').symlink_to(ROOT / 'apps/docs/node_modules', target_is_directory=True)
+        # Turbopack resolves real paths only inside apps/docs. Keep npm's relative
+        # bin links intact and all build writes inside the disposable snapshot.
+        modules = Path('apps/docs/node_modules')
+        shutil.copytree(ROOT / modules, snapshot / modules, symlinks=True)
         before = docs_inventory(snapshot)
         for script in ('extract-skills.py', 'generate-skill-docs.py'):
             run([str(docs_python()), f'apps/docs/scripts/{script}'], cwd=snapshot, env=env)
         check_docs_parity(before, docs_inventory(snapshot))
         run([str(docs_python()), 'apps/docs/scripts/check_doc_links.py'], cwd=snapshot, env=env)
         run(['node', 'apps/docs/scripts/check-source-links.mjs'], cwd=snapshot, env=env)
-        for script in ('lint:diagrams', 'typecheck', 'build'):
+        for script in ('lint:diagrams', 'typecheck'):
             run(['npm', 'run', script], cwd=snapshot / 'apps/docs', env=env)
+        # Match the upstream docs-site-checks build. This disposable bundle
+        # configures search at build time but never contacts Algolia or deploys.
+        run(['npm', 'run', 'build'], cwd=snapshot / 'apps/docs',
+            env={**env, 'NEXT_PUBLIC_ALGOLIA_APP_ID': 'TESTAPP', 'NEXT_PUBLIC_ALGOLIA_SEARCH_KEY': 'fixture'})
 
 
 def rust_environment(env: dict[str, str]) -> dict[str, str]:

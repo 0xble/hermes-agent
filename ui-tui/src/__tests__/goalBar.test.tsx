@@ -45,7 +45,11 @@ it('shows unlimited turns across active, parked and paused goals', () => {
   ]) {
     const line = goalLine(goal({ max_turns: 0, ...patch }))
     expect(line?.detail).toContain('3/∞ turns')
-    expect(paint(<GoalBarView cols={58} line={line} t={DEFAULT_THEME} />)).toContain('3/∞ turns')
+    const painted = paint(<GoalBarView cols={58} line={line} t={DEFAULT_THEME} />)
+    expect(painted).toContain('3/∞ turns')
+    if (patch.status === 'paused') {
+      expect(painted).toContain('goal paused · /goal resume to continue · 3/∞ turns')
+    }
   }
 })
 

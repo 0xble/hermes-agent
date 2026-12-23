@@ -6,6 +6,15 @@ are owned by [Telegram rendering](telegram-rendering.md).
 
 ## Required behavior
 
+When a preview edit and the first continuation are both rate limited,
+the gateway can finish a single editable preview in place after the wait.
+The remaining cooldown can fall below the consumer's retry budget while
+the model streams. Retrying the tail alone then leaves a separate message
+and a cursor on the original preview. Keep ordinary retries for replies
+already split across messages. Retire the change in
+`gateway/stream_consumer_fallback.py` when upstream passes the
+[short and long cooldown checks](../TEST.md#telegram-preview-recovery).
+
 - Telegram shares a flood window per chat for text, edits, typing, uploads,
   drafts, controls and deletion. A refused draft skips the frame. The next
   frame or final can replace it. A rich 429 must never cause a plain retry.

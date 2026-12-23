@@ -38,9 +38,9 @@ service-manager restart was attempted against anything outside the sandbox.
 The install's origin is the official URL rewritten (``url.<store>.insteadOf``) to the local
 store, so the updater takes the normal non-fork path and never touches the network.
 
-All processes run in the bubblewrap sandbox from ``_helpers`` (own PID namespace, no user
-systemd bus, real ~/.hermes read-only): the updater's all-profile gateway scan cannot reach a
-live gateway on the host.
+The bubblewrap sandbox in ``_helpers`` gives each update its own PID namespace.
+Only CI can run without it. In that case the interruption covers the fixture's
+private HOME, including completion children that started a new session.
 """
 
 from __future__ import annotations
@@ -65,6 +65,7 @@ import pytest
 import hermes_yaml as yaml
 
 from tests.e2e.core._pending_fixes import known_failure
+from tests.e2e.core.dashboard import _reaper
 from tests.e2e.core.upgrade import _helpers as H
 from tests.e2e.core.upgrade import _install_helpers as I
 from tests.e2e.core.upgrade._install_cache import InstallCache
@@ -629,14 +630,19 @@ def _update(leg: Leg) -> subprocess.CompletedProcess:
 
 
 def _freeze_update_at(leg: Leg, marker: str) -> None:
-    proc = leg.popen("update", "--yes", "--branch", "main")
-    try:
+    with contextlib.ExitStack() as sandbox:
+        if not H.BWRAP_OK:
+            # Older releases hand off the checkout lock to a detached session.
+            # Without a PID namespace, power loss must also stop those children.
+            _reaper.adopt_orphans()
+            sandbox.callback(_reaper.release_orphans)
+            sandbox.callback(_reaper.reap, _reaper.with_home(leg.root / "home"), timeout=0)
+        proc = leg.popen("update", "--yes", "--branch", "main")
+        sandbox.callback(H.kill_tree, proc)
         H.wait_for(lambda: (leg.root / marker).exists() or proc.poll() is not None,
                    timeout=UPDATE_TIMEOUT, interval=0.5, what=marker)
         assert (leg.root / marker).exists(), (
             f"update finished (rc={proc.returncode}) without reaching the {marker} point")
-    finally:
-        H.kill_tree(proc)  # SIGKILL the whole sandbox: power loss / closed terminal
 
 
 def _age_git_locks(install: Path, seconds: float = 3600) -> None:

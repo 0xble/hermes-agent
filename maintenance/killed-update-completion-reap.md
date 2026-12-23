@@ -33,9 +33,17 @@ Upstream has no equivalent parent-death fence on the POSIX completion child
 (the Windows job is the intended contract). The private lock dir is test
 isolation, not a product change.
 
+The interrupted-upgrade tests simulate power loss across the entire sandbox.
+On CI without a PID namespace, the dashboard reaper stops detached children
+that still belong to the fixture's private home. The previous release can
+pass the checkout lock to such a child before control reaches the new code.
+The parent-only crash test and the surviving-child lock tests remain separate.
+
 ## Verification and retirement
 
 Contract tests: `tests/hermes_cli/test_update_completion_death_watch.py`
+  `tests/e2e/core/upgrade/test_upgrade_path_interrupted_deps.py`
+  `tests/e2e/core/upgrade/test_upgrade_path_interrupted_pull.py`
   `tests/e2e/core/upgrade/test_sandbox_isolation.py`
   `tests/e2e/core/upgrade/git/test_hostile_lock.py`.
 

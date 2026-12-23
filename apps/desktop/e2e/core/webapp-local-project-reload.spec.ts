@@ -112,6 +112,7 @@ test('collapsed local-only project counts older chats without fetching, reconcil
     const sessionDetailRequests: string[] = []
     const pageErrors: string[] = []
     let treeResponses = 0
+    const previewIds = new Set<string>()
 
     page.on('pageerror', err => pageErrors.push(err.message))
     page.on('websocket', ws => {
@@ -131,9 +132,15 @@ test('collapsed local-only project counts older chats without fetching, reconcil
       })
       ws.on('framereceived', frame => {
         try {
-          const msg = JSON.parse(String(frame.payload)) as { id?: string; result?: unknown }
+          const msg = JSON.parse(String(frame.payload)) as {
+            id?: string
+            result?: { projects?: { isNoProject?: boolean; previewSessions?: { id: string }[] }[] }
+          }
           if (msg.id && treeIds.delete(String(msg.id)) && msg.result) {
             treeResponses += 1
+            for (const row of msg.result.projects?.find(node => node.isNoProject)?.previewSessions ?? []) {
+              previewIds.add(row.id)
+            }
           }
         } catch {
           /* ignore */
@@ -176,6 +183,7 @@ test('collapsed local-only project counts older chats without fetching, reconcil
 
     sessionDetailRequests.length = 0
     treeResponses = 0
+    previewIds.clear()
     await page.reload()
     await expect(composer(page)).toBeVisible({ timeout: 120_000 })
     await expect.poll(() => treeResponses, { timeout: 30_000 }).toBeGreaterThan(0)
@@ -209,6 +217,7 @@ test('collapsed local-only project counts older chats without fetching, reconcil
     }
 
     // 2. Older unprojected chat inside __no_project__.previewSessions is reachable after reload with zero getSession calls.
+    await expect.poll(() => [...previewIds], { timeout: 15_000 }).toContain('loose-preview-25')
     await expandLooseChatsUntil('Team offsite notes')
     await expect(page.getByRole('button', { exact: true, name: 'Team offsite notes' })).toBeVisible({ timeout: 15_000 })
     expect(sessionDetailRequests).not.toContain('loose-preview-25')

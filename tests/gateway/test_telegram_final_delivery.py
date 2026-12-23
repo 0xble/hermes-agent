@@ -97,6 +97,26 @@ async def test_non_opt_in_adapter_keeps_adaptive_final_edit_retry():
 
 
 @pytest.mark.asyncio
+async def test_split_delivery_still_retries_its_missing_tail(monkeypatch):
+    adapter = _adapter()
+    adapter.send.side_effect = [
+        SendResult(success=False, error="flood_control:3", retry_after=3.0),
+        SendResult(success=True, message_id="tail"),
+    ]
+    sleep = AsyncMock()
+    monkeypatch.setattr("gateway.stream_consumer_fallback.asyncio.sleep", sleep)
+    consumer = GatewayStreamConsumer(adapter, "chat-1")
+    consumer._message_id = "last-part"
+    consumer._last_sent_text = "Visible part"
+    consumer._turn_split_delivery = True
+    consumer._fallback_final_send = True
+    await consumer._send_fallback_final("Visible part plus the tail.")
+    sleep.assert_awaited_once_with(3.0)
+    assert [call.kwargs["content"] for call in adapter.send.await_args_list] == ["plus the tail."] * 2
+    assert consumer.final_content_delivered
+
+
+@pytest.mark.asyncio
 async def test_empty_tail_commit_honors_retry_after(monkeypatch):
     adapter = _adapter()
     adapter.send.side_effect = [
