@@ -412,6 +412,13 @@ def cron_requests(t: Tenant) -> int:
 
 
 def kill_group(proc: subprocess.Popen, sig: int = signal.SIGKILL) -> None:
+    if proc.returncode is not None and os.name == "posix":
+        # communicate() already reaped the CLI. Let an exiting child disappear
+        # before asking the guard to prove ownership without its group leader.
+        from terminal_backends.local import _wait_for_group_exit
+
+        if _wait_for_group_exit(proc, proc.pid, timeout=2.0):
+            return
     try:
         os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError):

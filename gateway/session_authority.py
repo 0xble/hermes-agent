@@ -1074,10 +1074,11 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                     from gateway.platforms.event import MessageEvent
                     prime(MessageEvent(text='', source=source))
                 if any(record.status == 'unknown' for record in records):
-                    # A chat message lost across the restart settles now and its chat is told, so the
-                    # queued messages run without the person writing first (#164405).
-                    from gateway.session_unattended_unknown import settle_unattended_unknown
-                    if not await settle_unattended_unknown(self, SessionRef(self.profile_id, sid)):
+                    # A chat message lost across the restart settles now and its chat is told, so the queued
+                    # messages run (#164405); a concurrent pass that already settled it leaves nothing unknown.
+                    from gateway.session_unattended_unknown import settle_unattended_unknown, unknown_admission_current
+                    ref = SessionRef(self.profile_id, sid)
+                    if not await settle_unattended_unknown(self, ref) and await unknown_admission_current(self, ref):
                         raise AuthorityRefusal('unknown_execution')
                 # Recover audio only after all route checks, before the replay can prepare it.
                 if prefetch := getattr(self.runner, '_prefetch_admitted_voice', None):

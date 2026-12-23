@@ -91,12 +91,14 @@ class _Edge:
                 time.sleep(0.05)  # health: allow HX013 -- the reset lands while sibling connects are in flight
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
                 return
-            tls = self._ctx.wrap_socket(conn, server_side=True)
-            tls.settimeout(_EDGE_IDLE_S)
+            # wrap_socket transfers ownership. Close the live socket before the
+            # sweep sees self.closed, even if this frame has not been collected.
+            conn = self._ctx.wrap_socket(conn, server_side=True)
+            conn.settimeout(_EDGE_IDLE_S)
             while True:
                 head = b""
                 while b"\r\n\r\n" not in head:
-                    chunk = tls.recv(65536)
+                    chunk = conn.recv(65536)
                     if not chunk:
                         return
                     head += chunk
@@ -105,14 +107,14 @@ class _Edge:
                 length = next((int(line.split(b":", 1)[1]) for line in headers.split(b"\r\n")
                                if line.lower().startswith(b"content-length:")), 0)
                 while len(body) < length:
-                    body += tls.recv(65536)
+                    body += conn.recv(65536)
                 time.sleep(self._delay)  # health: allow HX013 -- a slow edge keeps requests in flight across the drain
                 method = headers.split(b" ", 2)[1].rsplit(b"/", 1)[-1]
                 result = ({"id": 1, "is_bot": True, "first_name": "edge", "username": "edge_bot"}
                           if method == b"getMe" else
                           {"message_id": 1, "date": 0, "chat": {"id": 5, "type": "private"}, "text": "x"})
                 payload = json.dumps({"ok": True, "result": result}).encode()
-                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
                             % len(payload) + payload)
                 self.served += 1
         except OSError:
