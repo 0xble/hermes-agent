@@ -135,6 +135,24 @@ See [Subagent Process Handoff Route](../../../maintenance/subagent-process-hando
 - **Rollback:** Revert the observer declaration/check changes and their tests only; retain the existing opt-in/staging implementation. Reverting only the plugin declaration safely returns unattended destructive operations to staging.
 - **Retirement:** Remove when upstream provides the complete opt-in plus profile-scoped durable rollback contract. Land Hermes before the plugin to avoid an unjournaled gap.
 
+## memory-reply-origin
+
+The [provider contract](../../../maintenance/hindsight-memory.md#replies-eligible-for-memory)
+applies to all automatic turn writes. At 11:09 PM UTC on 2026-12-23, the
+isolated probe on `3cfbb1a9` observed 1 write and 1 prefetch for each of a
+route limit, an unanswered tool result and a genuine answer. The route limit
+was advisory, so checking failure alone would miss it. Only the last case
+should reach a provider. Both regression cases failed on the base revision.
+
+[Interrupted turns](https://github.com/NousResearch/hermes-agent/pull/15395)
+already skip memory. The [input proposal](https://github.com/NousResearch/hermes-agent/pull/145390)
+filters generated prompts and the [worker proposal](https://github.com/NousResearch/hermes-agent/pull/144529)
+would remove memory for whole workers. An unanswered human request can also
+produce an exit notice. Upstream `7cc97ea7` still passes the explanation to
+memory. Retire this change once a release distinguishes runtime notices from
+real replies after stream recovery. Reverting the source change restores the
+previous behavior without changing stored transcripts or provider records.
+
 ## memory-context-note-stripping
 
 - **Status:** Candidate; not landed or activated.
