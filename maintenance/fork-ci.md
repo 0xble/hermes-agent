@@ -678,6 +678,12 @@ A poison global config with `commit.gpgsign=true` fails setup before the patch,
 and all 95 affected tests pass after it. Retire the fork adaptation when a
 released upstream revision provides the same hermetic tests.
 
+The shallow-fetch recovery test waits for both the server's pack hook and the
+client's `shallow.lock`. The hook can run before the client processes the
+shallow information. Keep the fetch alive until both conditions hold so the
+test checks live lock protection before killing the client. Retire this change
+when the upstream test synchronizes both sides of the fetch.
+
 ## Escalated-kill finalization ownership
 
 The `fork-ci-reliability` identity also covers
