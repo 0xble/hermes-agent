@@ -57,7 +57,7 @@ def test_survivor_wrapper_preserves_plain_comments_and_heredocs(tmp_path, monkey
     _home(monkeypatch, tmp_path)
     registry = ProcessRegistry()
     session = registry.spawn_local(command, cwd=str(tmp_path), task_id="task", survive_restart=True)
-    session.notify_on_complete = True
+    registry.arm_completion_notice(session)
     registry._write_checkpoint()
     event = registry.completion_queue.get(timeout=5)
     assert event["completion_reason"] == "exited", event
@@ -343,7 +343,7 @@ def test_killed_survivor_replays_as_killed_after_restart(tmp_path, monkeypatch):
     session = producer.spawn_local(
         "exec sleep 30", cwd=str(tmp_path), task_id="task", survive_restart=True,
     )
-    session.notify_on_complete = True
+    producer.arm_completion_notice(session)
     producer._write_checkpoint()
 
     assert producer.kill_all(source="cli.stop") == 1
@@ -532,7 +532,7 @@ def test_real_wrapper_survives_producer_exit_and_reports_one_recovered_result(tm
             "sleep 0.4; printf 'SURVIVOR_BOOT_OK\\\\n'; exit 9",
             cwd={str(tmp_path)!r}, task_id="task", session_key="session", survive_restart=True,
         )
-        session.notify_on_complete = True
+        registry.arm_completion_notice(session)
         registry._write_checkpoint()
         assert registry.kill_all(source="gateway_shutdown") == 0
         print(session.id, flush=True)
