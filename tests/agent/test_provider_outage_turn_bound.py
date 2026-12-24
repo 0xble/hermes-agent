@@ -14,7 +14,6 @@ prefill grace), so routes x retries x auto-recovery cycles took a turn ~2 h to f
   not the 900 s local prefill grace; a plain local endpoint keeps the grace.
 """
 import math
-import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -97,13 +96,17 @@ class _Agent:
 
 
 class _Clock:
-    """Manual monotonic clock: the test advances it by one attempt's cost per settle."""
+    """Drive request timestamps and outage accounting from the same elapsed seconds."""
 
     def __init__(self):
         self.now = 0.0
 
-    def __call__(self):
-        return self.now
+    def time(self):
+        return 1_700_000_000.0 + self.now
+
+    def monotonic(self):
+        # Keep the ledger origin nonzero, as it is on a running machine.
+        return 1_000.0 + self.now
 
 
 @pytest.fixture
@@ -111,7 +114,7 @@ def clock(monkeypatch):
     from agent import turn_recovery_autorecover as ladder
 
     manual = _Clock()
-    monkeypatch.setattr(ladder, "_now", manual)
+    monkeypatch.setattr(ladder, "time", manual)
     monkeypatch.setattr("agent.retry_utils.jittered_backoff", lambda *a, **k: 0.0)
     return manual
 
@@ -149,7 +152,7 @@ def _drive_outage(agent, clock, *, attempt_cost_s=60.0, max_attempts=60):
     verdict = None
     for _ in range(max_attempts):
         clock.now += attempt_cost_s  # this attempt burned attempt_cost_s before failing
-        agent._current_api_request_started_at = time.time() - attempt_cost_s  # stamped by the loop
+        agent._current_api_request_started_at = clock.time() - attempt_cost_s  # stamped by the loop
         attempts += 1
         retry_count += 1
         verdict = _settle_once(agent, _Err(503, DIAL_TIMEOUT), retry, retry_count, terminal_kwargs)
@@ -188,7 +191,7 @@ def test_no_retry_starts_past_the_bound_after_a_backoff(clock, monkeypatch):
     agent = _Agent(cycles=5, max_wall_s=300.0)
     terminal_kwargs: list[dict] = []
     clock.now = 299.0
-    agent._current_api_request_started_at = time.time() - 299.0
+    agent._current_api_request_started_at = clock.time() - 299.0
     verdict = _settle_once(agent, _Err(503, DIAL_TIMEOUT), TurnRetryState(), 1, terminal_kwargs)
 
     assert verdict.action == "return", f"a retry was scheduled past the bound: {verdict.action}"
@@ -310,7 +313,7 @@ def test_all_routes_connect_timeout_turn_fails_within_bound_through_the_real_loo
     def fake_api_call(api_kwargs):
         calls.append((agent.model, clock.now))
         clock.now += 60.0
-        agent._current_api_request_started_at = time.time() - 60.0  # the dial burned 60 s
+        agent._current_api_request_started_at = clock.time() - 60.0  # the dial burned 60 s
         if len(calls) > 200:
             raise AssertionError("retry loop did not terminate")
         raise APITimeoutError(f"Request timed out. {DIAL_TIMEOUT}")
@@ -325,8 +328,8 @@ def test_all_routes_connect_timeout_turn_fails_within_bound_through_the_real_loo
             patch.object(agent, "_interruptible_api_call", side_effect=fake_api_call), \
             patch.object(agent, "_persist_session"), patch.object(agent, "_save_trajectory"), \
             patch.object(agent, "_cleanup_task_resources"), \
-            patch.object(ladder, "_now", clock), \
-            patch("agent.fallback_cooldown._monotonic", clock), \
+            patch.object(ladder, "time", clock), \
+            patch("agent.fallback_cooldown._monotonic", clock.monotonic), \
             patch("agent.turn_api_error.interruptible_backoff_sleep", side_effect=fake_backoff), \
             patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", side_effect=fake_backoff), \
             patch("agent.agent_runtime_helpers.time.sleep"), \
