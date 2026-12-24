@@ -188,12 +188,41 @@ async def test_deferred_head_cannot_absorb_same_sender_text(locked_lane, mode, h
         adapter._discard_text_debounce(key)
 
 
+@pytest.fixture
+def retry_backoff(locked_lane, monkeypatch):
+    # The adapter pops the head while it rechecks the lock. A retry count alone
+    # cannot tell us whether we're in that probe or still in the preceding wait.
+    from types import SimpleNamespace
+    from unittest.mock import DEFAULT
+
+    from gateway.platforms import base
+
+    _, adapter, event, key, _, _ = locked_lane
+    waiting, resume = asyncio.Event(), asyncio.Event()
+
+    async def hold_backoff(delay, result=None):
+        if (delay > 0 and asyncio.current_task() is adapter._session_tasks.get(key)
+                and adapter._pending_messages.get(key) is event
+                and adapter._requeue_counts.get(key, 0) >= 2):
+            waiting.set()
+            await resume.wait()
+            return result
+        return DEFAULT
+
+    # Only the adapter sees the controlled wait. Other tasks keep their real clock.
+    clock = SimpleNamespace(**vars(asyncio))
+    clock.sleep = AsyncMock(wraps=asyncio.sleep, side_effect=hold_backoff)
+    monkeypatch.setattr(base, "asyncio", clock)
+    return waiting, resume
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode,lock_boundary", [
     ("queue", "retained"), ("interrupt", "retained"), ("queue", "buffered"),
 ])
 @pytest.mark.parametrize("third_kind", ["human", "relay", "internal"])
-async def test_later_inputs_follow_retained_retry(locked_lane, mode, lock_boundary, third_kind):
+async def test_later_inputs_follow_retained_retry(locked_lane, retry_backoff, mode, lock_boundary, third_kind):
+    waiting, resume = retry_backoff
     runner, adapter, event, key, db, sid = locked_lane
     adapter._busy_text_mode = mode
     runner._busy_input_mode = "queue"
@@ -246,7 +275,7 @@ async def test_later_inputs_follow_retained_retry(locked_lane, mode, lock_bounda
         if lock_boundary == "buffered":
             await async_wait_until(model_started.is_set, timeout=10)
         else:
-            await async_wait_until(lambda: adapter._requeue_counts.get(key, 0) >= 2, timeout=10)
+            await asyncio.wait_for(waiting.wait(), timeout=10)
         owner = adapter._session_tasks[key]
         second = replace(event, text="second", message_id="2")
         third = replace(event, text="third", message_id="3")
@@ -273,6 +302,7 @@ async def test_later_inputs_follow_retained_retry(locked_lane, mode, lock_bounda
         adapter.on_processing_start.assert_awaited_once_with(event)
         assert adapter.sent == []
         db.coordination.release_compression_lock(session_id=sid, holder="worker")
+        resume.set()
         model_release.set()
         await async_wait_until(lambda: len(executed) == len(expected), timeout=10)
         assert executed == expected
@@ -284,7 +314,8 @@ async def test_later_inputs_follow_retained_retry(locked_lane, mode, lock_bounda
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shutdown", [False, True])
-async def test_cancelling_retained_retry_does_not_resurrect_owner(locked_lane, shutdown):
+async def test_cancelling_retained_retry_does_not_resurrect_owner(locked_lane, retry_backoff, shutdown):
+    waiting, _ = retry_backoff
     runner, adapter, event, key, _db, _sid = locked_lane
     adapter.on_processing_start = AsyncMock()
     adapter.on_processing_complete = AsyncMock()
@@ -301,7 +332,7 @@ async def test_cancelling_retained_retry_does_not_resurrect_owner(locked_lane, s
         adapter.gateway_runner = SimpleNamespace(_flush_owned_pending=flush)
     try:
         await adapter.handle_message(event)
-        await async_wait_until(lambda: adapter._requeue_counts.get(key, 0) >= 2, timeout=10)
+        await asyncio.wait_for(waiting.wait(), timeout=10)
         owner = adapter._session_tasks[key]
         assert adapter._pending_messages[key] is event
         if shutdown:
