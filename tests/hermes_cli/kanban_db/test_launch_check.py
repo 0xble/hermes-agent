@@ -153,8 +153,11 @@ def test_p4_runs_only_on_expiring_usage_or_at_night(kanban_home, cpa):
     cpa["files"] = [_claude("a", week=0.2, week_reset=NOW + 4 * 3600)]
     assert klc.check(_task(-50), _config(), now=NOW).launch is True
     cpa["files"] = [_claude("a", week=0.2)]
-    night = {"enabled": True, "night_start": "00:00", "night_end": "23:59", "timezone": "UTC"}
-    assert klc.check(_task(-50), _config(shifts=night), now=NOW).launch is True
+    midnight = NOW - NOW % 86400
+    config = _config(shifts={"enabled": True, "night_start": "00:00", "night_end": "00:30", "timezone": "UTC"})
+    assert klc.check(_task(-50), config, now=midnight - 1).launch is False
+    assert klc.check(_task(-50), config, now=midnight).launch is True
+    assert klc.check(_task(-50), config, now=midnight + 30 * 60).launch is False
 
 
 # ── other providers: the 429 reset; overload is a pause, not quota ─────────────────────────────
