@@ -23,12 +23,15 @@ def runtime(tmp_path, monkeypatch):
     seed_session(db, "old", "telegram")
     adapter = SimpleNamespace(send=AsyncMock(return_value=SendResult(success=True, message_id="19",
                                                                     raw_response={"requested_thread_id": "17"})))
-    runner = SimpleNamespace(persistence=db, _session_key_for_source=lambda s: "old-key" if s.thread_id == "17" else "next-key",
+    runner = SimpleNamespace(persistence=db, _resolve_profile_home_for_source=lambda _: tmp_path,
+                             _session_key_for_source=lambda s: "old-key" if s.thread_id == "17" else "next-key",
                              _delivery_adapter_for=lambda _: adapter,
+                             _plugin_injection_authorized=lambda *args, **kwargs: True,
                              session_store=SimpleNamespace(peek_session_id=lambda key: "old" if key == "old-key" else "next"))
     state = {"generation": "gen", "phase": "pending", "session_id": "old", "session_key": "old-key",
              "target": "", "handoffs": {}, "reason": "Current work is finished."}
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=()))
+    monkeypatch.setattr(work, "consumer_problem", lambda home: None)  # a loaded, draining plugin
     from cron import jobs
     import agent.subagents.background as delegation
     from terminal_backends.process_registry import process_registry
@@ -37,6 +40,27 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(process_registry, "list_sessions", lambda **_: [])
     yield SimpleNamespace(runner=runner, source=source, state=state, db=db, adapter=adapter)
     db.close()
+
+
+@pytest.fixture
+def mailbox(monkeypatch):
+    """The session-relay mailbox as the gateway's drainer answers it: one receipt per note id."""
+    box = SimpleNamespace(published=[], reads=[], status="delivered", override={})
+
+    async def publish(_runner, _source, request):
+        box.published.append(dict(request))
+
+    async def read(_runner, _source, rid, wait):
+        box.reads.append((rid, wait))
+        if box.status is None:
+            return None
+        request = next(p for p in box.published if p["id"] == rid)
+        return {"id": rid, "target": request["target"], "status": box.status,
+                "resolved_session": "next", "session_key": "next-key", **box.override}
+
+    monkeypatch.setattr(work, "publish_note", publish)
+    monkeypatch.setattr(work, "read_receipt", read)
+    return box
 
 
 @pytest.mark.asyncio
@@ -50,7 +74,8 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [
         {"id": "owned", "enabled": True, "deliver": "telegram:101:17"},
         {"id": "list", "enabled": False, "deliver": ["telegram:101:17", "telegram:101:19"]},
-        {"id": "prefix", "deliver": "telegram:101:170"},
+        {"id": "prefix", "deliver": "telegram:101:170", "prompt": "To hermes:default/old-followup"},
+        {"id": "recoverable", "state": "error", "schedule": {"kind": "interval"}, "deliver": "telegram:101:17"},
         {"id": "attach", "attach_to_session": "old"},
         {"id": "origin", "origin": {"platform": "telegram", "chat_id": "101", "thread_id": "17"}},
     ])
@@ -64,13 +89,26 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     }
     monkeypatch.setattr(process_registry, "list_sessions", registry.list_sessions)
     monkeypatch.setattr(delegation, "retirement_inventory", lambda *_: [{"delegation_id": "d1", "goal": "Build Service"}])
-    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
-    command = AsyncMock(side_effect=[[], [{"id": "t1", "status": "waiting", "title": "Service Delivery"}]])
-    monkeypatch.setattr(work, "cli", command)
     items = await work.inventory(r.runner, r.source, r.state)
     assert {item["id"] for item in items} == {
-        "cron:owned", "cron:list", "cron:attach", "cron:origin", "process:proc1", "delegation:d1", "task:t1"}
-    assert command.await_args_list[0].args[-2:] == ("--session", "hermes:default/old")
+        "cron:owned", "cron:list", "cron:attach", "cron:origin", "cron:recoverable", "process:proc1", "delegation:d1"}
+
+
+@pytest.mark.asyncio
+async def test_cron_session_addresses_are_matched_in_authored_text(runtime, monkeypatch):
+    from cron import jobs
+
+    prompt = {"id": "prompt", "prompt": "Report to:\nhermes:default/old\tand keep hermes:default/old-followup"}
+    nested = {"id": "nested", "gates": [{"description": "Report to：hermes:default/old"}]}
+    monkeypatch.setattr(jobs, "list_jobs", lambda **_: [prompt, nested])
+    items = await work.inventory(runtime.runner, runtime.source, runtime.state)
+    assert {item["id"] for item in items} == {"cron:prompt", "cron:nested"}
+
+    dest = {"thread_id": "18", "session_id": "next"}
+    updates = work._cron_routes(runtime.source, "old", dest, prompt)
+    assert updates["prompt"] == "Report to:\nhermes:default/next\tand keep hermes:default/old-followup"
+    with pytest.raises(RuntimeError, match="unsupported embedded destination"):
+        work._cron_routes(runtime.source, "old", dest, nested)
 
 
 @pytest.mark.asyncio
@@ -86,16 +124,16 @@ async def test_cli_parses_raw_subprocess_json(runtime, monkeypatch, tmp_path, ra
     r = runtime
     r.runner._resolve_profile_home_for_source = lambda _: tmp_path
     monkeypatch.setattr(local, "served_profile_child_env", lambda **_: {"HERMES_HOME": str(tmp_path)})
-    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("/fake/tasks",)))
+    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("/fake/telegram",)))
     process = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(raw, b"")))
     spawn = AsyncMock(return_value=process)
     monkeypatch.setattr(work.asyncio, "create_subprocess_exec", spawn)
     if error:
         with pytest.raises(RuntimeError, match=error):
-            await work.cli(r.runner, r.source, "tasks", "--json", "inbox")
+            await work.cli(r.runner, r.source, "telegram", "--agent", "topic", "list")
     else:
-        assert await work.cli(r.runner, r.source, "tasks", "--json", "inbox") == expected
-    assert spawn.await_args.args == ("/fake/tasks", "--json", "inbox")
+        assert await work.cli(r.runner, r.source, "telegram", "--agent", "topic", "list") == expected
+    assert spawn.await_args.args == ("/fake/telegram", "--agent", "topic", "list")
     assert spawn.await_args.kwargs["env"]["HERMES_SESSION_ID"] == "old"
     assert spawn.await_args.kwargs["env"]["HERMES_HOME"] == str(tmp_path)
 
@@ -107,22 +145,11 @@ async def test_done_goal_not_open_work(runtime):
 
 
 @pytest.mark.asyncio
-async def test_active_claim_blocks_and_partial_task_inventory_fails_closed(runtime, monkeypatch):
-    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
-    monkeypatch.setattr(work, "cli", AsyncMock(return_value=[{"id": "claim1"}]))
-    with pytest.raises(RuntimeError, match="Active task execution"):
-        await work.inventory(runtime.runner, runtime.source, runtime.state)
-    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=[[], {"tasks": []}]))
-    with pytest.raises(RuntimeError, match="incomplete response"):
-        await work.inventory(runtime.runner, runtime.source, runtime.state)
-
-
-@pytest.mark.asyncio
 async def test_obvious_owner_moves_and_unknown_owner_gets_one_internal_preparation(runtime, monkeypatch):
     r = runtime
     r.state["owners"] = {"cron:watch": "Service Operations"}
     known = {"id": "cron:watch", "kind": "cron", "title": "Service Operations"}
-    unknown = {"id": "task:x", "kind": "task", "title": "Unclear work"}
+    unknown = {"id": "delegation:x", "kind": "delegation", "title": "Unclear work"}
     remaining = [known, unknown]
     monkeypatch.setattr(work, "inventory", AsyncMock(side_effect=lambda *_: list(remaining)))
     async def destination(*args):
@@ -144,7 +171,7 @@ async def test_obvious_owner_moves_and_unknown_owner_gets_one_internal_preparati
     event = r.adapter.handle_message.await_args.args[0]
     assert event.internal and event.reply_expected is False
     assert event.metadata["retirement_generation"] == "gen"
-    assert "task:x" in event.text
+    assert "delegation:x" in event.text
     assert not await work.prepare(r.runner, r.source, r.state)
     assert r.adapter.handle_message.await_count == 1
     assert sent.await_count == 1
@@ -191,8 +218,9 @@ async def test_unchanged_live_work_does_not_repeat_preparation(runtime, monkeypa
 @pytest.mark.asyncio
 async def test_pending_handoff_reconciles_even_when_item_no_longer_in_inventory(runtime, monkeypatch):
     r = runtime
-    r.state["handoffs"] = {"task:t1": {"item": {"id": "task:t1", "kind": "task", "task_id": "t1"},
-                                           "destination": {"session_id": "next"}, "moved": False}}
+    item = {"id": "process:p1", "kind": "process", "record": {"session_id": "p1"}}
+    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
+    r.state["handoffs"] = {item["id"]: {"item": item, "destination": dest, "moved": False}}
     monkeypatch.setattr(work, "inventory", AsyncMock(return_value=[]))
     receipt = AsyncMock(side_effect=[RuntimeError("not delivered"), {"receipt_id": "r1"}])
     transfer = AsyncMock()
@@ -203,7 +231,7 @@ async def test_pending_handoff_reconciles_even_when_item_no_longer_in_inventory(
     transfer.assert_not_awaited()
     assert await work.prepare(r.runner, r.source, r.state)
     transfer.assert_awaited_once()
-    assert r.state["handoffs"]["task:t1"]["moved"]
+    assert r.state["handoffs"][item["id"]]["moved"]
 
 
 @pytest.mark.asyncio
@@ -231,9 +259,9 @@ async def test_merge_hands_context_over_even_without_open_items_and_reuses_its_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pending", ["posted", "pending", "sent_unconfirmed"])
-@pytest.mark.parametrize("outcome", ["delivered", "replied", "misrouted", "wrong_target", "wrong_id", "error"])
-async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monkeypatch, pending, outcome):
+@pytest.mark.parametrize("pending", ["pending", "unconfirmed", None])
+@pytest.mark.parametrize("outcome", ["delivered", "refused", "wrong_target", "wrong_id"])
+async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monkeypatch, mailbox, pending, outcome):
     r = runtime
     r.runner._is_session_running = lambda _: False
     r.runner.session_store.unbind_session = MagicMock(return_value=True)
@@ -251,20 +279,11 @@ async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monke
     monkeypatch.setattr(work, "inventory", AsyncMock(return_value=[]))
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18", "title": "Service Operations"}
     monkeypatch.setattr(work, "destination", AsyncMock(return_value=dest))
-    reads, sends = [], []
-    reply = {"id": "r1", "target": "hermes:default/next", "status": pending}
+    mailbox.status = pending
 
     async def command(_runner, _source, *args, **kwargs):
-        if args[0] == "telegram":
-            assert args == ("telegram", "--agent", "topic", "list", "@HermesBot", "--id", "17")
-            return [] if r.adapter._bot.delete_forum_topic.await_count else [{"id": 17}]
-        if "send" in args:
-            sends.append(args)
-            return {"id": "r1"}
-        assert args == ("relay", "--json", "status", "--wait", f"{work.RELAY_CONFIRM_WAIT}s", "r1")
-        assert kwargs["timeout"] == work.RELAY_CONFIRM_WAIT + 30
-        reads.append(args)
-        return dict(reply)
+        assert args == ("telegram", "--agent", "topic", "list", "@HermesBot", "--id", "17")
+        return [] if r.adapter._bot.delete_forum_topic.await_count else [{"id": 17}]
 
     monkeypatch.setattr(work, "cli", command)
     await retire.request(r.runner, r.source, target=dest["title"], reason="Merge service ownership.",
@@ -276,7 +295,7 @@ async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monke
     # A pre-sync retirement may include non-init dataclass fields.
     state["source"]["_transport_adapter_ref"] = None
     await retire.save(r.runner, r.source, state)
-    assert state["handoffs"]["context:next"]["receipt_id"] == "r1"
+    assert state["handoffs"]["context:next"]["receipt_id"] == mailbox.published[0]["id"]
     assert not state["handoffs"]["context:next"]["moved"]
     r.adapter.send.assert_not_awaited()
     r.adapter._bot.delete_forum_topic.assert_not_awaited()
@@ -288,17 +307,16 @@ async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monke
     assert retry["generation"] == state["generation"]
     assert (await retire.load(r.runner, r.source))["phase"] == "pending"
     r.adapter.send.assert_not_awaited()
-    reply["status"] = outcome
+    mailbox.status = outcome
     if outcome == "wrong_target":
-        reply.update(status="delivered", target="hermes:default/other")
+        mailbox.status, mailbox.override = "delivered", {"target": "hermes:default/other"}
     elif outcome == "wrong_id":
-        reply.update(status="delivered", id="other")
-    elif outcome == "error":
-        reply.update(status="delivered", error="readback failed")
+        mailbox.status, mailbox.override = "delivered", {"id": "other"}
     await retire.resume_all(r.runner)
     state = await retire.load(r.runner, r.source)
-    assert len(sends) == 1 and len(reads) == 3
-    if outcome in {"delivered", "replied"}:
+    assert len(mailbox.published) == 1 and len(mailbox.reads) == 3
+    assert {wait for _, wait in mailbox.reads} == {work.RELAY_CONFIRM_WAIT}
+    if outcome == "delivered":
         assert state["phase"] == "done"
         assert state["handoffs"]["context:next"]["moved"]
         r.adapter._bot.delete_forum_topic.assert_awaited_once()
@@ -309,26 +327,20 @@ async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monke
 
 
 @pytest.mark.asyncio
-async def test_context_settlement_carries_the_summary_without_inventing_a_ledger_obligation(runtime, monkeypatch):
-    from pathlib import Path
+async def test_context_settlement_carries_the_summary_without_inventing_a_ledger_obligation(runtime, monkeypatch, mailbox):
     r = runtime
     summary = "Service is live. The uptime limit and maintenance owner remain unchanged."
     item = {"id": "context:next", "kind": "context", "record": {"source_session": "old", "summary": summary}}
-    dest = {"session_id": "next", "thread_id": "19"}
-    async def cli(*args, **kwargs):
-        command = args[2:]
-        assert command[0] == "relay"
-        if "send" in command:
-            assert "--fyi" in command and "--task" not in command
-            body = Path(command[command.index("--body-file") + 1]).read_text()
-            assert summary in body and '"source_session": "old"' in body
-            return {"id": "context-proof"}
-        assert "status" in command
-        return {"id": "context-proof", "target": "hermes:default/next", "status": "delivered"}
-    mocked = AsyncMock(side_effect=cli)
+    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "19"}
+    mocked = AsyncMock(side_effect=AssertionError("no CLI call"))
     monkeypatch.setattr(work, "cli", mocked)
     result = await work.receipt(r.runner, r.source, r.state, item, dest)
-    assert result["receipt_id"] == "context-proof" and mocked.await_count == 2
+    [note] = mailbox.published
+    assert note["fyi"] is True and "task_id" not in note
+    assert summary in note["text"] and '"source_session": "old"' in note["text"]
+    assert note["target"] == "hermes:default/next" and note["sender"] == "hermes:default/old"
+    assert note["id"] == work.note_id(work.handoff_key(r.state, item), note["text"])
+    assert result["receipt_id"] == note["id"] and len(mailbox.reads) == 1 and not mocked.await_count
 
 
 @pytest.mark.asyncio
@@ -353,61 +365,59 @@ async def test_cron_moves_origin_delivery_failure_and_attach_with_exact_readback
     r = runtime
     job = {"id": "cron1", "origin": {"chat_id": "101", "thread_id": "17", "platform": "telegram"},
            "deliver": ["telegram:101:17", "telegram:101:170"], "failure_deliver": "telegram:101:17",
-           "attach_to_session": "old", "prompt": "Report to hermes:default/old"}
+           "attach_to_session": "old", "prompt": "Report to hermes:default/old, keep hermes:default/old-followup"}
     def update(_, updates):
         job.update(updates)
     monkeypatch.setattr(jobs, "get_job", lambda _: dict(job))
     monkeypatch.setattr(jobs, "update_job", update)
-    item = {"kind": "cron", "id": "cron:cron1", "record": {"id": "cron1"}}
+    item = {"kind": "cron", "id": "cron:cron1", "record": dict(job)}
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
     await work.transfer(r.runner, r.source, r.state, item, dest)
     assert job["origin"]["thread_id"] == "18"
     assert job["deliver"] == ["telegram:101:18", "telegram:101:170"]
     assert job["failure_deliver"] == "telegram:101:18"
     assert job["attach_to_session"] == "next"
-    assert job["prompt"] == "Report to hermes:default/next"
+    assert job["prompt"] == "Report to hermes:default/next, keep hermes:default/old-followup"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,target,receipt_id", [
-    ("pending", "hermes:default/next", "r1"),
-    ("delivered", "hermes:default/wrong", "r1"),
-    ("delivered", "hermes:default/next", "wrong"),
+@pytest.mark.parametrize("status,override", [
+    ("pending", {}),
+    ("unconfirmed", {}),
+    (None, {}),
+    ("refused", {"reason": "target_unknown"}),
+    ("delivered", {"target": "hermes:default/wrong"}),
+    ("delivered", {"id": "wrong"}),
+    ("delivered", {"resolved_session": "someone-else"}),
+    ("delivered", {"session_key": "someone-else"}),
 ])
-async def test_receipt_requires_transcript_readback_before_moving(runtime, monkeypatch, status, target, receipt_id):
+async def test_receipt_requires_transcript_readback_before_moving(runtime, monkeypatch, mailbox, status, override):
     r = runtime
-    assignment = {"id": "a2", "assigned_to": "hermes:default/next",
-                  "assigned_by": "hermes:default/parent", "report_to": "hermes:default/parent"}
-    # relay status must reconcile that same receipt against its exact transcript.
-    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=[
-        [assignment], {"id": "r1"}, {"id": receipt_id, "target": target, "status": status}]))
+    mailbox.status, mailbox.override = status, override
+    item = {"id": "process:p1", "kind": "process", "record": {"session_id": "p1"}}
+    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
+    handoff = {"item": item, "destination": dest, "moved": False}
+    r.state["handoffs"][item["id"]] = handoff
+    transfer = AsyncMock()
+    monkeypatch.setattr(work, "transfer", transfer)
     with pytest.raises(RuntimeError, match="not confirmed"):
-        await work.receipt(r.runner, r.source, r.state,
-                           {"id": "task:t1", "kind": "task", "record": {
-                               "id": "t1", "assignment_id": "a1", "assigned_by": "hermes:default/parent",
-                               "report_to": "hermes:default/parent"}},
-                           {"session_id": "next", "session_key": "next-key", "thread_id": "18"})
+        await work.settle_handoffs(r.runner, r.source, r.state)
+    transfer.assert_not_awaited()
+    assert not handoff["moved"]
 
 
 @pytest.mark.asyncio
-async def test_receipt_accepts_actual_direct_relay_shape(runtime, monkeypatch):
+async def test_receipt_accepts_a_delivered_mailbox_receipt(runtime, mailbox):
     r = runtime
     target = "hermes:default/next"
-    delivered = {"id": "r1", "target": target, "status": "delivered"}
-    assignment = {"id": "a2", "assigned_to": target,
-                  "assigned_by": "hermes:default/parent", "report_to": "hermes:default/parent"}
-    command = AsyncMock(side_effect=[[assignment], delivered, delivered])
-    monkeypatch.setattr(work, "cli", command)
-    result = await work.receipt(r.runner, r.source, r.state,
-                                {"id": "task:t1", "kind": "task", "record": {
-                                    "id": "t1", "assignment_id": "a1", "assigned_by": "hermes:default/parent",
-                                    "report_to": "hermes:default/parent"}},
-                                {"session_id": "next", "session_key": "next-key", "thread_id": "18"})
-    assert result["receipt_id"] == "r1" and result["address"] == target
-    # A Hermes receipt is `posted` until the target stores it. Relay reconciles
-    # for a bounded time and the subprocess deadline outlasts that wait.
-    assert command.await_args.args[-4:] == ("status", "--wait", f"{work.RELAY_CONFIRM_WAIT}s", "r1")
-    assert command.await_args.kwargs["timeout"] > work.RELAY_CONFIRM_WAIT
+    item = {"id": "process:p1", "kind": "process", "record": {"session_id": "p1"}}
+    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
+    result = await work.receipt(r.runner, r.source, r.state, item, dest)
+    [note] = mailbox.published
+    assert note["fyi"] and note["target"] == target
+    assert result["receipt_id"] == note["id"] and result["address"] == target
+    # A note is often pending until the target's next turn, so the read waits a bounded time.
+    assert mailbox.reads == [(note["id"], work.RELAY_CONFIRM_WAIT)]
 
 
 @pytest.mark.asyncio
@@ -416,7 +426,7 @@ async def test_cli_honors_a_longer_deadline_for_waiting_reads(runtime, monkeypat
     r = runtime
     r.runner._resolve_profile_home_for_source = lambda _: tmp_path
     monkeypatch.setattr(local, "served_profile_child_env", lambda **_: {})
-    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("/fake/relay",)))
+    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("/fake/telegram",)))
     process = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b'{"id":"r1"}', b"")))
     monkeypatch.setattr(work.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
     deadlines = []
@@ -427,213 +437,83 @@ async def test_cli_honors_a_longer_deadline_for_waiting_reads(runtime, monkeypat
         return await real_wait_for(awaitable, timeout)
 
     monkeypatch.setattr(work.asyncio, "wait_for", wait_for)
-    await work.cli(r.runner, r.source, "relay", "--json", "status", "r1")
-    await work.cli(r.runner, r.source, "relay", "--json", "status", "r1", timeout=90)
+    await work.cli(r.runner, r.source, "telegram", "--agent", "topic", "list")
+    await work.cli(r.runner, r.source, "telegram", "--agent", "topic", "list", timeout=90)
     assert deadlines == [30, 90]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("original", ["hermes:default/parent", "codex:parent", "claude:parent", "brian:interactive", "hermes:default/old"])
-@pytest.mark.parametrize("reports_to_retiring_topic", [False, True])
-async def test_task_handoff_preserves_reportback_and_reconciles_assignment(runtime, monkeypatch, original,
-                                                                          reports_to_retiring_topic):
-    import re
+async def test_native_cron_handoff_resumes_without_republishing_or_rescheduling(runtime, monkeypatch, mailbox):
+    from cron import jobs
 
     r = runtime
-    origin, target = "hermes:default/old", "hermes:default/next"
-    recipient = origin if reports_to_retiring_topic else original
-    record = {"id": "t1", "assignment_id": "a1", "assigned_by": original, "report_to": recipient}
-    item = {"id": "task:t1", "kind": "task", "record": record}
-    assignments = [{"id": "a1", "assigned_to": origin, "assigned_by": original,
-                    "report_to": recipient, "accepted_at": None}]
-    delivered = {"id": "r1", "target": target, "status": "delivered"}
-    writes, keys = [], []
-
-    async def command(_runner, source, *args, **_):
-        if "assignments" in args:
-            return [dict(a) for a in assignments]
-        if "accept" in args:
-            assignments[-1]["accepted_at"] = "accepted"
-            return dict(assignments[-1])
-        if "assign" in args:
-            assert assignments[-1]["accepted_at"]
-            actor = args[args.index("--agent-id") + 1]
-            session = args[args.index("--session-id") + 1]
-            by = actor + "/" + session if actor.startswith("hermes:") else actor + ":" + session
-            report = args[args.index("--report-to") + 1]
-            assert by == report == (target if recipient == origin else recipient)
-            assignments.append({"id": "a2", "assigned_to": target, "assigned_by": by,
-                                "report_to": report, "accepted_at": None})
-            writes.append(tuple(args))
-            return dict(assignments[-1])
-        if "send" in args:
-            key = args[args.index("--key") + 1]
-            assert len(key) <= 200 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", key)
-            keys.append(key)
-            return delivered
-        if "status" in args:
-            return delivered
-        raise AssertionError(args)
-
-    monkeypatch.setattr(work, "cli", command)
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
-    assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == "r1"
-    assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == "r1"
-    assert len(writes) == 1 and len(keys) == 1
-    # This is the tasks ledger's reporting predicate, not just a target inbox lookup.
-    assert assignments[-1]["assigned_by"] == assignments[-1]["report_to"]
+    job = {"id": "watch", "name": "Watch service", "enabled": True,
+           "deliver": "telegram:101:17", "failure_deliver": "telegram:101:17",
+           "schedule": {"kind": "cron", "expr": "3 7 * * *"}, "next_run_at": "2026-12-23T07:03:00Z"}
+    before = dict(job)
+    r.state["owners"] = {"cron:watch": "Service Operations"}
+    monkeypatch.setattr(work, "destination", AsyncMock(return_value=dest))
+    monkeypatch.setattr(jobs, "list_jobs", lambda **_: [dict(job)])
+    monkeypatch.setattr(jobs, "get_job", lambda _: dict(job))
+    update = MagicMock(side_effect=lambda _, changes: job.update(changes))
+    monkeypatch.setattr(jobs, "update_job", update)
+    mailbox.status = "pending"
+    with pytest.raises(work.HandoffPending):
+        await work.prepare(r.runner, r.source, r.state)
+    assert before == job
+    [note] = mailbox.published
+    saved = await retire.load(r.runner, r.source)
+    assert saved["handoffs"]["cron:watch"]["receipt_id"] == note["id"]
+    assert note["fyi"] is True and "task_id" not in note and "cron_id" not in note
+
+    # A native transfer can finish before the gateway records the move.
+    save = retire.save
+
+    async def interrupt(runner, source, state):
+        if state["handoffs"]["cron:watch"]["moved"]:
+            raise InterruptedError
+        await save(runner, source, state)
+
+    mailbox.status = "delivered"
+    monkeypatch.setattr(work, "save", interrupt)
+    with pytest.raises(InterruptedError):
+        await work.prepare(r.runner, r.source, saved)
+    monkeypatch.setattr(work, "save", save)
+    recovered = await retire.load(r.runner, r.source)
+    assert await work.prepare(r.runner, r.source, recovered)
+    assert recovered["handoffs"]["cron:watch"]["moved"]
+    assert job == dict(before, deliver="telegram:101:18", failure_deliver="telegram:101:18")
+    assert len(mailbox.published) == 1
+    update.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_native_handoff_is_created_under_destination_not_reassigned_on_retry(runtime, monkeypatch):
+@pytest.mark.parametrize("kind", ["process", "delegation"])
+async def test_native_work_handoff_checks_owner_after_delivery(runtime, monkeypatch, mailbox, kind):
     r = runtime
-    delivered = {"id": "r1", "target": "hermes:default/next", "status": "delivered"}
-    keys = []
-    saved, assignments, sends = {}, [], []
-
-    async def command(runner, source, *args, **_):
-        if "query" in args:
-            return [dict(saved)] if saved else []
-        if "add" in args:
-            sid = runner.session_store.peek_session_id(runner._session_key_for_source(source))
-            assert work.address(source, sid) == "hermes:default/next"
-            keys.append(args[args.index("--dedupe-key") + 1])
-            saved.update(id="t1", title=args[3], context=args[args.index("--context") + 1],
-                         dedupe_key=args[args.index("--dedupe-key") + 1],
-                         source="agent_id=hermes:default;session_id=default/next")
-            return dict(saved)
-        if "show" in args:
-            return dict(saved)
-        if "assignments" in args:
-            return list(assignments)
-        if "log" in args:
-            return {"events": []}
-        if "assign" in args:
-            by = args[args.index("--agent-id") + 1] + "/" + args[args.index("--session-id") + 1]
-            assert by == args[args.index("--report-to") + 1] == "hermes:default/next"
-            assignments.append({"id": "a1", "assigned_to": "hermes:default/next", "assigned_by": by, "report_to": by})
-            return assignments[-1]
-        if "send" in args:
-            assert work.address(source, runner.session_store.peek_session_id(runner._session_key_for_source(source))) != args[3]
-            sends.append(tuple(args))
-            return delivered
-        assert args[:3] == ("relay", "--json", "status")
-        return delivered
-
-    monkeypatch.setattr(work, "cli", command)
-    item = {"id": "cron:x", "kind": "cron", "record": {}}
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
-    for _ in range(2):
-        assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == "r1"
-    assert len(keys) == 1
-    assert len(assignments) == 1 and len(sends) == 1
-
-
-@pytest.fixture
-def accepted_handoff(runtime, monkeypatch):
-    r = runtime
-    seed_session(r.db, "next", "telegram")
-    r.item = {"id": "cron:ideas", "kind": "cron", "title": "Mine ideas",
-              "record": {"id": "ideas", "prompt": "Mine ideas", "schedule": "0 */6 * * *"}}
-    r.dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
-    r.original = ("Own the transferred work. Preserve its original limits and report to this topic.\n"
-                  + json.dumps(r.item, ensure_ascii=False))
-    r.task = {"id": "accepted-task", "title": "Retired topic: cron", "context": r.original,
-              "status": "todo", "dedupe_key": work.handoff_key(r.state, r.item),
-              "source": "agent_id=hermes:default;session_id=default/next"}
-    r.assignment = {"id": "a1", "assigned_to": "hermes:default/next",
-                    "assigned_by": "hermes:default/next", "report_to": "hermes:default/next",
-                    "accepted_at": "2026-10-28T12:00:00Z"}
-    r.events, r.commands = [], []
-    r.state["handoffs"]["cron:ideas"] = {"item": r.item, "destination": r.dest, "moved": False}
-
-    async def command(_runner, _source, *args, **_):
-        r.commands.append(args)
-        if args[:3] == ("tasks", "--json", "query"):
-            return [dict(r.task)]
-        if args == ("tasks", "--json", "show", "accepted-task"):
-            return dict(r.task)
-        if args == ("tasks", "--json", "assignments", "accepted-task"):
-            return [dict(r.assignment)]
-        if args == ("tasks", "--json", "log", "accepted-task"):
-            return {"events": list(r.events)}
-        raise AssertionError(f"Unexpected write or relay: {args}")
-
-    monkeypatch.setattr(work, "cli", command)
-    return r
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("acceptance", ["assignment", "assignment_appended", "status", "append", "log"])
-async def test_retry_accepts_destination_amendments_without_task_writes(accepted_handoff, acceptance):
-    r = accepted_handoff
-    if acceptance not in {"assignment", "assignment_appended"}:
-        r.assignment.pop("accepted_at")
-    if acceptance == "status":
-        r.task["status"] = "in_progress"
-    if acceptance == "log":
-        r.task["context"] = "Destination's current execution notes"
-        r.events = [{"task_id": r.task["id"], "actor": "hermes:default/next", "event_type": "updated",
-                     "event_data": {"context": r.original + "\nAccepted. Preserve original limits."}}]
-    elif acceptance in {"append", "assignment_appended"}:
-        r.task["context"] += "\nAccepted in Mining Ideas.\nThe destination cron owns the follow-through."
-    amended = dict(r.task)
-    result = await work.receipt(r.runner, r.source, r.state, r.item, r.dest)
-    assert result["accepted_task_id"] == r.task["id"]
-    assert result["address"] == "hermes:default/next"
-    assert r.task == amended
-    assert all(args[2] in {"query", "show", "assignments", "log"} for args in r.commands)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["task_id", "title", "creator", "assignee", "kind", "original"])
-async def test_accepted_handoff_still_checks_identity_and_original(accepted_handoff, change):
-    r = accepted_handoff
-    if change == "task_id":
-        r.task["id"] = ""
-    elif change == "title":
-        r.task["title"] = "Different title"
-    elif change == "creator":
-        r.task["source"] = "agent_id=hermes:default;session_id=default/other"
-    elif change == "assignee":
-        r.assignment["assigned_to"] = "hermes:default/other"
-    else:
-        changed = {**r.item, "kind": "goal"} if change == "kind" else {
-            **r.item, "record": {**r.item["record"], "prompt": "Different work"}}
-        r.task["context"] = r.original.split("\n", 1)[0] + "\n" + json.dumps(changed) + "\nAccepted."
-    with pytest.raises(RuntimeError, match="handoff context|handoff assignment"):
-        await work.receipt(r.runner, r.source, r.state, r.item, r.dest)
-    assert all(args[2] in {"query", "show", "assignments", "log"} for args in r.commands)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("accepted", [False, True])
-async def test_retry_rejects_changed_context_without_preserved_original(accepted_handoff, accepted):
-    r = accepted_handoff
-    if not accepted:
-        r.assignment.pop("accepted_at")
-    r.task["context"] = "A different obligation, not the original prefix"
-    with pytest.raises(RuntimeError, match="handoff context was not read back"):
-        await work.receipt(r.runner, r.source, r.state, r.item, r.dest)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["reassigned", "report_to", "missing_history", "wrong_readback"])
-async def test_task_transfer_stops_on_changed_or_unreportable_assignment(runtime, monkeypatch, change):
-    r = runtime
-    record = {"id": "t1", "assignment_id": "a1", "assigned_by": "hermes:default/parent", "report_to": "hermes:default/parent"}
-    current = {"id": "a1", "assigned_to": "hermes:default/old", "assigned_by": record["assigned_by"],
-               "report_to": record["report_to"], "accepted_at": "accepted"}
-    if change == "reassigned":
-        current["id"] = "different"
-    if change == "report_to":
-        record["report_to"] = "hermes:default/other"
-    command = AsyncMock(side_effect=([[]] if change == "missing_history" else [[current], {}, [current]]))
-    monkeypatch.setattr(work, "cli", command)
-    with pytest.raises(RuntimeError, match="assignment"):
-        await work.assign_task(r.runner, r.source, r.state, "t1", "hermes:default/next", record)
-    if change != "wrong_readback":
-        assert all("assign" not in call.args for call in command.await_args_list)
+    item = {"id": f"{kind}:1", "kind": kind, "record": {"command": "private invocation"}}
+    handoff = {"item": item, "destination": dest, "moved": False}
+    r.state["handoffs"][item["id"]] = handoff
+    transfer = AsyncMock()
+    monkeypatch.setattr(work, "transfer", transfer)
+    mailbox.status = "pending"
+    with pytest.raises(work.HandoffPending):
+        await work.settle_handoffs(r.runner, r.source, r.state)
+    [note] = mailbox.published
+    assert note["fyi"] is True and note["target"] == "hermes:default/next"
+    assert item["id"] in note["text"] and "private invocation" not in note["text"]
+    mailbox.status = "delivered"
+    r.runner.session_store.peek_session_id = lambda _: "someone-else"
+    with pytest.raises(RuntimeError, match="binding changed"):
+        await work.settle_handoffs(r.runner, r.source, r.state)
+    transfer.assert_not_awaited()
+    assert not handoff["moved"]
+    r.runner.session_store.peek_session_id = lambda _: "next"
+    await work.settle_handoffs(r.runner, r.source, r.state)
+    transfer.assert_awaited_once_with(r.runner, r.source, r.state, item, dest)
+    assert handoff["moved"] and len(mailbox.published) == 1
 
 
 def test_handoff_key_is_bounded_stable_and_keeps_distinct_original_bindings():
@@ -797,7 +677,7 @@ async def test_process_that_finished_after_its_handoff_settles(runtime, monkeypa
     r.runner.session_store.list_sessions = lambda: [SimpleNamespace(session_id="next", session_key="next-key", origin=None)]
     item = {"id": "process:proc-done", "kind": "process", "title": "build",
             "record": {"session_id": "proc-done", "owner_task_id": "old", "status": "running"}}
-    await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
+    await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "session_key": "next-key", "thread_id": "18"})
 
 
 @pytest.mark.asyncio
@@ -813,7 +693,7 @@ async def test_running_process_owned_elsewhere_still_refuses(runtime, monkeypatc
     item = {"id": "process:proc-x", "kind": "process", "title": "build",
             "record": {"session_id": "proc-x", "owner_task_id": "old", "status": "running"}}
     with pytest.raises(RuntimeError, match="Process ownership changed"):
-        await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
+        await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "session_key": "next-key", "thread_id": "18"})
 
 
 
@@ -825,88 +705,193 @@ async def test_cron_deleted_after_its_handoff_settles(runtime, monkeypatch):
     update = MagicMock()
     monkeypatch.setattr(jobs, "update_job", update)
     item = {"id": "cron:gone", "kind": "cron", "title": "Nightly digest", "record": {"id": "gone"}}
-    await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "thread_id": "18"})
+    await work.transfer(r.runner, r.source, r.state, item, {"session_id": "next", "session_key": "next-key", "thread_id": "18"})
     update.assert_not_called()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resolution", ["accepted", "completed", "cancelled"])
-async def test_delivered_fyi_does_not_clear_the_unreportable_task_from_inventory(runtime, monkeypatch, resolution):
+@pytest.mark.parametrize("legacy", [
+    {"item": {"kind": "task", "id": "task:t1"}},
+    {"unassigned_task": "t1", "fyi_confirmed": True},
+    {"accepted_task_id": "t1"},
+    {"receipt_id": "legacy-receipt", "address": "hermes:default/next"},
+])
+async def test_unresolved_legacy_handoff_never_implies_delivery(runtime, monkeypatch, mailbox, legacy):
     r = runtime
-    record = {"id": "t1", "assignment_id": "a1", "assigned_by": "hermes:default/parent", "report_to": "hermes:default/other"}
-    item = {"id": "task:t1", "kind": "task", "title": "Pay", "record": record}
+    item = {"id": "cron:x", "kind": "cron", "record": {"id": "x"}}
     dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
-    r.state["handoffs"][item["id"]] = {"item": item, "destination": dest, "moved": False}
-    sends = []
-
-    async def command(_runner, _source, *args, **_):
-        if "send" in args:
-            sends.append(args)
-            return {"id": "r1"}
-        assert args[:3] == ("relay", "--json", "status")
-        return {"id": "r1", "target": "hermes:default/next", "status": "delivered"}
-
-    monkeypatch.setattr(work, "cli", command)
-    await work.settle_handoffs(r.runner, r.source, r.state)
-    handoff = r.state["handoffs"][item["id"]]
-    assert handoff["receipt_id"] == "r1" and "--fyi" in sends[0]
-    assert handoff["unassigned_task"] == "t1" and not handoff["moved"]
-    # The relay receipt proves delivery, not that the destination accepted ownership.
-    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
-
-    source_inbox = [record | {"title": "Pay"}]
-    task = {"id": "t1", "status": "todo"}
-    original = {"id": "a1", "assigned_to": "hermes:default/old", "accepted_at": "2026-10-15T12:00:01Z"}
-    offer = {"id": "a2", "assigned_to": "hermes:default/next"}
-    assignments = [original]
-
-    async def inventory_cli(_runner, _source, *args, **_):
-        if args == ("tasks", "--json", "claims", "--session", "hermes:default/old"):
-            return []
-        if args == ("tasks", "--json", "inbox", "--session", "hermes:default/old"):
-            return source_inbox
-        if args == ("tasks", "--json", "show", "t1"):
-            return task
-        assert args == ("tasks", "--json", "assignments", "t1")
-        return assignments
-
-    monkeypatch.setattr(work, "cli", inventory_cli)
-    remaining = await work.inventory(r.runner, r.source, r.state)
-    assert [entry["id"] for entry in remaining] == ["task:t1"]
-    with pytest.raises(RuntimeError, match="accepted assignment or a user decision"):
+    handoff = {"item": item, "destination": dest, "moved": False, **legacy}
+    r.state["handoffs"][handoff["item"]["id"]] = handoff
+    move = AsyncMock()
+    monkeypatch.setattr(work, "transfer", move)
+    with pytest.raises(RuntimeError, match="legacy handoff|native work reference"):
         await work.prepare(r.runner, r.source, r.state)
+    move.assert_not_awaited()
+    assert not mailbox.published and not mailbox.reads and not handoff["moved"]
 
-    # The latest offer removes the task from the old inbox before anyone accepts it.
-    assignments.append(offer)
-    source_inbox.clear()
-    with pytest.raises(RuntimeError, match="accepted assignment or a user decision"):
+
+@pytest.mark.asyncio
+async def test_legacy_context_handoff_needs_reconciliation(runtime, monkeypatch, mailbox):
+    r = runtime
+    item = {"id": "context:next", "kind": "context", "record": {"summary": "old"}}
+    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
+    handoff = {"item": item, "destination": dest, "moved": False,
+               "receipt_id": "legacy-receipt", "address": "hermes:default/next"}
+    r.state["handoffs"][item["id"]] = handoff
+    with pytest.raises(RuntimeError, match="legacy context handoff"):
         await work.prepare(r.runner, r.source, r.state)
+    assert not mailbox.published and not mailbox.reads
 
-    # The same saved FYI must prevent unbinding after an independent Telegram deletion.
-    monkeypatch.setattr(retire, "_probe_deleted", AsyncMock(return_value=True))
-    monkeypatch.setattr(r.runner, "_is_session_running", lambda _: False, raising=False)
-    unbind = AsyncMock()
-    monkeypatch.setattr(retire, "_unbind", unbind)
-    assert await retire._finalize_absent(r.runner, r.source, r.state, object())
-    unbind.assert_not_awaited()
 
-    with monkeypatch.context() as missing_cli:
-        missing_cli.setattr(work, "locate_command", lambda _: SimpleNamespace(command=()))
-        with pytest.raises(RuntimeError, match="tasks is unavailable"):
-            await work.prepare(r.runner, r.source, r.state)
-    with monkeypatch.context() as missing_history:
-        # A later acceptance alone cannot prove this is the task's full history.
-        missing_history.setitem(offer, "accepted_at", "2026-10-15T12:00:03Z")
-        assignments.remove(original)
-        with pytest.raises(RuntimeError, match="incomplete assignment history"):
-            await work.prepare(r.runner, r.source, r.state)
-        assignments.insert(0, original)
+@pytest.mark.asyncio
+async def test_partial_receipt_is_pending_not_a_failed_retirement(runtime, monkeypatch, tmp_path):
+    r = runtime
+    r.runner._resolve_profile_home_for_source = lambda _: tmp_path
+    root = tmp_path / "session-relay"
+    root.joinpath("receipts").mkdir(parents=True)
+    rid = "partial-receipt"
+    root.joinpath("receipts", f"{rid}.json").write_text("{")
+    assert await work.read_receipt(r.runner, r.source, rid, 0) is None
 
-    if resolution == "accepted":
-        offer["accepted_at"] = "2026-10-15T12:00:03Z"
-    else:
-        task["status"] = resolution
-    assert await work.prepare(r.runner, r.source, r.state)
-    assert await retire._finalize_absent(r.runner, r.source, r.state, object())
-    unbind.assert_awaited_once()
-    assert len(sends) == 1
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,reason", [
+    ({"deliver": "telegram:101:21"}, "changed before transfer"),
+    ({"state": "error", "next_run_at": None}, "needs schedule recovery"),
+])
+async def test_cron_edit_after_delivery_is_not_overwritten(runtime, monkeypatch, mailbox, change, reason):
+    from cron import jobs
+    r = runtime
+    original = {"id": "watch", "deliver": "telegram:101:17", "prompt": "Read only"}
+    item = {"id": "cron:watch", "kind": "cron", "record": original}
+    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
+    handoff = {"item": item, "destination": dest, "moved": False}
+    r.state["handoffs"][item["id"]] = handoff
+    monkeypatch.setattr(jobs, "get_job", lambda _: dict(original, **change))
+    update = MagicMock()
+    monkeypatch.setattr(jobs, "update_job", update)
+    with pytest.raises(RuntimeError, match=reason):
+        await work.settle_handoffs(r.runner, r.source, r.state)
+    update.assert_not_called()
+    assert not handoff["moved"]
+
+
+@pytest.mark.asyncio
+async def test_mailbox_note_is_queued_once_and_read_from_the_gateway_receipt(runtime, tmp_path):
+    r = runtime
+    r.runner._resolve_profile_home_for_source = lambda _: tmp_path
+    root = tmp_path / "session-relay"
+    request = {"id": work.note_id("retire-k", "Body"), "target": "hermes:default/next",
+               "sender": "hermes:default/old", "text": "Body", "fyi": True}
+    await work.publish_note(r.runner, r.source, request)
+    await work.publish_note(r.runner, r.source, dict(request, text="Changed"))
+    [queued] = list((root / "inbox").glob("*.json"))
+    saved = json.loads(queued.read_text())
+    assert queued.name == f"{request['id']}.json" and saved["text"] == "Body" and saved["created_at"]
+    assert not list((root / "inbox").glob(".*.tmp"))
+    assert await work.read_receipt(r.runner, r.source, request["id"], 0) is None
+    # The drainer claims the note and settles it: a settled note is never queued again.
+    (root / "claimed").mkdir()
+    queued.rename(root / "claimed" / queued.name)
+    (root / "receipts").mkdir()
+    receipt = {"id": request["id"], "target": "hermes:default/next", "status": "delivered"}
+    (root / "receipts" / f"{request['id']}.json").write_text(json.dumps(receipt))
+    (root / "claimed" / queued.name).unlink()
+    await work.publish_note(r.runner, r.source, request)
+    assert not list((root / "inbox").glob("*.json"))
+    assert await work.read_receipt(r.runner, r.source, request["id"], 0) == receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["expired", "target_unknown"])
+async def test_an_expired_note_is_queued_again_as_the_same_note(runtime, monkeypatch, tmp_path, reason):
+    """The plugin refuses a note that waited over 600 s as `expired`, never delivering it late."""
+    r = runtime
+    r.runner._resolve_profile_home_for_source = lambda _: tmp_path
+    root = tmp_path / "session-relay"
+    monkeypatch.setattr(work, "RELAY_CONFIRM_WAIT", 0)
+    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=AssertionError("no CLI call")))
+    await retire.save(r.runner, r.source, r.state)
+    item = {"id": "context:next", "kind": "context", "record": {"summary": "Keep the limits."}}
+    dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
+    with pytest.raises(work.HandoffPending, match="no receipt yet"):
+        await work.receipt(r.runner, r.source, r.state, item, dest)
+    [queued] = list((root / "inbox").glob("*.json"))
+    rid = queued.stem
+    # The gateway was down past the age limit: the drainer refuses the stale note.
+    queued.unlink()
+    (root / "receipts").mkdir()
+    (root / "receipts" / f"{rid}.json").write_text(json.dumps(
+        {"id": rid, "target": "hermes:default/next", "status": "refused", "reason": reason}))
+    if reason != "expired":
+        with pytest.raises(RuntimeError, match="refused target_unknown") as raised:
+            await work.receipt(r.runner, r.source, r.state, item, dest)
+        assert not isinstance(raised.value, work.HandoffPending)
+        assert r.state["handoffs"][item["id"]]["receipt_id"] == rid
+        assert not list((root / "inbox").glob("*.json"))
+        return
+    with pytest.raises(work.HandoffPending, match="expired before delivery"):
+        await work.receipt(r.runner, r.source, r.state, item, dest)
+    saved = (await retire.load(r.runner, r.source))["handoffs"][item["id"]]
+    assert "receipt_id" not in saved and not (root / "receipts" / f"{rid}.json").exists()
+    # The next pass queues the same note, with a fresh age, and confirms it once delivered.
+    with pytest.raises(work.HandoffPending, match="no receipt yet"):
+        await work.receipt(r.runner, r.source, r.state, item, dest)
+    [again] = list((root / "inbox").glob("*.json"))
+    assert again.stem == rid
+    again.unlink()
+    (root / "receipts" / f"{rid}.json").write_text(json.dumps(
+        {"id": rid, "target": "hermes:default/next", "status": "delivered",
+         "resolved_session": "next", "session_key": "next-key"}))
+    assert (await work.receipt(r.runner, r.source, r.state, item, dest))["receipt_id"] == rid
+
+
+@pytest.mark.parametrize("plugins, live, thread, problem", [
+    ([], True, "own", "not installed"),
+    ([{"name": "session-relay", "enabled": False, "error": None, "tools": 0}], True, "own", "not loaded: disabled"),
+    ([{"name": "session-relay", "enabled": True, "error": "boom", "tools": 0}], True, "own", "not loaded: boom"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 0}], True, "own", "no tools"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], False, "own", "injector"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], True, "other", "drainer is not running"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], True, "legacy", "drainer is not running"),
+    ([{"name": "session-relay", "enabled": True, "error": None, "tools": 2}], True, "own", None),
+])
+def test_consumer_problem_reads_the_profile_plugin_and_its_drain_thread(monkeypatch, tmp_path, plugins, live, thread, problem):
+    import threading
+    import hermes_cli.plugins as plugin_module
+    manager = SimpleNamespace(list_plugins=lambda: plugins, has_gateway_message_injector=live)
+    monkeypatch.setattr(plugin_module, "get_plugin_manager", lambda: manager)
+    stop = threading.Event()
+    home = tmp_path if thread == "own" else tmp_path / "other"
+    name = "plugin:session-relay:drain"
+    if thread != "legacy":
+        name += f":{(home / 'session-relay').resolve()}"
+    drain = threading.Thread(target=stop.wait, name=name, daemon=True)
+    drain.start()
+    try:
+        found = work.consumer_problem(tmp_path)
+    finally:
+        stop.set()
+        drain.join()
+    assert found is None if problem is None else problem in found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [None, "pending", "unconfirmed"])
+async def test_a_handoff_fails_loudly_when_nothing_drains_the_mailbox(runtime, monkeypatch, tmp_path, status):
+    """Without a live consumer a queued note would wait forever, so nothing is queued or awaited."""
+    r = runtime
+    root = tmp_path / "session-relay"
+    monkeypatch.setattr(work, "RELAY_CONFIRM_WAIT", 0)
+    monkeypatch.setattr(work, "consumer_problem", lambda home: "the session-relay plugin is not installed")
+    request = {"id": work.note_id("retire-k", "Body"), "target": "hermes:default/next",
+               "sender": "hermes:default/old", "text": "Body", "fyi": True}
+    with pytest.raises(RuntimeError, match="cannot be delivered: the session-relay plugin is not installed"):
+        await work.publish_note(r.runner, r.source, request)
+    assert not (root / "inbox").exists()
+    handoff = {"receipt_id": request["id"], "address": "hermes:default/next"}
+    if status:
+        monkeypatch.setattr(work, "read_receipt", AsyncMock(return_value={**request, "status": status}))
+    with pytest.raises(RuntimeError, match="cannot be delivered") as raised:
+        await work.confirm_receipt(r.runner, r.source, r.state, handoff, {"session_id": "next"})
+    assert not isinstance(raised.value, work.HandoffPending)

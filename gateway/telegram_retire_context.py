@@ -1,14 +1,10 @@
-"""Bound task briefs without discarding authored work or copying execution state."""
+"""Identify saved topic work without copying its execution state."""
 from __future__ import annotations
 
 import hashlib
 import json
 
 
-# task_events.ck_task_events_data is 16 KiB. Leave room for the task_create
-# envelope and jsonb headers, and measure the JSON-escaped context, not chars.
-CONTEXT_BUDGET = 12 * 1024
-CONTEXT_PREFIX = "Own the transferred work. Preserve its original limits and report to this topic.\n"
 DEFINITION_FIELDS = frozenset({
     "id", "name", "prompt", "goal", "schedule", "timezone", "schedule_display",
     "repeat", "mode", "interval_seconds", "times", "until", "max_ticks", "max_turns",
@@ -55,33 +51,17 @@ def definition_digest(item):
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def task_context(source, state, item):
+def handoff_reference(source, state, item):
+    """Point at the saved handoff, never copy a prompt, command or run output into a note."""
     from gateway.telegram_retire import state_key
 
-    stable = stable_item(item)
-    context = CONTEXT_PREFIX + json.dumps(stable, ensure_ascii=False)
-    if len(json.dumps(context, ensure_ascii=False).encode("utf-8")) <= CONTEXT_BUDGET:
-        return context
-    # prepare persists this complete snapshot before calling receipt. Reuse it
-    # rather than introducing an attachment store or truncating a long prompt.
-    # Cron transfer changes routes in place, never deletes the original job.
-    manifest = {"id": item["id"], "kind": item["kind"], "definition_ref": {
-        "state_key": state_key(source), "item_id": item["id"],
+    reference = {
+        "item_id": item["id"], "kind": item["kind"], "state_key": state_key(source),
         "handoff_generation": state.get("handoff_generation", state["generation"]),
-        "source_session": state["session_id"], "job_id": item.get("record", {}).get("id"),
-        "sha256": definition_digest(item),
-        "read": "Read state_meta[state_key].handoffs[item_id].item in this profile's session DB. "
-                "The full original definition is retained there after retirement. Project with "
-                "gateway.telegram_retire_context.stable_item, then verify SHA-256 of sorted, compact "
-                "UTF-8 JSON before acting. Cron jobs also remain readable by job_id; routes may have moved.",
-    }}
-    context = CONTEXT_PREFIX + json.dumps(manifest, ensure_ascii=False)
-    if len(json.dumps(context, ensure_ascii=False).encode("utf-8")) > CONTEXT_BUDGET:
-        raise RuntimeError("Handoff definition reference exceeds the task context budget")
-    return context
-
-
-def context_identity(item):
-    reference = item.get("definition_ref")
-    digest = reference["sha256"] if reference else definition_digest(item)
-    return item["id"], item["kind"], digest
+        "source_session": state["session_id"], "sha256": definition_digest(item),
+    }
+    return ("Topic handoff\nHermes will move the existing responsibility once delivery is verified. "
+            "No new run or reply is requested. The original limits still apply. "
+            "The saved item is in this profile's state_meta[state_key].handoffs[item_id].item. "
+            "Check the handoff generation and gateway.telegram_retire_context.definition_digest(item) "
+            "against this reference before relying on it.\n" + json.dumps(reference, sort_keys=True))
