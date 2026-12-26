@@ -1,8 +1,7 @@
 """The root maintenance contract links every unit, as maintenance discovery requires.
 
-Discovery fails the whole repository closed when a ``maintenance/*.md`` unit is not
-linked from ``MAINTENANCE.md`` or a unit carries YAML frontmatter, so an orphan unit
-silently stops every scheduled maintenance run for this fork.
+Discovery rejects the whole repository if a unit has an invalid filename,
+is missing from ``MAINTENANCE.md`` or carries YAML frontmatter.
 """
 
 import re
@@ -28,6 +27,15 @@ def test_every_maintenance_unit_is_linked_from_the_root_contract():
 
 def test_every_linked_maintenance_unit_exists():
     assert sorted(_linked() - _units()) == []
+
+
+def test_maintenance_unit_names_are_accepted_by_discovery():
+    invalid = sorted(
+        unit for unit in _units()
+        if not re.fullmatch(r"maintenance/[a-z][a-z0-9]*(?:-[a-z0-9]+)*\.md", unit)
+        or re.fullmatch(r"maintenance/(?:readme|index|manifest|part-?\d+)\.md", unit)
+    )
+    assert invalid == []
 
 
 def test_maintenance_units_have_no_frontmatter():
