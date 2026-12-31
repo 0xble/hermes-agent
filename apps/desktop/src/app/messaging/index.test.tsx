@@ -464,6 +464,73 @@ describe('MessagingView restart banner', () => {
     expect(runGatewayRestart).toHaveBeenCalledTimes(2)
   })
 
+  it.each(['closed before restart', 'closed after restart', 'switched profile'])(
+    'only refreshes the mounted profile after a restart (%s)',
+    async scenario => {
+      const restart = Promise.withResolvers<boolean>()
+      runGatewayRestart.mockReturnValueOnce(restart.promise)
+      getMessagingPlatforms.mockResolvedValue({ platforms: [platform({ env_vars: [tokenField] })] })
+      const view = await renderMessaging()
+      fireEvent.change(await screen.findByLabelText('Token'), { target: { value: 'secret-1' } })
+      fireEvent.click(screen.getByRole('button', { name: /Save changes/ }))
+      const button = await screen.findByRole('button', { name: 'Restart now' })
+
+      vi.useFakeTimers()
+      try {
+        fireEvent.click(button)
+        expect(runGatewayRestart).toHaveBeenCalledTimes(1)
+        if (scenario === 'closed before restart') {
+          view.unmount()
+        }
+        await act(async () => restart.resolve(true))
+        if (scenario === 'closed after restart') {
+          view.unmount()
+        }
+        if (scenario === 'switched profile') {
+          await act(async () => $settingsScopeOverride.set('worker'))
+        }
+
+        getMessagingPlatforms.mockClear()
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(4000)
+        })
+        if (scenario === 'switched profile') {
+          expect(getMessagingPlatforms).toHaveBeenCalledExactlyOnceWith('worker')
+        } else {
+          expect(getMessagingPlatforms).not.toHaveBeenCalled()
+        }
+      } finally {
+        vi.useRealTimers()
+        await act(async () => $settingsScopeOverride.set(null))
+      }
+    }
+  )
+
+  it('drops the delayed status read when a live update is followed by leaving Messaging', async () => {
+    getMessagingPlatforms.mockResolvedValue({ platforms: [platform({ configured: true, enabled: true })] })
+    updateMessagingPlatform.mockResolvedValue({
+      live: { applied: true, state: 'disabled' },
+      ok: true,
+      platform: 'teams'
+    })
+    const view = await renderMessaging()
+    const toggle = await screen.findByRole('switch', { name: 'Disable Microsoft Teams' })
+
+    vi.useFakeTimers()
+    try {
+      await act(async () => {
+        fireEvent.click(toggle)
+      })
+      expect(updateMessagingPlatform).toHaveBeenCalledTimes(1)
+      view.unmount()
+      getMessagingPlatforms.mockClear()
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(getMessagingPlatforms).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   // HADESK-57: the save landed in the "Applies to" profile, so its restart must restart that
   // profile's gateway, not the window's active one.
   it('restarts the Applies-to profile the save landed in', async () => {

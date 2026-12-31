@@ -70,6 +70,7 @@ as `0xble/hermes-agent-archived`; its history is not the replacement's baseline.
 
 | Unit | Required behavior | Load when | Contract |
 |---|---|---|---|
+| Desktop messaging refresh | A closed settings page must not request platform status | Messaging saves, restarts or profile switches | [Messaging refresh lifetime](maintenance/desktop-messaging-refresh.md) |
 | Config write audit | Every `config.yaml` write is logged with key, old/new, session and time; agent sessions cannot change `security.protected_config_keys` without `--user-intent` | `config_backend` write funnel, `config set`/`unset`, launch-session detection or protected keys | [Config write audit](maintenance/config-write-audit.md) |
 | Async delegation origin route | Detached delegation captures the complete originating message route so completion delivery stays in the asking thread | Async delegation dispatch, completion routing or thread metadata changes | [Patch register](references/maintenance/operations/patch.md#async-delegation-origin-route) |
 | Delegated billing fallback | Pinned delegated and cron runs may use configured cross-model fallbacks on billing exhaustion and emit one provider/day notice | Delegation or cron fallback policy, billing classification or provider-credit notices | [Patch register](references/maintenance/operations/patch.md#delegated-billing-fallback) |
