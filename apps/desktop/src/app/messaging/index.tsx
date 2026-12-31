@@ -317,7 +317,22 @@ export function MessagingView({ embedded = false, setStatusbarItemGroup: _setSta
 
   const [selectedId, setSelectedId] = useRouteEnumParam('platform', platformIds, '')
 
-  const refreshSoon = useCallback(() => window.setTimeout(() => void refreshPlatformsRef.current(true), 4000), [])
+  // A restart or live update can finish after this page closes. Keep the timer
+  // with its page, but let a mounted page follow the latest profile.
+  const refreshSoon = useCallback(() => {
+    const owner = ownerRef.current
+
+    if (!owner.mounted) {
+      return
+    }
+
+    const timer = window.setTimeout(() => {
+      owner.refreshTimers.delete(timer)
+      void refreshPlatformsRef.current(true)
+    }, 4000)
+
+    owner.refreshTimers.add(timer)
+  }, [])
   const pendingRestart = usePendingRestart(restartScope, refreshSoon)
 
   // The running gateway applied the save itself (any profile): no restart banner; re-read status once
@@ -522,7 +537,7 @@ export function MessagingView({ embedded = false, setStatusbarItemGroup: _setSta
   // page still shows that row under the same profile: a newer pick, a profile switch or leaving
   // Messaging wins over an install that finishes late. One owner object per mount, updated in place, so
   // the unmount below marks the very object a late completion reads.
-  const ownerRef = useRef({ mounted: true, profile: scopeProfile, selectedId })
+  const ownerRef = useRef({ mounted: true, profile: scopeProfile, refreshTimers: new Set<number>(), selectedId })
   ownerRef.current.profile = scopeProfile
   ownerRef.current.selectedId = selectedId
   useEffect(() => {
@@ -531,6 +546,10 @@ export function MessagingView({ embedded = false, setStatusbarItemGroup: _setSta
 
     return () => {
       owner.mounted = false
+      for (const timer of owner.refreshTimers) {
+        window.clearTimeout(timer)
+      }
+      owner.refreshTimers.clear()
     }
   }, [])
 

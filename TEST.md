@@ -1,5 +1,22 @@
 # Hermes acceptance tests
 
+## Desktop messaging
+
+Use the pinned Node and pnpm versions. Install dependencies at the repository
+root with `pnpm install --frozen-lockfile`. The renderer uses a simulated API
+and a test clock. It needs no credentials or running gateway.
+
+```sh
+pnpm --dir apps/desktop run test:ui \
+  src/app/messaging/index.test.tsx \
+  src/app/agent-settings/viewed-agent-owner.test.tsx
+```
+
+Close Messaging on either side of a successful restart and after a live update.
+Advancing 4 seconds must produce no platform reads for the closed page. Keep
+the page open and switch profiles during that delay. The new profile should
+receive 1 read. A remote agent must receive no requests before it is opened.
+
 ## Telegram preview recovery
 
 Run the isolated checks with the checkout's test interpreter and Telegram

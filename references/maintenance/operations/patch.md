@@ -1,5 +1,10 @@
 # Maintained fork patch register
 
+## desktop-messaging-refresh
+
+See [Messaging refresh lifetime](../../../maintenance/desktop-messaging-refresh.md)
+for the renderer timer, profile switch, regression and removal conditions.
+
 ## human-preempts-autonomous
 
 See [Typed messages preempt autonomous turns](../../../maintenance/human-preempts-autonomous.md)
