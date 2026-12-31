@@ -135,17 +135,24 @@ async def test_absent_merge_waits_for_existing_receipt_without_replaying_send(ru
     dest = {"session_id": "next", "thread_id": "18", "session_key": "next-key"}
     r.state.update(target="Successor", merge_destination=dest,
                    handoffs={item["id"]: {"item": item, "destination": dest, "moved": False,
-                                          "receipt_id": "r1", "address": "hermes:default/next"}})
+                                          "receipt_id": "r1", "address": "hermes:default/next",
+                                          "transport": "session-relay-mailbox"}})
     delivered = False
+    reads = []
 
     async def cli(*args, **kwargs):
-        if args[2] == "telegram":
-            return []
-        assert args[2:5] == ("relay", "--json", "status")
-        return {"id": "r1", "target": "hermes:default/next", "status": "replied" if delivered else "posted"}
+        assert args[2] == "telegram"
+        return []
+
+    async def read_receipt(_runner, _source, rid, wait):
+        reads.append(rid)
+        return {"id": "r1", "target": "hermes:default/next", "status": "delivered" if delivered else "pending",
+                "resolved_session": "next", "session_key": "next-key"}
 
     command = AsyncMock(side_effect=cli)
     monkeypatch.setattr(work, "cli", command)
+    monkeypatch.setattr(work, "read_receipt", read_receipt)
+    monkeypatch.setattr(work, "publish_note", AsyncMock(side_effect=AssertionError("a stored receipt is never resent")))
     await retire.save(r.runner, r.source, r.state)
     await retire.resume_all(r.runner)
     assert (await retire.load(r.runner, r.source))["phase"] == "failed"
@@ -156,7 +163,7 @@ async def test_absent_merge_waits_for_existing_receipt_without_replaying_send(ru
     assert final is not None and final["phase"] == "done"
     assert final["handoffs"][item["id"]]["moved"] is True
     assert r.db.sessions.get(r.entry.session_id).session_key is None
-    assert [call.args[4] for call in command.await_args_list if call.args[2] == "relay"] == ["status", "status"]
+    assert reads == ["r1", "r1"]
     r.adapter.send.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
 
@@ -217,17 +224,17 @@ async def test_pool_exhaustion_defers_cancelled_goal_before_absent_finalization(
     r = runtime
     r.state["phase"] = "pending"
     r.db.state_meta.set(f"goal:{r.entry.session_id}", json.dumps({"status": "cancelled", "goal": "Cancelled goal"}))
-    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
+    from cron import jobs
     failed = False
 
-    async def cli(_runner, _source, *args, **kwargs):
+    def list_jobs(**kwargs):
         nonlocal failed
-        if args[0] == "tasks" and not failed:
+        if not failed:
             failed = True
-            raise RuntimeError("tasks: EMAXCONNSESSION: connection limit")
+            raise RuntimeError("EMAXCONNSESSION: connection limit")
         return []
 
-    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=cli))
+    monkeypatch.setattr(jobs, "list_jobs", list_jobs)
     retries = []
     monkeypatch.setattr(retire, "_schedule_retry", lambda _runner, _source, delay: retries.append(delay))
     await retire.save(r.runner, r.source, r.state)
@@ -378,26 +385,24 @@ async def test_real_inventory_treats_cancelled_goal_as_terminal(runtime):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["goal", "loop"])
 @pytest.mark.parametrize("path", ["absent", "prepare"])
-async def test_real_inbox_blocks_control_clear_until_work_settles(runtime, monkeypatch, kind, path):
+async def test_live_delegation_blocks_control_clear_until_work_settles(runtime, monkeypatch, kind, path):
     r = runtime
     record = {"status": "active", "goal" if kind == "goal" else "prompt": "Keep working until safe to retire"}
     r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
     r.state.update(phase="pending", reason="Topic deletion selected.")
     await retire.save(r.runner, r.source, r.state)
-    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
-    settled, inbox_reads = False, 0
+    from agent.subagents import background
+    settled, reads = False, 0
 
-    async def cli(_runner, _source, *args, **kwargs):
-        nonlocal inbox_reads
-        if args[0] != "tasks" or args[2] != "inbox":
-            return []
-        inbox_reads += 1
-        # In prepare(), work can appear after the initial owner-selection pass.
-        if not settled and (path == "absent" or inbox_reads > 1):
-            return [{"id": "task1", "title": "Unsettled inbox work", "status": "waiting"}]
+    def pending_delegations(*args):
+        nonlocal reads
+        reads += 1
+        # Work may appear after the initial owner-selection pass.
+        if not settled and (path == "absent" or reads > 1):
+            return [{"delegation_id": "build", "goal": "Unsettled work"}]
         return []
 
-    monkeypatch.setattr(work, "cli", cli)
+    monkeypatch.setattr(background, "retirement_inventory", pending_delegations)
     if path == "absent":
         await retire.advance(r.runner, r.source)
     else:
@@ -440,22 +445,22 @@ async def test_real_inventory_keeps_running_process_as_blocking_work(runtime, mo
 
 
 @pytest.mark.asyncio
-async def test_real_inventory_claim_blocks_cancellation_and_finalization(runtime, monkeypatch):
+async def test_unresolved_legacy_fyi_blocks_absent_topic_finalization(runtime):
     r = runtime
     from hermes_cli.goals import manager as goals
     goals.save_goal(r.entry.session_id, goals.GoalState(goal="Pending cancelled work", status="active"))
     r.state.update(phase="pending", reason="User stopped work.")
-    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
-
-    async def cli(_runner, _source, *args, **kwargs):
-        return [{"id": "claim1"}] if args[0] == "tasks" else []
-
-    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=cli))
+    r.state["handoffs"]["task:1"] = {
+        "item": {"kind": "task", "id": "task:1"}, "moved": False,
+        "unassigned_task": "1", "fyi_confirmed": True,
+    }
     await retire.save(r.runner, r.source, r.state)
-    with pytest.raises(work.WorkInProgress):
-        await work.inventory(r.runner, r.source, r.state)
+    with pytest.raises(RuntimeError, match="Unresolved legacy"):
+        await work.settle_handoffs(r.runner, r.source, r.state)
     await retire.advance(r.runner, r.source)
-    assert (await retire.load(r.runner, r.source))["phase"] == "pending"
+    held = await retire.load(r.runner, r.source)
+    assert held["phase"] != "done" and not held["handoffs"]["task:1"]["moved"]
+    r.bot.delete_forum_topic.assert_not_awaited()
     assert json.loads(r.db.state_meta.get(f"goal:{r.entry.session_id}"))["status"] == "active"
     assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
 

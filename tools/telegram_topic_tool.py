@@ -51,7 +51,7 @@ TELEGRAM_TOPIC_SCHEMA = {
                        "description": "create or edit a topic, schedule retirement after this turn, or cancel retirement."},
             "target": {"type": "string", "description": "retire only: exact live subject-owner title for a merge, selected automatically or named by the user. An empty string clears a previous merge choice."},
             "owners": {"type": "object", "additionalProperties": {"type": "string"},
-                       "description": "retire only: discovered open obligation IDs (tasks, crons, and other work) mapped to verified live topic titles. Do not include goals or loops."},
+                       "description": "retire only: discovered cron, process and delegation IDs mapped to verified live topic titles. Do not include goals or loops."},
             "reason": {"type": "string", "description": "retire only: short reason for choosing merge or delete, shown in the closing note."},
             "generation": {"type": "string", "description": "retire or cancel_retire: echo the generation supplied by a native retirement preparation wake, if any."},
             "now": {"type": "boolean", "description": "retire only: interrupt the active turn only when the user explicitly requested it, preserving obligations."},
