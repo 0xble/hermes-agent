@@ -34,6 +34,9 @@ class TurnState:
     ctx: Any = None
     # The queued follow-up the turn is running now (its own sender's turn, see ``running_event``).
     follow_up_event: Any = None
+    # Reply-latency receipt of the execution running now (the opener's, a follow-up's, or a
+    # machine turn's carrier): a steered or redirected input joins it (``join_running_turn``).
+    reply_receipt: Any = None
     started_ts: float = 0.0  # 0.0 = not running
     lease: Any = None  # cross-process active-session slot lease
     busy_ack_ts: float = 0.0  # debounce; 0.0 = never acked
@@ -76,6 +79,7 @@ class TurnState:
         if self.turn_ended_event is not None:
             self.turn_ended_event.set()
         self.agent = self.lease = self.event = self.ctx = self.follow_up_event = self.setup_stop = None
+        self.reply_receipt = None
         self.agent_published_event = None
         self.agent_published_generation = None
         self.agent_published_agent = None
