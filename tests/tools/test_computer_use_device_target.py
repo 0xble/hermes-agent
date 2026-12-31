@@ -1,6 +1,7 @@
 """computer_use(device="user") targets the user's screen: this machine's Bot Desktop lease never gates it."""
 import contextlib
 import json
+from types import SimpleNamespace
 
 from tools.computer_use import tool as cu
 
@@ -19,7 +20,7 @@ def test_a_device_action_ignores_this_machines_bot_desktop(monkeypatch):
     @contextlib.contextmanager
     def backend_for_call(session_id, device_task=None):
         seen.append(device_task)
-        yield object()
+        yield SimpleNamespace(list_windows=lambda: [{"app_name": "Editor", "pid": 1, "window_id": 2}])
     monkeypatch.setattr(cu, "_backend_for_call", backend_for_call)
     monkeypatch.setattr(cu, "_dispatch", lambda backend, action, args, **_: json.dumps({"ok": True}))
 

@@ -39,4 +39,4 @@ def test_native_computer_use_dispatches_to_backend(backend, args, expected_call,
     result = registry.dispatch("computer_use", args)
 
     assert "error" not in json.loads(result)
-    assert [name for name, _ in backend.calls] == [expected_call]
+    assert [name for name, _ in backend.calls] == ["list_windows", expected_call]

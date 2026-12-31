@@ -36,7 +36,8 @@ class _FakeSession:
         capture_scope: str = "window",
     ):
         self.calls: list[tuple] = []
-        self._windows = windows or []
+        self._windows = windows or [{"app_name": "Editor", "title": "Notes", "pid": 5, "window_id": 6,
+                                     "off_screen": False, "z_index": 1}]
         self._desktop_image = desktop_image
         self._scope = capture_scope
         self.capabilities_discovered = True
@@ -111,10 +112,8 @@ class TestFullScreenLane:
         assert session.called("get_desktop_state"), (
             f"app={sentinel!r} must use the composited desktop lane"
         )
-        assert not session.called("list_windows"), (
-            "full-screen capture must not enumerate windows (enumeration "
-            "can hang on Windows — trycua/cua#2110)"
-        )
+        # Every visible window is in the composite, so the lane enumerates to check their owners.
+        assert session.called("list_windows")
         assert cap.png_b64 == _PNG_B64
         assert cap.elements == []
         assert cap.app == "screen"

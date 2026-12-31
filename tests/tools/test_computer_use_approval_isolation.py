@@ -21,6 +21,9 @@ from tests.computer_use_fakes import reset_backend
 
 def _install_backend(cu_tool, monkeypatch):
     class _RecordingBackend:
+        def list_windows(self):
+            return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
+
         def __init__(self):
             self.calls = []
 

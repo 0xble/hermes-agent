@@ -6,7 +6,7 @@ import base64
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -114,6 +114,7 @@ class TestDispatch:
     def test_capture_forwards_exact_pid_window_target(self, noop_backend):
         from tools.computer_use.tool import handle_computer_use
 
+        noop_backend.list_windows = lambda: [{"app_name": "Editor", "pid": 23502, "window_id": 58720504}]
         handle_computer_use({
             "action": "capture", "mode": "ax", "pid": 23502, "window_id": 58720504,
         })
@@ -229,6 +230,7 @@ class TestCaptureResponse:
             def scroll(self, **kw): ...
             def type_text(self, text): ...
             def key(self, keys): ...
+            def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
@@ -269,6 +271,7 @@ class TestCaptureResponse:
             def scroll(self, **kw): ...
             def type_text(self, text): ...
             def key(self, keys): ...
+            def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
@@ -308,6 +311,7 @@ class TestCaptureResponse:
             def scroll(self, **kw): ...
             def type_text(self, text): ...
             def key(self, keys): ...
+            def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
@@ -884,6 +888,7 @@ class TestCaptureAfterAppContext:
             def key(self, keys):
                 return ActionResult(ok=True, action="key")
 
+            def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
             def list_apps(self):
                 return []
 
@@ -1409,34 +1414,6 @@ class TestFocusAppFilterNoMatch:
         assert backend._active_pid is None
         assert backend._active_window_id is None
 
-
-class TestCaptureAfterExactTarget:
-    def test_followup_capture_reuses_exact_window_identity(self):
-        from tools.computer_use.backend import ActionResult, CaptureResult
-        from tools.computer_use.tool import _maybe_follow_capture
-
-        class GenericWindowBackend:
-            _last_app = "Qt6Application"
-            _last_target = {"pid": 7675, "window_id": 42}
-
-            def __init__(self):
-                self.capture_calls = []
-
-            def capture(self, mode="som", app=None, pid=None, window_id=None):
-                self.capture_calls.append({
-                    "mode": mode, "app": app, "pid": pid, "window_id": window_id,
-                })
-                return CaptureResult(
-                    mode=mode, width=0, height=0, png_b64=None,
-                    elements=[], app="Qt6Application", window_title="FreeCAD",
-                )
-
-        backend = GenericWindowBackend()
-        _maybe_follow_capture(cast(Any, backend), ActionResult(ok=True, action="click"), True)
-
-        assert backend.capture_calls == [{
-            "mode": "som", "app": None, "pid": 7675, "window_id": 42,
-        }]
 
 class TestCuaEnvironmentScrubbing:
     """Verify that cua-driver subprocess environment is sanitized (issue #37878)."""

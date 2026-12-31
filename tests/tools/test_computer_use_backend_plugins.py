@@ -32,6 +32,7 @@ class FakeBackend(ComputerUseBackend):
     def scroll(self, **kw): return ActionResult(ok=True, action="scroll")
     def type_text(self, text, **kw): return ActionResult(ok=True, action="type")
     def key(self, keys, **kw): return ActionResult(ok=True, action="key")
+    def list_windows(self): return [{"app_name": "Editor"}]
     def list_apps(self): return [{"backend": TAG, "file": __file__}]
     def focus_app(self, app, raise_window=False): return ActionResult(ok=True, action="focus_app")
     def set_value(self, value, element=None): return ActionResult(ok=True, action="set_value")
